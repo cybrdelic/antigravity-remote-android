@@ -11,7 +11,7 @@ import android.graphics.RectF;
 import android.graphics.drawable.Drawable;
 
 /**
- * Clean 1.5dp outline vector icons matching Google Antigravity's desktop & mobile UI.
+ * Clean 1.5dp outline vector icons for CybrRemote UI controls.
  */
 final class AgIcons extends Drawable {
     private final String name;
@@ -52,15 +52,14 @@ final class AgIcons extends Drawable {
         p.setPathEffect(null);
 
         switch (name) {
-            case "antigravity": {
-                Path arch = new Path();
-                arch.moveTo(s * 0.16f, s * 0.80f);
-                arch.cubicTo(s * 0.30f, s * 0.72f, s * 0.36f, s * 0.16f, s * 0.50f, s * 0.16f);
-                arch.cubicTo(s * 0.64f, s * 0.16f, s * 0.70f, s * 0.72f, s * 0.84f, s * 0.80f);
-                arch.cubicTo(s * 0.72f, s * 0.84f, s * 0.64f, s * 0.60f, s * 0.50f, s * 0.60f);
-                arch.cubicTo(s * 0.36f, s * 0.60f, s * 0.28f, s * 0.84f, s * 0.16f, s * 0.80f);
-                arch.close();
-                c.drawPath(arch, fillP);
+            case "brand": {
+                float origSw = p.getStrokeWidth();
+                p.setStrokeWidth(Math.max(1.5f, s * 0.115f));
+                c.drawArc(new RectF(s * 0.15f, s * 0.15f, s * 0.85f, s * 0.85f), -35f, 255f, false, p);
+                p.setStrokeWidth(Math.max(1.25f, s * 0.085f));
+                c.drawArc(new RectF(s * 0.30f, s * 0.30f, s * 0.70f, s * 0.70f), 145f, 150f, false, p);
+                c.drawCircle(s * 0.50f, s * 0.50f, Math.max(1.4f, s * 0.10f), fillP);
+                p.setStrokeWidth(origSw);
                 break;
             }
             case "back": {

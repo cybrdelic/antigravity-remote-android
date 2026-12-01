@@ -10,8 +10,8 @@
     <application
         android:theme="@style/AppTheme"
         android:label="@string/app_name"
-        android:icon="@drawable/antigravity_icon"
-        android:roundIcon="@drawable/antigravity_icon"
+        android:icon="@drawable/cybr_remote_icon"
+        android:roundIcon="@drawable/cybr_remote_icon"
         android:allowBackup="true"
         android:hardwareAccelerated="true"
         android:usesCleartextTraffic="true">

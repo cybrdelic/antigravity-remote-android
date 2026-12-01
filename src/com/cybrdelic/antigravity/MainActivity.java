@@ -718,7 +718,7 @@ public class MainActivity extends Activity implements SheetsController.Host {
         }));
 
         ImageView logo = new ImageView(this);
-        logo.setImageDrawable(new AgIcons("antigravity", theme.INK).size(dp(18)));
+        logo.setImageDrawable(new AgIcons("brand", theme.INK).size(dp(18)));
         logo.setClickable(true);
         Spring.attachPressSpring(logo, 0.88f);
         logo.setOnClickListener(v -> {
@@ -729,7 +729,7 @@ public class MainActivity extends Activity implements SheetsController.Host {
         lLp.leftMargin = dp(4);
         topBar.addView(logo, lLp);
 
-        TextView brand = UiWidgets.text(this, "Antigravity", 17.5f, theme.INK, true);
+        TextView brand = UiWidgets.text(this, "CybrRemote", 17.5f, theme.INK, true);
         LinearLayout.LayoutParams bLp = new LinearLayout.LayoutParams(
             ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
         bLp.leftMargin = dp(10);
@@ -2497,7 +2497,7 @@ public class MainActivity extends Activity implements SheetsController.Host {
         center.setPadding(dp(12), dp(54), dp(12), dp(24));
 
         ImageView mark = new ImageView(this);
-        mark.setImageDrawable(new AgIcons("antigravity", theme.FAINT).size(dp(38)));
+        mark.setImageDrawable(new AgIcons("brand", theme.FAINT).size(dp(38)));
         center.addView(mark, new LinearLayout.LayoutParams(dp(38), dp(38)));
 
         TextView hi = UiWidgets.text(this, "What are we building?", 19f, theme.INK, true);

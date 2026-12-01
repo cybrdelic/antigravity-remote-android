@@ -1,10 +1,10 @@
-# Antigravity Remote Android
+# CybrRemote for Antigravity
 
-Native Android remote companion (`com.cybrdelic.antigravity`) and local Node.js bridge daemon for monitoring, inspecting, and interacting with Google Antigravity sessions over LAN or Tailscale.
+Independent native Android remote companion (`com.cybrdelic.antigravity`) and local Node.js bridge daemon for monitoring, inspecting, and interacting with Google Antigravity™ sessions over LAN or Tailscale.
 
 <p align="center">
   <a href="docs/media/trailer.mp4">
-    <img src="docs/media/trailer_preview.gif" alt="Antigravity Remote Cinematic Reveal Trailer" width="100%" />
+    <img src="docs/media/trailer_preview.gif" alt="CybrRemote for Antigravity Cinematic Reveal Trailer" width="100%" />
   </a>
   <br />
   <sub>
@@ -99,9 +99,9 @@ Prerequisites: Android SDK (`platforms/android-35`, `build-tools/35.0.0`, `platf
 
 `build.ps1` reads your gitignored `bridge\bridge-config.json` at build time and writes defaults into the gitignored `res\values\bridge_defaults.xml`. You can also configure LAN/Tailscale URLs and bearer token at runtime inside **Settings -> Bridge Connection**.
 
-## Terms of Service & Compliance
+## Terms of Service & Brand Compliance
 
-This is an independent open-source personal companion project and is not affiliated with or endorsed by Google.
+This is an independent open-source personal companion project by Cybrdelic and is not affiliated with, sponsored by, or endorsed by Google LLC. Google and Antigravity are trademarks of Google LLC; CybrRemote uses original Cybrdelic app icons and branding.
 
 In accordance with **Clause 6 of the Google Antigravity Additional Terms of Service**, this repository:
 - Connects strictly to your own unmodified local Antigravity installation via sanctioned local interfaces (`agy acp --stdio` Agent Client Protocol, local `ConversationService` / `agentapi`, and read-only local session files).
