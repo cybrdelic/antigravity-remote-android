@@ -1,0 +1,221 @@
+package com.cybrdelic.antigravity;
+
+import android.content.Context;
+import android.graphics.Canvas;
+import android.graphics.ColorMatrix;
+import android.graphics.ColorMatrixColorFilter;
+import android.graphics.RenderEffect;
+import android.graphics.RuntimeShader;
+import android.graphics.Shader;
+import android.os.Build;
+import android.view.View;
+import android.view.ViewGroup;
+import android.view.ViewTreeObserver;
+import android.widget.ScrollView;
+
+/**
+ * Live hardware-accelerated backdrop blur surface placed behind floating Liquid Glass bars.
+ * Captures the underlying GI backdrop and scrolling container on demand, boosts vibrancy,
+ * runs GPU RenderEffect blur, and feathers the inner edge seamlessly with AGSL on API 33+.
+ */
+final class LiveBlurBackdropView extends View {
+    private static final String AGSL_FEATHER =
+        "uniform shader uContent;\n" +
+        "uniform float2 uResolution;\n" +
+        "uniform float  uFadeBottom;\n" +
+        "\n" +
+        "half4 main(float2 fragCoord) {\n" +
+        "    half4 c = uContent.eval(fragCoord);\n" +
+        "    float h = max(uResolution.y, 1.0);\n" +
+        "    float mask;\n" +
+        "    if (uFadeBottom > 0.5) {\n" +
+        "        mask = smoothstep(h, h * 0.54, fragCoord.y);\n" +
+        "    } else {\n" +
+        "        mask = smoothstep(0.0, h * 0.18, fragCoord.y);\n" +
+        "    }\n" +
+        "    half m = half(clamp(mask, 0.0, 1.0));\n" +
+        "    return half4(c.rgb * m, c.a * m);\n" +
+        "}\n";
+
+    private GiBackdropView giSource;
+    private View scrollSource;
+    private boolean fadeBottomEdge = true;
+    private float blurRadiusPx = 28f;
+    private float appliedBlurPx = -1f;
+    private boolean drawing = false;
+
+    private final int[] selfLoc = new int[2];
+    private final int[] srcLoc = new int[2];
+    private final int[] vpLoc = new int[2];
+    private RuntimeShader featherShader;
+    private int lastShaderW = -1;
+    private int lastShaderH = -1;
+    private int lastDrawnScrollY = Integer.MIN_VALUE;
+    private int lastDrawnWinY = Integer.MIN_VALUE;
+    private boolean preDrawAttached = false;
+
+    private final ViewTreeObserver.OnPreDrawListener preDrawListener = new ViewTreeObserver.OnPreDrawListener() {
+        @Override
+        public boolean onPreDraw() {
+            if (!drawing && getVisibility() == VISIBLE && scrollSource != null && scrollSource.getVisibility() == VISIBLE) {
+                View target = (scrollSource instanceof ScrollView && ((ViewGroup) scrollSource).getChildCount() > 0)
+                    ? ((ViewGroup) scrollSource).getChildAt(0)
+                    : scrollSource;
+                target.getLocationInWindow(srcLoc);
+                int sy = scrollSource.getScrollY();
+                int wy = srcLoc[1];
+                if (sy != lastDrawnScrollY || wy != lastDrawnWinY) {
+                    invalidate();
+                }
+            }
+            return true;
+        }
+    };
+
+    LiveBlurBackdropView(Context ctx) {
+        super(ctx);
+        setWillNotDraw(false);
+        if (Build.VERSION.SDK_INT >= 33) {
+            try {
+                featherShader = new RuntimeShader(AGSL_FEATHER);
+            } catch (Throwable ignored) {
+                featherShader = null;
+            }
+        }
+    }
+
+    void setSources(GiBackdropView gi, View scrollContent, boolean fadeBottomEdge) {
+        this.giSource = gi;
+        this.scrollSource = scrollContent;
+        this.fadeBottomEdge = fadeBottomEdge;
+        this.appliedBlurPx = -1f;
+        this.lastShaderW = -1;
+        updateRenderEffect(getWidth(), getHeight());
+        invalidate();
+    }
+
+    void setBlurRadiusPx(float px) {
+        float clamped = Math.max(0f, Math.min(48f, px));
+        if (Math.abs(clamped - blurRadiusPx) >= 0.4f) {
+            blurRadiusPx = clamped;
+            appliedBlurPx = -1f;
+            updateRenderEffect(getWidth(), getHeight());
+            invalidate();
+        }
+    }
+
+    void requestRefresh() {
+        if (!drawing && getVisibility() == VISIBLE && isAttachedToWindow()) {
+            invalidate();
+        }
+    }
+
+    @Override
+    protected void onAttachedToWindow() {
+        super.onAttachedToWindow();
+        if (!preDrawAttached) {
+            getViewTreeObserver().addOnPreDrawListener(preDrawListener);
+            preDrawAttached = true;
+        }
+    }
+
+    @Override
+    protected void onDetachedFromWindow() {
+        if (preDrawAttached) {
+            getViewTreeObserver().removeOnPreDrawListener(preDrawListener);
+            preDrawAttached = false;
+        }
+        super.onDetachedFromWindow();
+    }
+
+    @Override
+    protected void onMeasure(int widthMeasureSpec, int heightMeasureSpec) {
+        setMeasuredDimension(
+            resolveSizeAndState(0, widthMeasureSpec, 0),
+            resolveSizeAndState(0, heightMeasureSpec, 0)
+        );
+    }
+
+    @Override
+    protected void onSizeChanged(int w, int h, int oldw, int oldh) {
+        super.onSizeChanged(w, h, oldw, oldh);
+        updateRenderEffect(w, h);
+    }
+
+    private void updateRenderEffect(int w, int h) {
+        if (Build.VERSION.SDK_INT < 31) return;
+        float q = Math.round(blurRadiusPx * 2f) / 2f;
+        boolean sizeChanged = (w != lastShaderW || h != lastShaderH);
+        if (!sizeChanged && Math.abs(q - appliedBlurPx) < 0.4f) return;
+
+        appliedBlurPx = q;
+        lastShaderW = w;
+        lastShaderH = h;
+
+        if (q <= 0.5f) {
+            setRenderEffect(null);
+            return;
+        }
+
+        ColorMatrix cm = new ColorMatrix();
+        cm.setSaturation(1.38f);
+        RenderEffect satFx = RenderEffect.createColorFilterEffect(new ColorMatrixColorFilter(cm));
+        RenderEffect blurFx = RenderEffect.createBlurEffect(q, q, Shader.TileMode.CLAMP);
+        RenderEffect chain = RenderEffect.createChainEffect(blurFx, satFx);
+
+        if (Build.VERSION.SDK_INT >= 33 && featherShader != null && w > 0 && h > 0) {
+            try {
+                featherShader.setFloatUniform("uResolution", (float) w, (float) h);
+                featherShader.setFloatUniform("uFadeBottom", fadeBottomEdge ? 1f : 0f);
+                RenderEffect featherFx = RenderEffect.createRuntimeShaderEffect(featherShader, "uContent");
+                setRenderEffect(RenderEffect.createChainEffect(featherFx, chain));
+                return;
+            } catch (Throwable ignored) {
+                featherShader = null;
+            }
+        }
+        setRenderEffect(chain);
+    }
+
+    @Override
+    protected void onDraw(Canvas canvas) {
+        if (drawing) return;
+        int w = getWidth();
+        int h = getHeight();
+        if (w <= 0 || h <= 0) return;
+
+        drawing = true;
+        try {
+            getLocationInWindow(selfLoc);
+
+            if (giSource != null && giSource.getWidth() > 0 && giSource.getHeight() > 0) {
+                giSource.getLocationInWindow(srcLoc);
+                int save = canvas.save();
+                canvas.translate(srcLoc[0] - selfLoc[0], srcLoc[1] - selfLoc[1]);
+                giSource.drawStaticInto(canvas);
+                canvas.restoreToCount(save);
+            }
+
+            if (scrollSource != null && scrollSource.getVisibility() == VISIBLE
+                    && scrollSource.getWidth() > 0 && scrollSource.getHeight() > 0) {
+                View content = (scrollSource instanceof ScrollView && ((ViewGroup) scrollSource).getChildCount() > 0)
+                    ? ((ViewGroup) scrollSource).getChildAt(0)
+                    : scrollSource;
+                scrollSource.getLocationInWindow(vpLoc);
+                content.getLocationInWindow(srcLoc);
+                lastDrawnScrollY = scrollSource.getScrollY();
+                lastDrawnWinY = srcLoc[1];
+                int save = canvas.save();
+                canvas.clipRect(
+                    vpLoc[0] - selfLoc[0], vpLoc[1] - selfLoc[1],
+                    vpLoc[0] - selfLoc[0] + scrollSource.getWidth(),
+                    vpLoc[1] - selfLoc[1] + scrollSource.getHeight());
+                canvas.translate(srcLoc[0] - selfLoc[0], srcLoc[1] - selfLoc[1]);
+                content.draw(canvas);
+                canvas.restoreToCount(save);
+            }
+        } finally {
+            drawing = false;
+        }
+    }
+}
