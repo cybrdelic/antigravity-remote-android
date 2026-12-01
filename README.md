@@ -2,22 +2,73 @@
 
 Native Android remote companion (`com.cybrdelic.antigravity`) and local Node.js bridge daemon for monitoring, inspecting, and interacting with Google Antigravity sessions over LAN or Tailscale.
 
+<p align="center">
+  <a href="docs/media/trailer.mp4">
+    <img src="docs/media/trailer_preview.gif" alt="Antigravity Remote Cinematic Reveal Trailer" width="100%" />
+  </a>
+  <br />
+  <sub>
+    <b>3D Product Reveal</b> &middot; Rendered at 1080p 60fps &mdash;
+    <a href="docs/media/trailer.mp4">▶ Watch Full 1080p60 Trailer (MP4)</a>
+  </sub>
+</p>
+
+## Screenshots
+
+<table>
+  <tr>
+    <td align="center" width="33%">
+      <img src="docs/screenshots/home.png" alt="Home Session Feed" width="250" /><br />
+      <b>Home Command Feed</b><br />
+      <sub>Live status dots, filters, swipe-peek Pin/Star &amp; Clear Glass composer</sub>
+    </td>
+    <td align="center" width="33%">
+      <img src="docs/screenshots/chat.png" alt="Chat Stream & Liquid Glass Composer" width="250" /><br />
+      <b>Chat &amp; Liquid Glass HUD</b><br />
+      <sub>Pill code badges, diff bars, checklist dock &amp; refractive bottom composer</sub>
+    </td>
+    <td align="center" width="33%">
+      <img src="docs/screenshots/media_stream.png" alt="Rich Media & Tool Stream" width="250" /><br />
+      <b>Live Media &amp; Tool Stream</b><br />
+      <sub>Inline image previews, horizontal media carousels &amp; step timelines</sub>
+    </td>
+  </tr>
+  <tr>
+    <td align="center" width="33%">
+      <img src="docs/screenshots/sidebar.png" alt="Thick Frosted Glass Sidebar" width="250" /><br />
+      <b>Thick Frosted Sidebar</b><br />
+      <sub>36dp frosted smoked drawer with zero background bleed (swipe-right)</sub>
+    </td>
+    <td align="center" width="33%">
+      <img src="docs/screenshots/overview.png" alt="Overview Sheet" width="250" /><br />
+      <b>Session Overview Sheet</b><br />
+      <sub>Tasks, Subagents, Review Changes, Files &amp; Usage meters (swipe-left)</sub>
+    </td>
+    <td align="center" width="33%">
+      <img src="docs/screenshots/settings.png" alt="Themes & Settings" width="250" /><br />
+      <b>Themes &amp; Bridge Settings</b><br />
+      <sub>21 themes, accent chips, Glass &amp; GI tiers, and ACP / Desktop Sync toggle</sub>
+    </td>
+  </tr>
+</table>
+
 ## Highlights
 
-- **Pure Android SDK Java UI** (zero Gradle / third-party Android dependencies, compiled directly with `aapt2`, `javac -source 17`, `d8`, `zipalign`, and `apksigner`).
+- **Pure Android SDK Java UI** — zero Gradle or third-party Android UI dependencies; built directly with `aapt2`, `javac -source 17`, `d8`, `zipalign`, and `apksigner`.
 - **Two-Tier AGSL Liquid Glass & Volumetric Global Illumination** (`GiBackdropView`, `LiveBlurBackdropView`, `LiquidGlassLensView`, `GlassSurfaceDrawable`):
-  - **Clear Liquid Glass** for floating composers and action orbs with live backdrop capture, refraction, chromatic dispersion, and Fresnel highlights (API 33+, with clean Canvas fallback on API 29–32).
-  - **Thick Frosted Smoked Glass** for dense overlay panels (Sidebar Drawer, Settings, Overview, File/Diff previews, Usage & Context).
-- **Physics-Driven Gestures & FLIP Layout Transitions** (`Spring`, `FlipAnimator`, `GestureHelper`): damped spring physics, edge & in-chat horizontal swipes to open Chats/Overview, swipe-to-pin/star rows, pull-to-refresh, and drag-to-dismiss sheets.
+  - **Clear Liquid Glass** for floating composers and action orbs with live backdrop capture, meniscus refraction, chromatic dispersion, and Fresnel specular rims (API 33+, with Canvas fallback on API 29–32).
+  - **Thick Frosted Smoked Glass** (`36–40dp` blur + smoked tint) for text-dense panels (`Sidebar`, `Overview`, `Settings`, `Review Changes`, `Usage`).
+- **Spring Physics, FLIP Animations & Gestures** (`Spring`, `FlipAnimator`, `GestureHelper`): damped spring choreography, FLIP list/card reordering transitions, edge back swipe, in-chat horizontal swipes (`→` Sidebar / `←` Overview), row swipe-peek Pin/Star, pull-to-refresh, and drag-to-dismiss sheets.
 - **Full Session Telemetry & Controls**:
-  - Live transcript streaming, collapsible thought/tool steps, inline Markdown with pill code badges, diff highlights, image gallery viewer, interactive questions/approvals, usage/context meters, and project grouping/filtering.
+  - Live SSE/polling transcript streaming, collapsible thought/tool disclosures, Markdown with rounded inline code pills (`RoundedCodeSpan`), diff viewer, pinch-to-zoom lightbox + PDF page viewer, interactive questions/approvals, and context/quota meters.
   - Supports both Desktop Sync and official interactive `agy` ACP sessions via [bridge/acp-manager.mjs](bridge/acp-manager.mjs).
 
 ## Project Layout
 
-- `src/com/cybrdelic/antigravity/` — Native Java Android client (`MainActivity`, `SheetsController`, `ApiClient`, `MarkdownRenderer`, `MediaViewer`, `UiWidgets`, shaders, physics, gestures, themes).
+- `src/com/cybrdelic/antigravity/` — Native Java Android client (`MainActivity`, `SheetsController`, `ApiClient`, `MarkdownRenderer`, `MediaViewer`, `UiWidgets`, AGSL shaders, springs, gestures, themes).
 - `bridge/` — Dependency-free Node.js HTTP/SSE bridge (`server.mjs`, `acp-manager.mjs`, `start-bridge.ps1`).
 - `res/`, `assets/`, `AndroidManifest.xml` — Android resources and Material icon font.
+- `docs/` — Curated device screenshots (`docs/screenshots/`) and cinematic reveal trailer (`docs/media/`).
 - `build.ps1` — Command-line APK build & signing script targeting Android SDK 35 (`minSdk 29`).
 
 ## Quick Start
@@ -39,11 +90,11 @@ Optional environment variables:
 
 ### 2. Build & Install the Android APK
 
-Prerequisites: Android SDK (`platforms/android-35`, `build-tools/35.0.0`, `platform-tools`) and JDK 17+ under `C:\android-build` (or update paths in `build.ps1`).
+Prerequisites: Android SDK (`platforms/android-35`, `build-tools/35.0.0`, `platform-tools`) and JDK 17+ under `C:\android-build` (or adjust paths in `build.ps1`).
 
 ```powershell
 .\build.ps1          # Compiles and signs build\antigravity-remote.apk
 .\build.ps1 -Install # Builds and installs via adb
 ```
 
-`build.ps1` reads your gitignored `bridge\bridge-config.json` at build time and writes defaults to the gitignored `res\values\bridge_defaults.xml`. You can also configure LAN/Tailscale URLs and bearer token at runtime inside **Settings -> Bridge Connection**.
+`build.ps1` reads your gitignored `bridge\bridge-config.json` at build time and writes defaults into the gitignored `res\values\bridge_defaults.xml`. You can also configure LAN/Tailscale URLs and bearer token at runtime inside **Settings -> Bridge Connection**.
