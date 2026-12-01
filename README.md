@@ -98,3 +98,13 @@ Prerequisites: Android SDK (`platforms/android-35`, `build-tools/35.0.0`, `platf
 ```
 
 `build.ps1` reads your gitignored `bridge\bridge-config.json` at build time and writes defaults into the gitignored `res\values\bridge_defaults.xml`. You can also configure LAN/Tailscale URLs and bearer token at runtime inside **Settings -> Bridge Connection**.
+
+## Terms of Service & Compliance
+
+This is an independent open-source personal companion project and is not affiliated with or endorsed by Google.
+
+In accordance with **Clause 6 of the Google Antigravity Additional Terms of Service**, this repository:
+- Connects strictly to your own unmodified local Antigravity installation via sanctioned local interfaces (`agy acp --stdio` Agent Client Protocol, local `ConversationService` / `agentapi`, and read-only local session files).
+- Contains **zero OAuth token shims or credential extraction**, **zero model/inference proxying**, **zero runtime binary patching**, and **zero multi-user account pooling**.
+- Keeps live bridge and local host tokens out of version control via [.gitignore](.gitignore).
+
