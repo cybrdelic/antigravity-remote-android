@@ -14,6 +14,7 @@ export function createProviderRegistry({
   acpManager,
   nativeProviderHistory,
   providerAnnotations,
+  providerSettings = null,
   messageQueue,
   ensureConfiguredManager,
   workspaceTools,
@@ -153,8 +154,8 @@ export function createProviderRegistry({
         await codexManager.sendMessage(forked.conversationId, {
           text: promptText + formatAttachmentsPrompt(split.codexPromptFiles),
           model: body.model || "",
-          reasoningEffort: body.effort || body.reasoningEffort || "",
-          approvalMode: body.approvalMode || "",
+          reasoningEffort: body.effort || body.reasoningEffort || providerSettings?.resolveEffort?.("codex") || "",
+          approvalMode: body.approvalMode || providerSettings?.resolveApprovalMode?.("codex") || "",
           images: split.codexImages,
         });
       }
@@ -282,8 +283,8 @@ export function createProviderRegistry({
         await claudeManager.sendMessage(forked.conversationId, {
           text: promptText + formatAttachmentsPrompt(split.claudePromptFiles),
           model: body.model || "",
-          reasoningEffort: body.effort || body.reasoningEffort || "",
-          approvalMode: body.approvalMode || "",
+          reasoningEffort: body.effort || body.reasoningEffort || providerSettings?.resolveEffort?.("claude") || "",
+          approvalMode: body.approvalMode || providerSettings?.resolveApprovalMode?.("claude") || "",
           images: split.claudeImages,
         });
       }
@@ -325,8 +326,8 @@ export function createProviderRegistry({
         && (s.pendingPermissions?.size || 0) === 0
       );
     },
-    sendMessage(id, { prompt, attachments, model }) {
-      return acpManager.sendPrompt(id, prompt + formatAttachmentsPrompt(attachments), { model });
+    sendMessage(id, { prompt, attachments, model, effort, reasoningEffort, approvalMode }) {
+      return acpManager.sendPrompt(id, prompt + formatAttachmentsPrompt(attachments), { model, effort, reasoningEffort, approvalMode });
     },
     async stopTurn(id) {
       return acpManager.cancelSession(id);
@@ -387,6 +388,8 @@ export function createProviderRegistry({
         title: `${cleanTitle(title, "ACP")} · Follow-up`.slice(0, 72),
         prompt: handoff,
         model: body.model || srcConv.telemetry?.activeModel || "orchestrator",
+        effort: body.effort || body.reasoningEffort || srcConv.annotations?.effort || providerSettings?.resolveEffort?.("gemini") || "",
+        approvalMode: body.approvalMode || srcConv.annotations?.approvalMode || providerSettings?.resolveApprovalMode?.("gemini") || "ask",
       });
       readChatFeed.invalidate();
       sseHub.emit("conversations_dirty", { convId: acpRes?.conversationId || "" });

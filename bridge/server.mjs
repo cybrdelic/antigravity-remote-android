@@ -13,6 +13,7 @@ import { ProviderHistory } from "./provider-history.mjs";
 import { NativeProviderHistory, codexStdio, loadClaudeDiscovery } from "./native-provider-history.mjs";
 import { createProviderModelService, readCodexModels, readLocalClaudeModelCatalogue } from "./provider-models.mjs";
 import { ProviderAnnotations } from "./provider-annotations.mjs";
+import { ProviderSettingsStore, normalizeApprovalMode } from "./provider-settings.mjs";
 import { CodexManager } from "./codex-manager.mjs";
 import { ClaudeManager } from "./claude-manager.mjs";
 import { AcpManager } from "./acp-manager.mjs";
@@ -124,6 +125,7 @@ const config = loadOrCreateConfig();
 let lsEnv = readLiveLsEnv(LS_ENV_PATH);
 const providerHistory = new ProviderHistory(config.providerHistory);
 const providerAnnotations = new ProviderAnnotations();
+const providerSettings = new ProviderSettingsStore();
 const nativeHistoryConfig = config.providerHistory?.native || {};
 const nativeSetupErrors = [];
 let nativeCodex, nativeClaude, catalogCodex;
@@ -486,10 +488,12 @@ async function buildGeminiModelCatalog() {
   ]);
   const byId = new Map();
 
+  const acpEfforts = acpRaw.length ? ["low", "medium", "high", "xhigh"] : [];
+  const acpDefaultEffort = acpRaw.length ? "high" : null;
   for (const c of ANTIGRAVITY_CURATED_MODELS) {
     byId.set(c.id, {
       id: c.id, label: c.label, description: c.description || "", isDefault: Boolean(c.isDefault),
-      efforts: [], defaultEffort: null,
+      efforts: acpEfforts, defaultEffort: acpDefaultEffort,
     });
   }
   for (const m of Array.isArray(acpRaw) ? acpRaw : []) {
@@ -499,7 +503,7 @@ async function buildGeminiModelCatalog() {
     byId.set(id, {
       id, label: String(m?.name || prev?.label || id).trim(),
       description: prev?.description || "Available in Antigravity ACP",
-      isDefault: Boolean(prev?.isDefault), efforts: [], defaultEffort: null,
+      isDefault: Boolean(prev?.isDefault), efforts: acpEfforts, defaultEffort: acpDefaultEffort,
     });
   }
   const lsCfg = userStatusResp?.userStatus?.cascadeModelConfigData;
@@ -1077,6 +1081,7 @@ const providerRegistry = createProviderRegistry({
   acpManager,
   nativeProviderHistory,
   providerAnnotations,
+  providerSettings,
   messageQueue,
   ensureConfiguredManager,
   workspaceTools,
@@ -1221,9 +1226,20 @@ async function handleCreateConversation(req, res) {
 
   const resolvedCwd = workspaceTools.resolveWorkspaceCwd(body);
   const rawProv = String(body.provider || "").trim().toLowerCase();
+  const gemDefaults = providerSettings.getProvider("gemini");
+  const explicitMode = String(body.mode || "").trim().toLowerCase();
   const targetProvider = rawProv === "claude-code" || rawProv === "claude"
     ? "claude"
-    : (rawProv === "codex" ? "codex" : (body.mode === "acp" ? "acp" : "gemini"));
+    : (rawProv === "codex"
+      ? "codex"
+      : (explicitMode === "acp" ? "acp"
+        : (explicitMode === "desktop" ? "gemini"
+          : (gemDefaults.engine === "acp" && acpManager.isInstalled() ? "acp" : "gemini"))));
+  const settingsKey = targetProvider === "acp" ? "gemini" : targetProvider;
+  const provDefaults = providerSettings.getProvider(settingsKey);
+  const resolvedModel = String(body.model || provDefaults.model || "").trim();
+  const resolvedEffort = String(body.effort || body.reasoningEffort || provDefaults.effort || "").trim();
+  const resolvedApproval = normalizeApprovalMode(body.approvalMode, "") || provDefaults.approvalMode || "ask";
 
   if (targetProvider === "codex" || targetProvider === "claude") {
     ensureConfiguredManager(targetProvider);
@@ -1233,9 +1249,9 @@ async function handleCreateConversation(req, res) {
     const opts = {
       cwd: resolvedCwd,
       title: body.title,
-      model: body.model || "",
-      reasoningEffort: body.effort || body.reasoningEffort || "",
-      approvalMode: body.approvalMode || "ask",
+      model: resolvedModel,
+      reasoningEffort: resolvedEffort,
+      approvalMode: resolvedApproval,
       prompt: fullText,
       images: isCodex ? split.codexImages : split.claudeImages,
     };
@@ -1247,13 +1263,20 @@ async function handleCreateConversation(req, res) {
 
   const fullPrompt = promptText + formatAttachmentsPrompt(body.attachments);
   if (targetProvider === "acp") {
-    const acpRes = await acpManager.createSession({ cwd: resolvedCwd, title: body.title, prompt: fullPrompt, model: body.model || "orchestrator" });
+    const acpRes = await acpManager.createSession({
+      cwd: resolvedCwd,
+      title: body.title,
+      prompt: fullPrompt,
+      model: resolvedModel || "orchestrator",
+      effort: resolvedEffort,
+      approvalMode: resolvedApproval,
+    });
     readChatFeed.invalidate();
     sseHub.emit("conversations_dirty", { convId: acpRes?.conversationId || acpRes?.conversation?.id || "" });
     return sendJson(res, 200, acpRes);
   }
 
-  const payload = { model: body.model || "gemini-4-neon-high", prompt: [{ text: fullPrompt }] };
+  const payload = { model: resolvedModel || "gemini-4-neon-high", prompt: [{ text: fullPrompt }] };
   if (body.title && String(body.title).trim()) payload.title = String(body.title).trim();
   if (body.projectId && String(body.projectId).trim()) payload.projectId = String(body.projectId).trim();
   else if (body.cwd && path.dirname(resolvedCwd).toLowerCase() === path.resolve(SCRATCH_ROOT).toLowerCase()) {
@@ -1261,6 +1284,13 @@ async function handleCreateConversation(req, res) {
   }
   if (Array.isArray(body.tags) && body.tags.length) payload.tags = body.tags;
   const { data, newConvId, normConv } = await createNormalizedGeminiConversation(payload, promptText);
+  if (newConvId && (resolvedEffort || resolvedApproval)) {
+    providerAnnotations.update(newConvId, {
+      ...(resolvedModel ? { model: resolvedModel } : {}),
+      ...(resolvedEffort ? { effort: resolvedEffort } : {}),
+      ...(resolvedApproval ? { approvalMode: resolvedApproval } : {}),
+    });
+  }
   return sendJson(res, 200, { ...data, ...(newConvId ? { conversationId: newConvId, conversation: normConv } : {}) });
 }
 
@@ -1312,7 +1342,9 @@ async function handleHandoff(req, res, id) {
   if (targetProvider === "codex" || targetProvider === "claude") {
     ensureConfiguredManager(targetProvider);
     const mgr = targetProvider === "codex" ? codexManager : claudeManager;
-    const opts = { cwd, model: targetModel, reasoningEffort: body.effort || "", approvalMode: body.approvalMode || "ask", prompt: handoffText, title: newTitle };
+    const resolvedEff = String(body.effort || providerSettings.resolveEffort(targetProvider) || "").trim();
+    const resolvedAppr = normalizeApprovalMode(body.approvalMode, "") || providerSettings.resolveApprovalMode(targetProvider) || "ask";
+    const opts = { cwd, model: targetModel, reasoningEffort: resolvedEff, approvalMode: resolvedAppr, prompt: handoffText, title: newTitle };
     const created = targetProvider === "codex" ? await mgr.createThread(opts) : await mgr.createSession(opts);
     sseHub.emit("conversations_dirty", { convId: created.conversationId });
     return sendJson(res, 200, { ok: true, targetProvider, ...created });
@@ -1320,7 +1352,11 @@ async function handleHandoff(req, res, id) {
   if (targetProvider === "acp" || (targetProvider === "gemini" && targetEngine === "acp")) {
     if (!acpManager.isInstalled()) return sendJson(res, 405, { error: "Official agy CLI not installed." });
     const acpModel = targetModel || sourceModel || "gemini-4-neon-high";
-    const created = await acpManager.createSession({ cwd, model: acpModel, prompt: handoffText, title: newTitle });
+    const resolvedEff = String(body.effort || providerSettings.resolveEffort("gemini") || "").trim();
+    const resolvedAppr = normalizeApprovalMode(body.approvalMode, "") || providerSettings.resolveApprovalMode("gemini") || "ask";
+    const created = await acpManager.createSession({
+      cwd, model: acpModel, effort: resolvedEff, approvalMode: resolvedAppr, prompt: handoffText, title: newTitle,
+    });
     sseHub.emit("conversations_dirty", { convId: created.conversationId });
     return sendJson(res, 200, { ok: true, targetProvider: "acp", ...created });
   }
@@ -1336,6 +1372,35 @@ async function handleHandoff(req, res, id) {
 }
 
 async function handleUsageAndModelRoute(req, res, url, pathname) {
+  if (pathname === "/api/settings/providers") {
+    res.setHeader("Cache-Control", "no-store");
+    const runtimeInfo = {
+      gemini: {
+        configured: Boolean(getLiveLsEnv().lsAddress || acpManager.isInstalled()),
+        acpInstalled: acpManager.isInstalled(),
+        lsConnected: Boolean(getLiveLsEnv().lsAddress && getLiveLsEnv().csrfToken),
+      },
+      codex: { configured: codexManager.isConfigured() },
+      claude: {
+        configured: claudeManager.isConfigured(),
+        authMode: (process.env.ANTHROPIC_API_KEY && String(process.env.ANTHROPIC_API_KEY).trim()) ? "api_key" : "cli_session",
+      },
+    };
+    if (req.method === "GET") {
+      sendJson(res, 200, providerSettings.getSnapshot(runtimeInfo));
+      return true;
+    }
+    if (req.method === "PATCH" || req.method === "PUT" || req.method === "POST") {
+      const body = await readJsonBody(req);
+      providerSettings.update(body);
+      const snap = providerSettings.getSnapshot(runtimeInfo);
+      sseHub.emit("settings_dirty", snap);
+      sendJson(res, 200, { ok: true, ...snap });
+      return true;
+    }
+    sendJson(res, 405, { error: "Unsupported method for /api/settings/providers" });
+    return true;
+  }
   if (pathname === "/api/models/providers") {
     res.setHeader("Cache-Control", "no-store");
     if (req.method !== "GET") return sendJson(res, 405, { error: "Model catalogue is read-only." }), true;

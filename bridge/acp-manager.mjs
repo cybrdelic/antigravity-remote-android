@@ -2,7 +2,22 @@ import { spawn, execFile } from "node:child_process";
 import fs from "node:fs";
 import path from "node:path";
 import os from "node:os";
+import { normalizeApprovalMode } from "./provider-settings.mjs";
 import { buildTurnOutcomeEvent, stringifyCompact as sharedStringifyCompact } from "./shared-utils.mjs";
+
+function approvalToAcpMode(mode) {
+  const m = normalizeApprovalMode(mode, "ask");
+  if (m === "yolo" || m === "auto") return "auto";
+  if (m === "plan") return "plan";
+  return "default";
+}
+
+function normalizeAcpEffort(raw) {
+  const e = String(raw || "").trim().toLowerCase();
+  if (e === "max") return "xhigh";
+  if (e === "low" || e === "medium" || e === "high" || e === "xhigh") return e;
+  return "";
+}
 
 const HOME = os.homedir();
 const DEFAULT_ACP_STORE_FILE = path.join(HOME, ".cybr-remote", "acp-sessions.json");
@@ -127,6 +142,8 @@ export class AcpManager {
           archived: Boolean(raw.archived),
           runState: "RUN_STATE_IDLE",
           activeModel: String(raw.activeModel || "agy-acp"),
+          effort: normalizeAcpEffort(raw.effort),
+          approvalMode: normalizeApprovalMode(raw.approvalMode, "ask"),
           currentFocus: "",
           lastReplySnippet: String(raw.lastReplySnippet || ""),
           stoppedMidTurn: Boolean(raw.stoppedMidTurn || wasRunning),
@@ -191,6 +208,8 @@ export class AcpManager {
           archived: Boolean(s.archived),
           runState: s.runState,
           activeModel: s.activeModel,
+          effort: s.effort || "",
+          approvalMode: s.approvalMode || "ask",
           lastReplySnippet: s.lastReplySnippet,
           stoppedMidTurn: Boolean(s.stoppedMidTurn),
           stopReason: s.stopReason,
@@ -239,8 +258,31 @@ export class AcpManager {
       if (wantModel && wantModel !== "agy-acp" && wantModel.toLowerCase() !== loadedModel.toLowerCase()) {
         await this.sendRequest("session/set_model", { sessionId: sess.rawSid, modelId: wantModel }, 8000).catch(() => {});
       }
+      await this.#applySessionRuntimeConfig(sess, {
+        effort: sess.effort || "",
+        approvalMode: sess.approvalMode && sess.approvalMode !== "ask" ? sess.approvalMode : "",
+      });
     } finally {
       sess._suppressReplayUpdates = false;
+    }
+  }
+
+  async #applySessionRuntimeConfig(sess, { effort = "", approvalMode = "" } = {}) {
+    if (!sess || !sess.loadedInChild) return;
+    const normAppr = normalizeApprovalMode(approvalMode);
+    if (normAppr) {
+      await this.sendRequest("session/set_mode", {
+        sessionId: sess.rawSid,
+        modeId: approvalToAcpMode(normAppr),
+      }, 8000).catch(() => {});
+    }
+    const normEff = normalizeAcpEffort(effort);
+    if (normEff) {
+      await this.sendRequest("session/set_config_option", {
+        sessionId: sess.rawSid,
+        configId: "thought_level",
+        value: normEff,
+      }, 8000).catch(() => {});
     }
   }
 
@@ -591,6 +633,25 @@ export class AcpManager {
         || (tc.rawInput ? stringifyCompact(tc.rawInput, 500) : "")
         || ""
       );
+      if (!isQuestion && normalizeApprovalMode(sess.approvalMode) === "yolo") {
+        const allowOpt = options.find((o) => o.kind === "allow_always" || o.optionId === "allow_always")
+          || options.find((o) => o.kind === "allow_once" || o.optionId === "allow_once")
+          || options.find((o) => !String(o.kind || "").startsWith("reject"))
+          || options[0];
+        if (allowOpt) {
+          try {
+            this.sendRaw({
+              jsonrpc: "2.0",
+              id: msg.id,
+              result: { outcome: { outcome: "selected", optionId: allowOpt.optionId } },
+            });
+            sess.currentFocus = `YOLO auto-approved: ${title}`;
+            sess.updateTime = new Date().toISOString();
+            this.#emitProgress(sess, false);
+            return;
+          } catch {}
+        }
+      }
       sess.pendingPermissions.set(requestId, {
         requestId,
         rawId: msg.id,
@@ -792,7 +853,7 @@ export class AcpManager {
     this.#emitProgress(sess, kind === "session_info_update");
   }
 
-  async createSession({ cwd, title, prompt, model }) {
+  async createSession({ cwd, title, prompt, model, effort = "", approvalMode = "" }) {
     await this.ensureInitialized();
     const resolvedCwd = cwd && fs.existsSync(cwd) ? cwd : path.join(HOME, ".gemini", "antigravity", "scratch");
     const created = await this.sendRequest("session/new", {
@@ -816,6 +877,8 @@ export class AcpManager {
         await this.sendRequest("session/set_model", { sessionId: rawSid, modelId: chosenModel }, 8000);
       } catch {}
     }
+    const normAppr = normalizeApprovalMode(approvalMode, "ask");
+    const normEff = normalizeAcpEffort(effort);
 
     const now = new Date().toISOString();
     const convId = `acp:${rawSid}`;
@@ -834,6 +897,8 @@ export class AcpManager {
       archived: false,
       runState: "RUN_STATE_IDLE",
       activeModel: chosenModel || (available[0] && available[0].modelId) || "agy-acp",
+      effort: normEff,
+      approvalMode: normAppr,
       currentFocus: "",
       lastReplySnippet: "",
       stoppedMidTurn: false,
@@ -865,6 +930,10 @@ export class AcpManager {
     };
     this.sessions.set(convId, sess);
     this.byRawSid.set(rawSid, convId);
+    await this.#applySessionRuntimeConfig(sess, {
+      effort: normEff,
+      approvalMode: normAppr !== "ask" ? normAppr : "",
+    });
     this.saveNow();
 
     if (prompt && String(prompt).trim()) {
@@ -1002,7 +1071,7 @@ export class AcpManager {
       });
   }
 
-  async sendPrompt(convId, promptText, { model = "" } = {}) {
+  async sendPrompt(convId, promptText, { model = "", effort = "", reasoningEffort = "", approvalMode = "" } = {}) {
     const sess = this.sessions.get(convId);
     if (!sess) throw new Error("ACP session not found");
     await this.ensureSessionLoaded(sess);
@@ -1016,6 +1085,14 @@ export class AcpManager {
           if (sess.context) sess.context.activeModel = chosen;
         } catch {}
       }
+    }
+    const wantEff = normalizeAcpEffort(effort || reasoningEffort);
+    const wantAppr = normalizeApprovalMode(approvalMode);
+    if (wantEff) sess.effort = wantEff;
+    if (wantAppr) sess.approvalMode = wantAppr;
+    if (wantEff || wantAppr) {
+      await this.#applySessionRuntimeConfig(sess, { effort: wantEff, approvalMode: wantAppr });
+      this.saveNow();
     }
     this.startPromptTurn(sess, promptText);
     return { ok: true, conversationId: convId };
@@ -1043,19 +1120,29 @@ export class AcpManager {
     if (typeof annotations.pinned === "boolean") sess.pinned = annotations.pinned;
     if (typeof annotations.starred === "boolean") sess.starred = annotations.starred;
     if (typeof annotations.archived === "boolean") sess.archived = annotations.archived;
-    if (typeof annotations.model === "string" && annotations.model.trim()) {
+    const nextEff = typeof annotations.effort === "string" ? normalizeAcpEffort(annotations.effort) : "";
+    const nextAppr = typeof annotations.approvalMode === "string" ? normalizeApprovalMode(annotations.approvalMode) : "";
+    if (typeof annotations.effort === "string") sess.effort = nextEff;
+    if (nextAppr) sess.approvalMode = nextAppr;
+    const hasModelChange = typeof annotations.model === "string" && annotations.model.trim();
+    if (hasModelChange) {
       const chosen = this.availableModels.length
         ? this.pickModelId(annotations.model.trim(), this.availableModels)
         : annotations.model.trim();
       if (chosen) {
         sess.activeModel = chosen;
         if (sess.context) sess.context.activeModel = chosen;
-        sess.updateTime = new Date().toISOString();
-        this.#emitProgress(sess, true);
-        this.saveNow();
-        await this.ensureSessionLoaded(sess).catch(() => {});
-        await this.sendRequest("session/set_model", { sessionId: sess.rawSid, modelId: chosen }, 8000).catch(() => {});
       }
+    }
+    if (hasModelChange || nextEff || nextAppr) {
+      sess.updateTime = new Date().toISOString();
+      this.#emitProgress(sess, true);
+      this.saveNow();
+      await this.ensureSessionLoaded(sess).catch(() => {});
+      if (hasModelChange && sess.activeModel) {
+        await this.sendRequest("session/set_model", { sessionId: sess.rawSid, modelId: sess.activeModel }, 8000).catch(() => {});
+      }
+      await this.#applySessionRuntimeConfig(sess, { effort: nextEff, approvalMode: nextAppr });
     } else {
       this.saveNow();
     }
@@ -1129,6 +1216,8 @@ export class AcpManager {
         pinned: Boolean(sess.pinned),
         starred: Boolean(sess.starred),
         archived: Boolean(sess.archived),
+        ...(sess.effort ? { effort: sess.effort } : {}),
+        approvalMode: sess.approvalMode || "ask",
       },
       state: {
         summary: sess.summary,

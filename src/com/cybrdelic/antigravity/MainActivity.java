@@ -255,6 +255,7 @@ public class MainActivity extends Activity implements SheetsController.Host {
     private LinearLayout homeQuickMetaRow;
     private ImageView homeModelChipIcon;
     private TextView homeModelChipLabel;
+    private TextView homeModeChipTv;
     private TextView homeWorkspaceLabel;
     private HorizontalScrollView homeAttachStripScroll;
     private LinearLayout homeAttachStripCol;
@@ -313,6 +314,7 @@ public class MainActivity extends Activity implements SheetsController.Host {
     private EditText chatInput;
     private TextView composerTargetChip;
     private TextView composerModelLabel;
+    private TextView composerModeChipTv;
     private FrameLayout composerSendBtn;
     private ImageView composerSendIcon;
     private boolean sendingPrompt = false;
@@ -403,8 +405,9 @@ public class MainActivity extends Activity implements SheetsController.Host {
             selectedModelId = Models.defaultModelIdForProvider(selectedProvider);
         }
         selectedModelLabel = formatCatalogOrHumanLabel(selectedProvider, selectedModelId);
-        selectedEffort = prefs.getString("selectedEffort", "");
-        selectedApprovalMode = prefs.getString("selectedApprovalMode", "ask");
+        selectedEffort = prefs.getString("preferredEffort_" + selectedProvider, prefs.getString("selectedEffort", ""));
+        selectedApprovalMode = Models.normalizeApprovalMode(
+            prefs.getString("preferredApprovalMode_" + selectedProvider, prefs.getString("selectedApprovalMode", "ask")));
         selectedWorkspace = prefs.getString("selectedWorkspace", "");
         if (!prefs.getBoolean("composerTargetV31Migrated", false)) {
             composerTarget = "reply";
@@ -433,7 +436,8 @@ public class MainActivity extends Activity implements SheetsController.Host {
             BridgeMonitorService.syncServiceState(this, true);
         }
         netExec.execute(() -> {
-            try { api.getProviderModels(false); } catch (Exception ignored) {}
+            try { api.getProviderModels(false); } catch (Exception e) { Log.w("CybrRemote", "Initial model preload failed: " + e.getMessage()); }
+            loadProviderSettings(null);
         });
     }
 
@@ -1312,6 +1316,23 @@ public class MainActivity extends Activity implements SheetsController.Host {
             sheets.showModelPicker(false);
         });
         homeQuickMetaRow.addView(homeModelChip);
+
+        homeModeChipTv = UiWidgets.text(this, "Ask", 11f, theme.MUTED, true);
+        homeModeChipTv.setPadding(dp(8), dp(4), dp(8), dp(4));
+        homeModeChipTv.setClickable(true);
+        Spring.attachPressSpring(homeModeChipTv, 0.94f);
+        homeModeChipTv.setOnClickListener(v -> {
+            haptics.tick(v);
+            sheets.showProviderSettingsSheet(selectedProvider);
+        });
+        homeModeChipTv.setOnLongClickListener(v -> {
+            toggleQuickYoloForActiveProvider();
+            return true;
+        });
+        LinearLayout.LayoutParams hmcLp = new LinearLayout.LayoutParams(
+            ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        hmcLp.leftMargin = dp(6);
+        homeQuickMetaRow.addView(homeModeChipTv, hmcLp);
 
         homeQuickMetaRow.addView(new View(this), new LinearLayout.LayoutParams(0, 1, 1f));
 
@@ -2522,6 +2543,23 @@ public class MainActivity extends Activity implements SheetsController.Host {
         mbLp.leftMargin = dp(4);
         toolbar.addView(modelBtn, mbLp);
 
+        composerModeChipTv = UiWidgets.text(this, "Ask", 11f, theme.MUTED, true);
+        composerModeChipTv.setPadding(dp(7), dp(4), dp(7), dp(4));
+        composerModeChipTv.setClickable(true);
+        Spring.attachPressSpring(composerModeChipTv, 0.94f);
+        composerModeChipTv.setOnClickListener(v -> {
+            haptics.tick(v);
+            sheets.showProviderSettingsSheet(selectedProvider);
+        });
+        composerModeChipTv.setOnLongClickListener(v -> {
+            toggleQuickYoloForActiveProvider();
+            return true;
+        });
+        LinearLayout.LayoutParams cmcLp = new LinearLayout.LayoutParams(
+            ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        cmcLp.leftMargin = dp(4);
+        toolbar.addView(composerModeChipTv, cmcLp);
+
         toolbar.addView(new View(this), new LinearLayout.LayoutParams(0, 1, 1f));
 
         toolbar.addView(UiWidgets.framelessIconBtn(this, theme, "mic", theme.MUTED, 16, 30, v -> {
@@ -3152,8 +3190,10 @@ public class MainActivity extends Activity implements SheetsController.Host {
             } else if (providerChanged || !Models.isModelCompatibleWithProvider(selectedModelId, p) || selectedModelId.contains("-tiered-")) {
                 applyPreferredModelForProvider(p);
             }
-            if (!item.effort.isEmpty()) selectedEffort = item.effort;
-            if (!item.approvalMode.isEmpty()) selectedApprovalMode = item.approvalMode;
+            selectedEffort = !item.effort.isEmpty() ? item.effort : prefs.getString("preferredEffort_" + p, "");
+            selectedApprovalMode = !item.approvalMode.isEmpty()
+                ? Models.normalizeApprovalMode(item.approvalMode)
+                : getProviderApprovalMode(p);
         }
         syncComposerLabels();
         if (projectBarRow != null) projectBarRow.setVisibility(View.GONE);
@@ -3246,7 +3286,9 @@ public class MainActivity extends Activity implements SheetsController.Host {
         if (giBackdrop != null && inChatScreen) {
             giBackdrop.setAgentActive(running);
         }
-        String hSig = conv.provider + "|" + conv.source + "|" + activeModelStr + "|" + conv.effort + "|" + ds + "|" + sl + "|" + sd + "|" + (running ? liveSec : 0) + "|" + stoppingTurn + "|" + Math.round(ctxPct) + "|" + hasBadge;
+        String apprNorm = conv.approvalMode != null && !conv.approvalMode.isEmpty()
+            ? Models.normalizeApprovalMode(conv.approvalMode) : "";
+        String hSig = conv.provider + "|" + conv.source + "|" + activeModelStr + "|" + conv.effort + "|" + apprNorm + "|" + ds + "|" + sl + "|" + sd + "|" + (running ? liveSec : 0) + "|" + stoppingTurn + "|" + Math.round(ctxPct) + "|" + hasBadge;
         if (hSig.equals(lastHeaderSig)) {
             refreshLiveStatusUi(conv, payload);
             renderBottomLiveAndQueue(conv, payload);
@@ -3271,8 +3313,12 @@ public class MainActivity extends Activity implements SheetsController.Host {
                 if (sb.length() > 0) sb.append(" \u00b7 ");
                 sb.append(Models.formatModelHuman(activeModelStr));
             }
-            if (conv.effort != null && !conv.effort.isEmpty() && (conv.isCodex() || conv.isClaude())) {
+            if (conv.effort != null && !conv.effort.isEmpty() && (conv.isCodex() || conv.isClaude() || "acp".equals(conv.source))) {
                 sb.append(" (").append(conv.effort).append(')');
+            }
+            if (!apprNorm.isEmpty() && !"ask".equals(apprNorm)) {
+                if (sb.length() > 0) sb.append(" \u00b7 ");
+                sb.append("yolo".equals(apprNorm) ? "\u26A1 YOLO" : Models.approvalModeShortLabel(apprNorm));
             }
             if (!sl.isEmpty() && !"Ready".equalsIgnoreCase(sl) && !"Completed".equalsIgnoreCase(sl)) {
                 if (sb.length() > 0) sb.append(" \u00b7 ");
@@ -5655,6 +5701,9 @@ public class MainActivity extends Activity implements SheetsController.Host {
     @Override public void setChatEngine(String engine) {
         chatEngine = "acp".equalsIgnoreCase(engine) ? "acp" : "desktop";
         prefs.edit().putString("chatEngine", chatEngine).apply();
+        syncComposerLabels();
+        pushSingleProviderSettingToBridge("gemini", chatEngine, getProviderModelId("gemini"),
+            getProviderEffort("gemini"), getProviderApprovalMode("gemini"));
     }
     @Override public void onSendBtwToMainChat(String text) {
         if (openConvId != null && text != null && !text.trim().isEmpty()) {
@@ -5705,8 +5754,12 @@ public class MainActivity extends Activity implements SheetsController.Host {
             : ("codex".equalsIgnoreCase(selectedProvider) ? "Codex" : "Gemini");
         String modelDisp = selectedModelLabel != null && !selectedModelLabel.isEmpty()
             ? selectedModelLabel : Models.formatModelHuman(selectedModelId);
-        String effDisp = (selectedEffort != null && !selectedEffort.isEmpty()
-            && ("codex".equalsIgnoreCase(selectedProvider) || "claude".equalsIgnoreCase(selectedProvider)))
+        boolean showEffInChip = "codex".equalsIgnoreCase(selectedProvider)
+            || "claude".equalsIgnoreCase(selectedProvider)
+            || "acp".equalsIgnoreCase(chatEngine)
+            || (inChatScreen && activeTranscript != null && activeTranscript.conversation != null
+                && "acp".equalsIgnoreCase(activeTranscript.conversation.source));
+        String effDisp = (selectedEffort != null && !selectedEffort.isEmpty() && showEffInChip)
             ? (" (" + selectedEffort + ")") : "";
         String fullLabel = provDisp + " \u00b7 " + modelDisp + effDisp;
         if (composerModelLabel != null) {
@@ -5722,6 +5775,8 @@ public class MainActivity extends Activity implements SheetsController.Host {
                 : ("codex".equalsIgnoreCase(selectedProvider) ? theme.GREEN : theme.BLUE_TEXT);
             homeModelChipIcon.setImageDrawable(new AgIcons(ic, col).size(dp(12)));
         }
+        updateModeChipVisual(homeModeChipTv, selectedApprovalMode);
+        updateModeChipVisual(composerModeChipTv, selectedApprovalMode);
         if (homeWorkspaceLabel != null) {
             String wsDisp = "Workspace";
             if (selectedWorkspace != null && !selectedWorkspace.isEmpty()) {
@@ -5810,21 +5865,64 @@ public class MainActivity extends Activity implements SheetsController.Host {
         syncComposerLabels();
         if (composerModelLabel != null) Spring.pop(composerModelLabel, 0.94f);
         syncActiveChatModelToHeaderAndBridge();
+        pushSingleProviderSettingToBridge(p, "gemini".equals(p) ? chatEngine : "",
+            selectedModelId, getProviderEffort(p), getProviderApprovalMode(p));
+    }
+
+    private void updateModeChipVisual(TextView tv, String rawMode) {
+        if (tv == null) return;
+        String m = Models.normalizeApprovalMode(rawMode);
+        String label = "yolo".equals(m) ? "\u26A1 YOLO" : Models.approvalModeShortLabel(m);
+        int fg = "yolo".equals(m) ? Color.WHITE
+            : ("auto".equals(m) ? theme.BLUE_TEXT : theme.MUTED);
+        int bg = "yolo".equals(m) ? theme.AMBER
+            : ("auto".equals(m) ? theme.BLUE_SUBTLE : theme.SURFACE);
+        int border = "yolo".equals(m) ? theme.AMBER
+            : ("auto".equals(m) ? Color.TRANSPARENT : theme.BORDER);
+        tv.setText(label);
+        tv.setTextColor(fg);
+        tv.setBackground(Theme.rect(bg, border, ("yolo".equals(m) || "auto".equals(m)) ? 0 : Math.max(1, dp(0.9f)), dp(99)));
+    }
+
+    private void toggleQuickYoloForActiveProvider() {
+        String norm = Models.normalizeApprovalMode(selectedApprovalMode);
+        String next = "yolo".equals(norm) ? "ask" : "yolo";
+        if ("yolo".equals(next)) haptics.confirm(rootFrame);
+        else haptics.tick(rootFrame);
+        setSelectedApprovalMode(next);
+        if (homeModeChipTv != null && homeModeChipTv.getVisibility() == View.VISIBLE) Spring.pop(homeModeChipTv, 0.92f);
+        if (composerModeChipTv != null && composerModeChipTv.getVisibility() == View.VISIBLE) Spring.pop(composerModeChipTv, 0.92f);
+        String pvName = "claude".equalsIgnoreCase(selectedProvider) ? "Claude"
+            : ("codex".equalsIgnoreCase(selectedProvider) ? "Codex"
+            : ("acp".equalsIgnoreCase(chatEngine) ? "Gemini ACP" : "Gemini"));
+        if ("yolo".equals(next)) {
+            toast("\u26A1 YOLO Mode ON for " + pvName);
+        } else {
+            toast("YOLO Mode OFF \u00b7 Ask Approvals (" + pvName + ")");
+        }
     }
 
     @Override public String getSelectedProvider() { return selectedProvider; }
     @Override public void setSelectedProvider(String provider) {
         String norm = Models.normalizeProviderKey(provider);
         selectedProvider = norm;
+        selectedEffort = prefs.getString("preferredEffort_" + norm, "codex".equals(norm) || "claude".equals(norm) ? "high" : "");
+        selectedApprovalMode = getProviderApprovalMode(norm);
         if (!Models.isModelCompatibleWithProvider(selectedModelId, norm) || selectedModelId.contains("-tiered-")) {
             applyPreferredModelForProvider(norm);
             prefs.edit()
                 .putString("selectedProvider", norm)
                 .putString("modelId", selectedModelId)
                 .putString("modelLabel", selectedModelLabel)
+                .putString("selectedEffort", selectedEffort)
+                .putString("selectedApprovalMode", selectedApprovalMode)
                 .apply();
         } else {
-            prefs.edit().putString("selectedProvider", norm).apply();
+            prefs.edit()
+                .putString("selectedProvider", norm)
+                .putString("selectedEffort", selectedEffort)
+                .putString("selectedApprovalMode", selectedApprovalMode)
+                .apply();
         }
         syncComposerLabels();
     }
@@ -5832,16 +5930,189 @@ public class MainActivity extends Activity implements SheetsController.Host {
     @Override public String getSelectedEffort() { return selectedEffort; }
     @Override public void setSelectedEffort(String effort) {
         selectedEffort = effort != null ? effort : "";
-        prefs.edit().putString("selectedEffort", selectedEffort).apply();
+        String p = Models.normalizeProviderKey(selectedProvider);
+        prefs.edit()
+            .putString("selectedEffort", selectedEffort)
+            .putString("preferredEffort_" + p, selectedEffort)
+            .apply();
         syncComposerLabels();
+        if (composerModelLabel != null) Spring.pop(composerModelLabel, 0.94f);
         syncActiveChatModelToHeaderAndBridge();
+        pushSingleProviderSettingToBridge(p, "gemini".equals(p) ? chatEngine : "",
+            getProviderModelId(p), selectedEffort, getProviderApprovalMode(p));
     }
 
     @Override public String getSelectedApprovalMode() { return selectedApprovalMode; }
     @Override public void setSelectedApprovalMode(String mode) {
-        selectedApprovalMode = mode != null && !mode.isEmpty() ? mode : "ask";
-        prefs.edit().putString("selectedApprovalMode", selectedApprovalMode).apply();
+        selectedApprovalMode = Models.normalizeApprovalMode(mode);
+        String p = Models.normalizeProviderKey(selectedProvider);
+        prefs.edit()
+            .putString("selectedApprovalMode", selectedApprovalMode)
+            .putString("preferredApprovalMode_" + p, selectedApprovalMode)
+            .apply();
+        syncComposerLabels();
         syncActiveChatModelToHeaderAndBridge();
+        pushSingleProviderSettingToBridge(p, "gemini".equals(p) ? chatEngine : "",
+            getProviderModelId(p), getProviderEffort(p), selectedApprovalMode);
+    }
+
+    @Override public String getProviderApprovalMode(String provider) {
+        String p = Models.normalizeProviderKey(provider);
+        return Models.normalizeApprovalMode(prefs.getString("preferredApprovalMode_" + p,
+            p.equals(Models.normalizeProviderKey(selectedProvider)) ? selectedApprovalMode : "ask"));
+    }
+
+    @Override public String getProviderEffort(String provider) {
+        String p = Models.normalizeProviderKey(provider);
+        String def = p.equals(Models.normalizeProviderKey(selectedProvider)) ? selectedEffort : "high";
+        return prefs.getString("preferredEffort_" + p, def);
+    }
+
+    @Override public String getProviderModelId(String provider) {
+        String p = Models.normalizeProviderKey(provider);
+        String saved = prefs.getString("preferredModel_" + p, "");
+        if (Models.isModelCompatibleWithProvider(saved, p) && !saved.contains("-tiered-")) return saved;
+        if (p.equals(Models.normalizeProviderKey(selectedProvider)) && Models.isModelCompatibleWithProvider(selectedModelId, p)) {
+            return selectedModelId;
+        }
+        return Models.defaultModelIdForProvider(p);
+    }
+
+    @Override public void setProviderApprovalMode(String provider, String mode) {
+        String p = Models.normalizeProviderKey(provider);
+        String norm = Models.normalizeApprovalMode(mode);
+        prefs.edit().putString("preferredApprovalMode_" + p, norm).apply();
+        if (p.equals(Models.normalizeProviderKey(selectedProvider))) {
+            setSelectedApprovalMode(norm);
+        } else {
+            pushSingleProviderSettingToBridge(p, "gemini".equals(p) ? chatEngine : "",
+                getProviderModelId(p), getProviderEffort(p), norm);
+        }
+    }
+
+    @Override public void setProviderSettings(String provider, String engine, String model, String effort, String approvalMode) {
+        String p = Models.normalizeProviderKey(provider);
+        String normAppr = Models.normalizeApprovalMode(approvalMode);
+        String cleanEff = effort != null ? effort.trim() : "";
+        String cleanMdl = (model != null && !model.trim().isEmpty()) ? model.trim() : getProviderModelId(p);
+        SharedPreferences.Editor ed = prefs.edit()
+            .putString("preferredModel_" + p, cleanMdl)
+            .putString("preferredEffort_" + p, cleanEff)
+            .putString("preferredApprovalMode_" + p, normAppr);
+        if ("gemini".equals(p) && engine != null && !engine.trim().isEmpty()) {
+            chatEngine = "acp".equalsIgnoreCase(engine) ? "acp" : "desktop";
+            ed.putString("chatEngine", chatEngine);
+        }
+        ed.apply();
+        if (p.equals(Models.normalizeProviderKey(selectedProvider))) {
+            selectedModelId = cleanMdl;
+            selectedModelLabel = formatCatalogOrHumanLabel(p, cleanMdl);
+            selectedEffort = cleanEff;
+            selectedApprovalMode = normAppr;
+            prefs.edit()
+                .putString("modelId", selectedModelId)
+                .putString("modelLabel", selectedModelLabel)
+                .putString("selectedEffort", selectedEffort)
+                .putString("selectedApprovalMode", selectedApprovalMode)
+                .apply();
+            syncComposerLabels();
+            syncActiveChatModelToHeaderAndBridge();
+        }
+        pushSingleProviderSettingToBridge(p, "gemini".equals(p) ? chatEngine : "", cleanMdl, cleanEff, normAppr);
+    }
+
+    @Override public void setYoloAllProviders(boolean yolo) {
+        String next = yolo ? "yolo" : "ask";
+        SharedPreferences.Editor ed = prefs.edit();
+        for (String p : new String[]{"gemini", "codex", "claude"}) {
+            ed.putString("preferredApprovalMode_" + p, next);
+        }
+        selectedApprovalMode = next;
+        ed.putString("selectedApprovalMode", next).apply();
+        syncComposerLabels();
+        syncActiveChatModelToHeaderAndBridge();
+        netExec.execute(() -> {
+            try {
+                JSONObject body = new JSONObject();
+                body.put("yoloAll", yolo);
+                api.updateProviderSettings(body);
+            } catch (Exception e) {
+                Log.w("CybrRemote", "updateProviderSettings(yoloAll) failed: " + e.getMessage());
+            }
+        });
+        toast(yolo ? "\u26A1 YOLO Mode enabled for all providers" : "YOLO Mode disabled (Ask Approvals)");
+    }
+
+    @Override public void loadProviderSettings(final Runnable onLoaded) {
+        netExec.execute(() -> {
+            try {
+                Map<String, Models.ProviderSetting> map = api.getProviderSettings();
+                main.post(() -> {
+                    if (destroyed) return;
+                    if (map != null && !map.isEmpty()) {
+                        SharedPreferences.Editor ed = prefs.edit();
+                        for (Models.ProviderSetting ps : map.values()) {
+                            if (ps == null) continue;
+                            String p = Models.normalizeProviderKey(ps.id);
+                            if (!ps.model.isEmpty() && Models.isModelCompatibleWithProvider(ps.model, p)) {
+                                ed.putString("preferredModel_" + p, ps.model);
+                            }
+                            if (ps.effort != null) ed.putString("preferredEffort_" + p, ps.effort);
+                            if (!ps.approvalMode.isEmpty()) {
+                                ed.putString("preferredApprovalMode_" + p, Models.normalizeApprovalMode(ps.approvalMode));
+                            }
+                            if ("gemini".equals(p) && !ps.engine.isEmpty()) {
+                                chatEngine = "acp".equalsIgnoreCase(ps.engine) ? "acp" : "desktop";
+                                ed.putString("chatEngine", chatEngine);
+                            }
+                        }
+                        ed.apply();
+                        if (!inChatScreen) {
+                            String curP = Models.normalizeProviderKey(selectedProvider);
+                            Models.ProviderSetting curRemote = map.get(curP);
+                            if (curRemote != null) {
+                                if (!curRemote.model.isEmpty() && Models.isModelCompatibleWithProvider(curRemote.model, curP)) {
+                                    selectedModelId = curRemote.model;
+                                    selectedModelLabel = formatCatalogOrHumanLabel(curP, selectedModelId);
+                                }
+                                selectedEffort = curRemote.effort != null ? curRemote.effort : selectedEffort;
+                                selectedApprovalMode = !curRemote.approvalMode.isEmpty()
+                                    ? Models.normalizeApprovalMode(curRemote.approvalMode) : selectedApprovalMode;
+                            }
+                            syncComposerLabels();
+                        }
+                    }
+                    if (onLoaded != null) onLoaded.run();
+                });
+            } catch (Exception e) {
+                Log.w("CybrRemote", "getProviderSettings failed: " + e.getMessage());
+                if (onLoaded != null) main.post(() -> { if (!destroyed) onLoaded.run(); });
+            }
+        });
+    }
+
+    @Override public void onOpenProviderSettingsSheet(String focusProvider) {
+        sheets.showProviderSettingsSheet(focusProvider);
+    }
+
+    private void pushSingleProviderSettingToBridge(final String prov, final String engine,
+                                                   final String model, final String effort,
+                                                   final String approvalMode) {
+        netExec.execute(() -> {
+            try {
+                JSONObject s = new JSONObject();
+                if ("gemini".equals(prov) && engine != null && !engine.isEmpty()) s.put("engine", engine);
+                if (model != null && !model.isEmpty()) s.put("model", model);
+                if (effort != null) s.put("effort", effort);
+                if (approvalMode != null && !approvalMode.isEmpty()) s.put("approvalMode", approvalMode);
+                JSONObject body = new JSONObject();
+                body.put("provider", prov);
+                body.put("settings", s);
+                api.updateProviderSettings(body);
+            } catch (Exception e) {
+                Log.w("CybrRemote", "pushSingleProviderSettingToBridge failed: " + e.getMessage());
+            }
+        });
     }
 
     private void syncActiveChatModelToHeaderAndBridge() {
@@ -5865,10 +6136,10 @@ public class MainActivity extends Activity implements SheetsController.Host {
                     setComposerTarget("followup");
                 }
                 toast("Next send continues in Follow-up with " + Models.formatModelHuman(selectedModelId));
+                return;
             } else if (!selectedModelId.isEmpty() && selectedModelId.equalsIgnoreCase(conv.activeModel) && "followup".equals(composerTarget)) {
                 setComposerTarget("reply");
             }
-            return;
         }
         lastManualModelConvId = openConvId;
         lastManualModelChangeAtMs = System.currentTimeMillis();
@@ -6313,7 +6584,8 @@ public class MainActivity extends Activity implements SheetsController.Host {
                                       final String targetModel, final String prompt) {
         if (convId == null || convId.isEmpty()) return;
         toast("Handing off to " + targetProvider + "\u2026");
-        runBridgeCall(() -> api.handoffConversation(convId, targetProvider, targetModel, chatEngine, selectedWorkspace, prompt),
+        runBridgeCall(() -> api.handoffConversation(convId, targetProvider, targetModel, chatEngine,
+                selectedWorkspace, prompt, getProviderEffort(targetProvider), getProviderApprovalMode(targetProvider)),
             created -> {
                 fetchConversations(false);
                 if (created != null && !created.id.isEmpty()) openConversation(created);
@@ -6327,7 +6599,8 @@ public class MainActivity extends Activity implements SheetsController.Host {
         toast("Moving conversation into ACP\u2026");
         String mdl = (conv.activeModel != null && !conv.activeModel.isEmpty() && !conv.activeModel.contains("-tiered-"))
             ? conv.activeModel : selectedModelId;
-        runBridgeCall(() -> api.handoffConversation(conv.id, "gemini", mdl, "acp", selectedWorkspace, ""),
+        runBridgeCall(() -> api.handoffConversation(conv.id, "gemini", mdl, "acp",
+                selectedWorkspace, "", selectedEffort, selectedApprovalMode),
             created -> {
                 fetchConversations(false);
                 if (created != null && !created.id.isEmpty()) openConversation(created);

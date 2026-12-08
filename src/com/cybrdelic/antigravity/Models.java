@@ -7,8 +7,10 @@ import java.text.SimpleDateFormat;
 import java.util.ArrayList;
 import java.util.Calendar;
 import java.util.Date;
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Locale;
+import java.util.Map;
 import java.util.TimeZone;
 
 final class Models {
@@ -617,6 +619,54 @@ final class Models {
         String baseUrl = "";
         long latencyMs;
         String error = "";
+    }
+
+    static final class ProviderSetting {
+        String id = "gemini"; // gemini | codex | claude
+        String engine = "desktop"; // desktop | acp
+        String model = "";
+        String effort = "";
+        String approvalMode = "ask"; // ask | auto | plan | yolo
+        boolean yoloEnabled;
+        boolean configured = true;
+        boolean acpInstalled;
+        boolean lsConnected;
+        String approvalPolicy = "";
+        String sandbox = "";
+        String permissionMode = "";
+        String acpMode = "";
+        String authMode = "";
+        String desktopNote = "";
+    }
+
+    static Map<String, ProviderSetting> parseProviderSettingsResponse(JSONObject obj) {
+        Map<String, ProviderSetting> out = new LinkedHashMap<>();
+        if (obj == null) return out;
+        JSONObject provs = obj.optJSONObject("providers");
+        if (provs == null) return out;
+        String[] keys = {"gemini", "codex", "claude"};
+        for (String key : keys) {
+            JSONObject po = provs.optJSONObject(key);
+            if (po == null) continue;
+            ProviderSetting ps = new ProviderSetting();
+            ps.id = normalizeProviderKey(po.optString("id", key));
+            ps.engine = po.optString("engine", "desktop");
+            ps.model = po.optString("model", "");
+            ps.effort = po.optString("effort", "");
+            ps.approvalMode = normalizeApprovalMode(po.optString("approvalMode", "ask"));
+            ps.yoloEnabled = po.optBoolean("yoloEnabled", "yolo".equals(ps.approvalMode));
+            ps.configured = po.optBoolean("configured", true);
+            ps.acpInstalled = po.optBoolean("acpInstalled", false);
+            ps.lsConnected = po.optBoolean("lsConnected", false);
+            ps.approvalPolicy = po.optString("approvalPolicy", "");
+            ps.sandbox = po.optString("sandbox", "");
+            ps.permissionMode = po.optString("permissionMode", "");
+            ps.acpMode = po.optString("acpMode", "");
+            ps.authMode = po.optString("authMode", "");
+            ps.desktopNote = po.optString("desktopNote", "");
+            out.put(key, ps);
+        }
+        return out;
     }
 
     static ConversationItem parseConversation(JSONObject o) {
@@ -1333,6 +1383,39 @@ final class Models {
         if ("claude".equals(p)) return "opus";
         if ("codex".equals(p)) return "gpt-6.2-sol";
         return "gemini-4-neon-high";
+    }
+
+    static String normalizeApprovalMode(String raw) {
+        if (raw == null) return "ask";
+        String m = raw.trim().toLowerCase(Locale.US);
+        if ("yolo".equals(m) || "danger".equals(m) || "danger-full-access".equals(m)
+                || "bypass".equals(m) || "bypasspermissions".equals(m) || "full_bypass".equals(m)) {
+            return "yolo";
+        }
+        if ("auto".equals(m) || "full_auto".equals(m) || "full-auto".equals(m)
+                || "acceptedits".equals(m) || "accept-edits".equals(m) || "accept_edits".equals(m)) {
+            return "auto";
+        }
+        if ("plan".equals(m) || "read_only".equals(m) || "read-only".equals(m)) {
+            return "plan";
+        }
+        return "ask";
+    }
+
+    static String approvalModeShortLabel(String raw) {
+        String m = normalizeApprovalMode(raw);
+        if ("yolo".equals(m)) return "YOLO";
+        if ("auto".equals(m)) return "Auto";
+        if ("plan".equals(m)) return "Plan";
+        return "Ask";
+    }
+
+    static String approvalModeHumanLabel(String raw) {
+        String m = normalizeApprovalMode(raw);
+        if ("yolo".equals(m)) return "YOLO Bypass";
+        if ("auto".equals(m)) return "Auto Edits";
+        if ("plan".equals(m)) return "Plan / Read-Only";
+        return "Ask Approvals";
     }
 
     static boolean isModelCompatibleWithProvider(String modelId, String provider) {

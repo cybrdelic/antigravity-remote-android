@@ -1,5 +1,6 @@
 package com.cybrdelic.antigravity;
 
+import java.util.Map;
 import java.util.Objects;
 import org.json.JSONObject;
 
@@ -81,6 +82,28 @@ final class ConversationProgressDisplayTest {
         cOld.updateTime = "2020-01-01T12:00:00Z";
         eq(true, Models.isConversationToday(cToday, todayStart));
         eq(false, Models.isConversationToday(cOld, todayStart));
+
+        eq("yolo", Models.normalizeApprovalMode("bypassPermissions"));
+        eq("yolo", Models.normalizeApprovalMode("danger-full-access"));
+        eq("auto", Models.normalizeApprovalMode("acceptEdits"));
+        eq("plan", Models.normalizeApprovalMode("read-only"));
+        eq("ask", Models.normalizeApprovalMode("unknown"));
+        eq("YOLO", Models.approvalModeShortLabel("yolo"));
+        eq("Plan / Read-Only", Models.approvalModeHumanLabel("plan"));
+
+        JSONObject settingsJson = new JSONObject()
+            .put("providers", new JSONObject()
+                .put("gemini", new JSONObject().put("engine", "acp").put("effort", "xhigh").put("approvalMode", "yolo").put("yoloEnabled", true))
+                .put("codex", new JSONObject().put("model", "gpt-5.4").put("approvalMode", "plan").put("sandbox", "read-only"))
+                .put("claude", new JSONObject().put("model", "claude-opus-4-6").put("approvalMode", "auto").put("permissionMode", "acceptEdits")));
+        Map<String, Models.ProviderSetting> parsedSettings = Models.parseProviderSettingsResponse(settingsJson);
+        eq(3, parsedSettings.size());
+        eq("acp", parsedSettings.get("gemini").engine);
+        eq("yolo", parsedSettings.get("gemini").approvalMode);
+        eq(true, parsedSettings.get("gemini").yoloEnabled);
+        eq("plan", parsedSettings.get("codex").approvalMode);
+        eq("read-only", parsedSettings.get("codex").sandbox);
+        eq("auto", parsedSettings.get("claude").approvalMode);
 
         System.out.println(count + " conversation progress display checks passed");
     }

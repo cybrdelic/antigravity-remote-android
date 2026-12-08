@@ -4,6 +4,7 @@ import fsp from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { codexUsage } from "./provider-usage.mjs";
+import { normalizeApprovalMode } from "./provider-settings.mjs";
 import { buildTurnOutcomeEvent, cleanTitle as stripTitle, clip, inferContextLimit, sha32, stringifyCompact, toIsoFromMs, toIsoFromSeconds } from "./shared-utils.mjs";
 
 const CLIENT_INFO = {
@@ -63,14 +64,14 @@ function countDiffLines(diff) {
 }
 
 function approvalToCodex(mode) {
-  const m = String(mode || "").toLowerCase().trim();
-  if (m === "yolo" || m === "danger" || m === "danger-full-access") {
+  const m = normalizeApprovalMode(mode, "ask");
+  if (m === "yolo") {
     return { approvalPolicy: "never", sandbox: "danger-full-access" };
   }
-  if (m === "auto" || m === "full_auto" || m === "never") {
+  if (m === "auto") {
     return { approvalPolicy: "never", sandbox: "workspace-write" };
   }
-  if (m === "read_only" || m === "read-only" || m === "plan") {
+  if (m === "plan") {
     return { approvalPolicy: "on-request", sandbox: "read-only" };
   }
   return { approvalPolicy: "on-request", sandbox: "workspace-write" };
@@ -1194,7 +1195,10 @@ export class CodexManager {
     const cwd = live?.cwd || thread.cwd || "";
     const model = ann.model || live?.model || thread.model || "";
     const effort = ann.effort || live?.reasoningEffort || thread.reasoningEffort || "";
-    const approvalMode = ann.approvalMode || (live?.approvalPolicy === "never" ? "auto" : "ask");
+    const inferredApproval = live?.approvalPolicy === "never"
+      ? (live?.sandbox === "danger-full-access" ? "yolo" : "auto")
+      : (live?.sandbox === "read-only" ? "plan" : "ask");
+    const approvalMode = normalizeApprovalMode(ann.approvalMode) || inferredApproval;
     const isArchived = archivedOverride !== null
       ? Boolean(archivedOverride)
       : (ann.archived !== undefined ? Boolean(ann.archived) : false);
@@ -1677,11 +1681,12 @@ export class CodexManager {
     const meta = this.metaByRawId.get(rawId) || {};
     const safeModel = sanitizeCodexModel(model);
     const effectiveModel = safeModel || sanitizeCodexModel(live.model);
-    const { approvalPolicy, sandbox } = approvalMode
-      ? approvalToCodex(approvalMode)
+    const normApproval = normalizeApprovalMode(approvalMode);
+    const { approvalPolicy, sandbox } = normApproval
+      ? approvalToCodex(normApproval)
       : { approvalPolicy: live.approvalPolicy || "on-request", sandbox: live.sandbox || "workspace-write" };
 
-    if (!live.loadedOnServer) {
+    if (!live.loadedOnServer || (normApproval && sandbox !== live.sandbox)) {
       await this.sendRequest("thread/resume", {
         threadId: rawId,
         excludeTurns: true,
@@ -1858,8 +1863,14 @@ export class CodexManager {
       if (live) live.effort = patch.effort;
     }
     if (typeof approvalMode === "string" && approvalMode.trim()) {
-      patch.approvalMode = approvalMode.trim();
-      if (live) live.approvalMode = patch.approvalMode;
+      const norm = normalizeApprovalMode(approvalMode, approvalMode.trim());
+      patch.approvalMode = norm;
+      if (live) {
+        live.approvalMode = norm;
+        const mapped = approvalToCodex(norm);
+        live.approvalPolicy = mapped.approvalPolicy;
+        live.sandbox = mapped.sandbox;
+      }
     }
     const saved = this.annotations?.update(convId, patch) || patch;
     this.invalidateTranscript(rawId);

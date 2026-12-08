@@ -448,6 +448,56 @@ final class SettingsThemeSheets {
             qRow.addView(chip);
         }
 
+        // Providers, YOLO Mode & Per-Provider Defaults
+        body.addView(UiWidgets.text(ctx, "Providers & YOLO Mode", 12.5f, th.MUTED, true));
+        LinearLayout provCard = new LinearLayout(ctx);
+        provCard.setOrientation(LinearLayout.VERTICAL);
+        provCard.setBackground(Theme.rect(th.SURFACE, th.BORDER, Math.max(1, Theme.dp(ctx, 1f)), Theme.dp(ctx, 12)));
+        LinearLayout.LayoutParams pvLp = new LinearLayout.LayoutParams(
+            ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        pvLp.topMargin = Theme.dp(ctx, 6);
+        pvLp.bottomMargin = Theme.dp(ctx, 14);
+        body.addView(provCard, pvLp);
+
+        final TextView provSummaryTv = UiWidgets.text(ctx, buildAllProvidersSummary(), 11.5f, th.FAINT, false);
+        provSummaryTv.setPadding(Theme.dp(ctx, 12), Theme.dp(ctx, 10), Theme.dp(ctx, 12), Theme.dp(ctx, 2));
+        provCard.addView(provSummaryTv);
+
+        boolean allYoloNow = "yolo".equals(host.getProviderApprovalMode("gemini"))
+            && "yolo".equals(host.getProviderApprovalMode("codex"))
+            && "yolo".equals(host.getProviderApprovalMode("claude"));
+        provCard.addView(ctrl.switchRow("\u26A1 YOLO Mode (All Providers)",
+            "Auto-approve tools & edits on Codex, Claude & Gemini ACP",
+            allYoloNow, newOn -> {
+                host.setYoloAllProviders(newOn);
+                provSummaryTv.setText(buildAllProvidersSummary());
+            }));
+        provCard.addView(UiWidgets.hairline(ctx, th, 12));
+
+        LinearLayout allProvRow = new LinearLayout(ctx);
+        allProvRow.setOrientation(LinearLayout.HORIZONTAL);
+        allProvRow.setGravity(Gravity.CENTER_VERTICAL);
+        allProvRow.setPadding(Theme.dp(ctx, 12), Theme.dp(ctx, 11), Theme.dp(ctx, 12), Theme.dp(ctx, 11));
+        allProvRow.setBackground(Theme.hoverBg(Color.TRANSPARENT, th.SURFACE_HOVER, Theme.dp(ctx, 10)));
+        allProvRow.setClickable(true);
+        Spring.attachPressSpring(allProvRow, 0.985f);
+        allProvRow.setOnClickListener(v -> {
+            host.haptics().tick(v);
+            showProviderSettingsSheet(host.getSelectedProvider());
+        });
+        ImageView apIc = new ImageView(ctx);
+        apIc.setImageDrawable(new AgIcons("settings", th.BLUE_TEXT).size(Theme.dp(ctx, 16)));
+        allProvRow.addView(apIc, new LinearLayout.LayoutParams(Theme.dp(ctx, 16), Theme.dp(ctx, 16)));
+        LinearLayout apCol = new LinearLayout(ctx);
+        apCol.setOrientation(LinearLayout.VERTICAL);
+        LinearLayout.LayoutParams apcLp = new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f);
+        apcLp.leftMargin = Theme.dp(ctx, 10);
+        apCol.addView(UiWidgets.text(ctx, "Configure Each Provider", 13.5f, th.INK, true));
+        apCol.addView(UiWidgets.text(ctx, "Gemini ACP/Desktop, Codex & Claude models, effort & YOLO", 11.5f, th.FAINT, false));
+        allProvRow.addView(apCol, apcLp);
+        allProvRow.addView(UiWidgets.boldText(ctx, "Open \u203a", 12f, th.BLUE_TEXT));
+        provCard.addView(allProvRow);
+
         // Liquid Glass & Global Illumination atmosphere control
         body.addView(UiWidgets.text(ctx, "Glass & GI Atmosphere", 12.5f, th.MUTED, true));
         LinearLayout glassSeg = new LinearLayout(ctx);
@@ -727,5 +777,233 @@ final class SettingsThemeSheets {
         body.addView(ctrl.diagLine("Codex App-Server", host.api().isLastCodexEnabled() ? "Ready" : "Not configured"));
         body.addView(ctrl.diagLine("Claude Code SDK", host.api().isLastClaudeEnabled() ? "Ready" : "Not configured"));
         body.addView(ctrl.diagLine("Android", "API " + Build.VERSION.SDK_INT + " (" + Build.VERSION.RELEASE + ")"));
+    }
+
+    private String buildAllProvidersSummary() {
+        return "Gemini: " + Models.approvalModeShortLabel(host.getProviderApprovalMode("gemini"))
+            + ("acp".equalsIgnoreCase(host.getChatEngine()) ? " (ACP)" : " (Desktop)")
+            + " \u00b7 Codex: " + Models.approvalModeShortLabel(host.getProviderApprovalMode("codex"))
+            + " \u00b7 Claude: " + Models.approvalModeShortLabel(host.getProviderApprovalMode("claude"));
+    }
+
+    void showProviderSettingsSheet(final String focusProvider) {
+        final Theme th = host.theme();
+        boolean morph = ctrl.isModalAlive();
+        FrameLayout refreshBtn = UiWidgets.framelessIconBtn(ctx, th, "refresh", th.MUTED, 16, 32, v -> {
+            host.haptics().tick(v);
+            Spring.springRotation(v, 360f, 520f, 28f);
+            host.loadProviderSettings(() -> showProviderSettingsSheet(focusProvider));
+        });
+        LinearLayout sheet = ctrl.openBottomSheet("Provider Settings & YOLO", refreshBtn, !morph);
+
+        ScrollView sv = new ScrollView(ctx);
+        sv.setLayoutParams(new LinearLayout.LayoutParams(
+            ViewGroup.LayoutParams.MATCH_PARENT, ctrl.capSheetBodyPx(520)));
+        sheet.addView(sv);
+
+        LinearLayout body = new LinearLayout(ctx);
+        body.setOrientation(LinearLayout.VERTICAL);
+        sv.addView(body);
+
+        boolean allYolo = "yolo".equals(host.getProviderApprovalMode("gemini"))
+            && "yolo".equals(host.getProviderApprovalMode("codex"))
+            && "yolo".equals(host.getProviderApprovalMode("claude"));
+        LinearLayout masterCard = new LinearLayout(ctx);
+        masterCard.setOrientation(LinearLayout.VERTICAL);
+        masterCard.setBackground(Theme.rect(allYolo ? Theme.withAlpha(th.AMBER, 24) : th.SURFACE,
+            allYolo ? th.AMBER : th.BORDER, Math.max(1, Theme.dp(ctx, 1f)), Theme.dp(ctx, 12)));
+        LinearLayout.LayoutParams mcLp = new LinearLayout.LayoutParams(
+            ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        mcLp.bottomMargin = Theme.dp(ctx, 12);
+        body.addView(masterCard, mcLp);
+        masterCard.addView(ctrl.switchRow("\u26A1 Global YOLO Mode (All Providers)",
+            "Enable full auto-approval across Gemini ACP, Codex & Claude Code",
+            allYolo, newOn -> {
+                host.setYoloAllProviders(newOn);
+                showProviderSettingsSheet(focusProvider);
+            }));
+
+        String normFocus = Models.normalizeProviderKey(focusProvider);
+        String[] order;
+        if ("codex".equals(normFocus)) order = new String[]{"codex", "claude", "gemini"};
+        else if ("claude".equals(normFocus)) order = new String[]{"claude", "codex", "gemini"};
+        else order = new String[]{"gemini", "codex", "claude"};
+
+        for (String provKey : order) {
+            body.addView(buildProviderSettingsCard(provKey, provKey.equals(normFocus), focusProvider));
+        }
+    }
+
+    private View buildProviderSettingsCard(final String provKey, final boolean highlighted, final String focusProvider) {
+        final Theme th = host.theme();
+        final boolean isGemini = "gemini".equals(provKey);
+        final boolean isCodex = "codex".equals(provKey);
+        final String displayTitle = isGemini ? "Gemini (Antigravity)"
+            : (isCodex ? "Codex App-Server" : "Claude Code SDK");
+        final String iconName = isGemini ? "gemini" : (isCodex ? "codex" : "claude");
+        final int iconColor = isGemini ? th.BLUE_TEXT : (isCodex ? th.GREEN : th.AMBER);
+        final String pickerProvKey = "claude".equals(provKey) ? "claude-code" : provKey;
+
+        Map<String, Models.ProviderSetting> cached = host.api().getCachedProviderSettings();
+        Models.ProviderSetting remote = cached != null ? cached.get(provKey) : null;
+
+        final String curModel = host.getProviderModelId(provKey);
+        final String curEff = host.getProviderEffort(provKey);
+        final String curAppr = Models.normalizeApprovalMode(host.getProviderApprovalMode(provKey));
+        final String curEngine = isGemini
+            ? ("acp".equalsIgnoreCase(host.getChatEngine()) ? "acp" : "desktop") : "";
+        final boolean isYolo = "yolo".equals(curAppr);
+
+        LinearLayout card = new LinearLayout(ctx);
+        card.setOrientation(LinearLayout.VERTICAL);
+        card.setPadding(Theme.dp(ctx, 12), Theme.dp(ctx, 11), Theme.dp(ctx, 12), Theme.dp(ctx, 11));
+        int borderCol = isYolo ? th.AMBER : (highlighted ? th.BLUE : th.BORDER);
+        card.setBackground(Theme.rect(th.SURFACE, borderCol,
+            Math.max(1, Theme.dp(ctx, isYolo || highlighted ? 1.2f : 1f)), Theme.dp(ctx, 12)));
+        LinearLayout.LayoutParams cLp = new LinearLayout.LayoutParams(
+            ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        cLp.bottomMargin = Theme.dp(ctx, 12);
+        card.setLayoutParams(cLp);
+
+        // Card header: Icon + Name + Status badge + Default Model button
+        LinearLayout hdr = new LinearLayout(ctx);
+        hdr.setOrientation(LinearLayout.HORIZONTAL);
+        hdr.setGravity(Gravity.CENTER_VERTICAL);
+        ImageView iv = new ImageView(ctx);
+        iv.setImageDrawable(new AgIcons(iconName, iconColor).size(Theme.dp(ctx, 16)));
+        hdr.addView(iv, new LinearLayout.LayoutParams(Theme.dp(ctx, 16), Theme.dp(ctx, 16)));
+
+        LinearLayout titleCol = new LinearLayout(ctx);
+        titleCol.setOrientation(LinearLayout.VERTICAL);
+        LinearLayout.LayoutParams tcLp = new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f);
+        tcLp.leftMargin = Theme.dp(ctx, 8);
+        titleCol.addView(UiWidgets.text(ctx, displayTitle, 14f, th.INK, true));
+        String statusStr;
+        if (isGemini) {
+            statusStr = (host.api().isLastAgyReady() ? "ACP Ready" : "ACP CLI")
+                + (host.api().isLastLsConnected() ? " \u00b7 Desktop Live" : "");
+        } else if (isCodex) {
+            statusStr = host.api().isLastCodexEnabled() ? "App-Server Ready" : "Not configured";
+        } else {
+            statusStr = host.api().isLastClaudeEnabled()
+                ? ("SDK Ready" + (remote != null && !remote.authMode.isEmpty() ? " \u00b7 " + remote.authMode : ""))
+                : "Not configured";
+        }
+        titleCol.addView(UiWidgets.text(ctx, statusStr, 11f, th.FAINT, false));
+        hdr.addView(titleCol, tcLp);
+
+        TextView modelPill = UiWidgets.boldText(ctx, Models.formatModelHuman(curModel) + " \u203a", 11f, th.BLUE_TEXT);
+        modelPill.setPadding(Theme.dp(ctx, 9), Theme.dp(ctx, 5), Theme.dp(ctx, 9), Theme.dp(ctx, 5));
+        modelPill.setBackground(Theme.rect(th.BLUE_SUBTLE, Color.TRANSPARENT, 0, Theme.dp(ctx, 8)));
+        modelPill.setClickable(true);
+        Spring.attachPressSpring(modelPill, 0.94f);
+        modelPill.setOnClickListener(v -> {
+            host.haptics().tick(v);
+            host.setSelectedProvider("claude".equals(provKey) ? "claude" : provKey);
+            ctrl.showModelPicker(false, pickerProvKey, false);
+        });
+        hdr.addView(modelPill);
+        card.addView(hdr);
+
+        if (isGemini) {
+            card.addView(UiWidgets.text(ctx, "Execution Engine", 11.5f, th.MUTED, true));
+            ((ViewGroup.MarginLayoutParams) card.getChildAt(card.getChildCount() - 1).getLayoutParams()).topMargin = Theme.dp(ctx, 9);
+            String[][] engOpts = {{"desktop", "Desktop Sync"}, {"acp", "Interactive ACP"}};
+            card.addView(buildSettingChipRow(engOpts, curEngine, false, picked -> {
+                host.setChatEngine(picked);
+                host.setProviderSettings("gemini", picked, curModel, curEff, curAppr);
+                showProviderSettingsSheet(focusProvider);
+            }));
+        }
+
+        // Default Thinking / Reasoning Effort
+        TextView effLbl = UiWidgets.text(ctx, isGemini ? "Thinking Level (ACP)" : "Reasoning Effort", 11.5f, th.MUTED, true);
+        LinearLayout.LayoutParams elLp = new LinearLayout.LayoutParams(
+            ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        elLp.topMargin = Theme.dp(ctx, 9);
+        elLp.bottomMargin = Theme.dp(ctx, 4);
+        card.addView(effLbl, elLp);
+        String[][] effOpts = "claude".equals(provKey)
+            ? new String[][]{{"low", "Low"}, {"medium", "Medium"}, {"high", "High"}, {"max", "Max"}}
+            : new String[][]{{"low", "Low"}, {"medium", "Medium"}, {"high", "High"}, {"xhigh", "XHigh"}};
+        String activeEff = (curEff == null || curEff.isEmpty()) ? "high" : curEff;
+        card.addView(buildSettingChipRow(effOpts, activeEff, false, picked -> {
+            host.setProviderSettings(provKey, curEngine, curModel, picked, curAppr);
+            showProviderSettingsSheet(focusProvider);
+        }));
+
+        // Execution & YOLO Permission Mode
+        TextView modeLbl = UiWidgets.text(ctx, "Permission & YOLO Mode", 11.5f, th.MUTED, true);
+        LinearLayout.LayoutParams mlLp = new LinearLayout.LayoutParams(
+            ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        mlLp.topMargin = Theme.dp(ctx, 9);
+        mlLp.bottomMargin = Theme.dp(ctx, 4);
+        card.addView(modeLbl, mlLp);
+        String[][] apprOpts = {
+            {"ask", "Ask"},
+            {"auto", "Auto Edits"},
+            {"plan", "Plan"},
+            {"yolo", "\u26A1 YOLO"}
+        };
+        card.addView(buildSettingChipRow(apprOpts, curAppr, true, picked -> {
+            host.setProviderApprovalMode(provKey, picked);
+            showProviderSettingsSheet(focusProvider);
+        }));
+
+        String desc;
+        if (isCodex) {
+            desc = isYolo ? "Codex policy: approvalPolicy=never \u00b7 sandbox=danger-full-access"
+                : ("plan".equals(curAppr) ? "Codex policy: on-request \u00b7 read-only sandbox"
+                : ("auto".equals(curAppr) ? "Codex policy: never \u00b7 workspace-write sandbox"
+                : "Codex policy: on-request \u00b7 workspace-write sandbox"));
+        } else if (isGemini) {
+            if ("acp".equals(curEngine)) {
+                desc = isYolo ? "Interactive ACP auto-approves tool requests & shell commands (questions still ask)."
+                    : "Interactive ACP mode: " + Models.approvalModeHumanLabel(curAppr);
+            } else {
+                desc = "Desktop Sync follows your PC Antigravity IDE approval policy; switch Engine above to Interactive ACP for YOLO.";
+            }
+        } else {
+            desc = isYolo ? "Claude permissionMode=bypassPermissions (auto-approves tools & skips questions)"
+                : "Claude permissionMode=" + ("auto".equals(curAppr) ? "acceptEdits" : ("plan".equals(curAppr) ? "plan" : "default"));
+        }
+        TextView descTv = UiWidgets.text(ctx, desc, 11f, isYolo ? th.AMBER : th.FAINT, false);
+        LinearLayout.LayoutParams dLp = new LinearLayout.LayoutParams(
+            ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        dLp.topMargin = Theme.dp(ctx, 6);
+        card.addView(descTv, dLp);
+
+        return card;
+    }
+
+    private View buildSettingChipRow(final String[][] opts, final String activeKey,
+                                     final boolean highlightYolo, final SheetsController.TextSubmitCallback onPick) {
+        final Theme th = host.theme();
+        HorizontalScrollView hsv = new HorizontalScrollView(ctx);
+        hsv.setHorizontalScrollBarEnabled(false);
+        LinearLayout row = new LinearLayout(ctx);
+        row.setOrientation(LinearLayout.HORIZONTAL);
+        for (final String[] opt : opts) {
+            final boolean sel = opt[0].equalsIgnoreCase(activeKey);
+            final boolean isYolo = highlightYolo && "yolo".equals(opt[0]);
+            int fg = sel ? (isYolo ? Color.WHITE : th.ON_BLUE) : (isYolo ? th.AMBER : th.MUTED);
+            int bg = sel ? (isYolo ? th.AMBER : th.BLUE) : th.BG;
+            int border = isYolo && !sel ? th.AMBER : th.BORDER;
+            TextView ch = UiWidgets.text(ctx, opt[1], 11.5f, fg, sel || isYolo);
+            ch.setPadding(Theme.dp(ctx, 10), Theme.dp(ctx, 5.5f), Theme.dp(ctx, 10), Theme.dp(ctx, 5.5f));
+            ch.setBackground(Theme.rect(bg, border, sel ? 0 : Math.max(1, Theme.dp(ctx, 1f)), Theme.dp(ctx, 8)));
+            LinearLayout.LayoutParams clp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+            clp.rightMargin = Theme.dp(ctx, 6);
+            ch.setLayoutParams(clp);
+            Spring.attachPressSpring(ch, 0.94f);
+            ch.setOnClickListener(v -> {
+                host.haptics().tick(v);
+                onPick.onSubmit(opt[0]);
+            });
+            row.addView(ch);
+        }
+        hsv.addView(row);
+        return hsv;
     }
 }

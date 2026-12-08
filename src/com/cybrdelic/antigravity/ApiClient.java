@@ -83,6 +83,7 @@ final class ApiClient {
         return t;
     });
     private volatile List<Models.ProviderModelCatalog> cachedProviderCatalogs = null;
+    private volatile Map<String, Models.ProviderSetting> cachedProviderSettings = null;
     private volatile List<ProviderLimits.BankedReset> lastGeminiBankedResets = Collections.emptyList();
     private volatile String lanUrl;
     private volatile String tailscaleUrl;
@@ -509,6 +510,24 @@ final class ApiClient {
 
     List<Models.ProviderModelCatalog> getCachedProviderModels() {
         return cachedProviderCatalogs;
+    }
+
+    Map<String, Models.ProviderSetting> getProviderSettings() throws Exception {
+        JSONObject obj = requestApi("/api/settings/providers", "GET", null, 12000);
+        Map<String, Models.ProviderSetting> parsed = Models.parseProviderSettingsResponse(obj);
+        if (!parsed.isEmpty()) cachedProviderSettings = parsed;
+        return parsed;
+    }
+
+    Map<String, Models.ProviderSetting> getCachedProviderSettings() {
+        return cachedProviderSettings;
+    }
+
+    Map<String, Models.ProviderSetting> updateProviderSettings(JSONObject body) throws Exception {
+        JSONObject obj = requestApi("/api/settings/providers", "PATCH", body != null ? body : new JSONObject(), 12000);
+        Map<String, Models.ProviderSetting> parsed = Models.parseProviderSettingsResponse(obj);
+        if (!parsed.isEmpty()) cachedProviderSettings = parsed;
+        return parsed;
     }
 
     WorkspacesListing getWorkspaces() throws Exception {
@@ -1154,12 +1173,21 @@ final class ApiClient {
     Models.ConversationItem handoffConversation(String sourceConvId, String targetProvider,
                                                 String targetModel, String targetEngine,
                                                 String cwd, String prompt) throws Exception {
+        return handoffConversation(sourceConvId, targetProvider, targetModel, targetEngine, cwd, prompt, "", "");
+    }
+
+    Models.ConversationItem handoffConversation(String sourceConvId, String targetProvider,
+                                                String targetModel, String targetEngine,
+                                                String cwd, String prompt,
+                                                String effort, String approvalMode) throws Exception {
         JSONObject body = new JSONObject();
         body.put("targetProvider", targetProvider != null ? targetProvider : "");
         if (targetModel != null && !targetModel.isEmpty()) body.put("targetModel", targetModel);
         if (targetEngine != null && !targetEngine.isEmpty()) body.put("targetEngine", targetEngine);
         if (cwd != null && !cwd.isEmpty()) body.put("cwd", cwd);
         if (prompt != null && !prompt.isEmpty()) body.put("prompt", prompt);
+        if (effort != null && !effort.isEmpty()) body.put("effort", effort);
+        if (approvalMode != null && !approvalMode.isEmpty()) body.put("approvalMode", approvalMode);
         String path = "/api/conversations/" + URLEncoder.encode(sourceConvId, "UTF-8") + "/handoff";
         JSONObject res = requestApi(path, "POST", body, 45000);
         Models.ConversationItem conv = Models.parseConversation(res.optJSONObject("conversation"));

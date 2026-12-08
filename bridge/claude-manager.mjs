@@ -6,6 +6,7 @@ import path from "node:path";
 import { ClaudeImagePool, claudeRichItems, detectClaudeExternalActivity, safeMarkdown } from "./claude-rich-history.mjs";
 import { readLocalClaudeModelCatalogue } from "./provider-models.mjs";
 import { claudeUsage, writeUsageCapture } from "./provider-usage.mjs";
+import { normalizeApprovalMode } from "./provider-settings.mjs";
 import { buildTurnOutcomeEvent, clip, sha32, toIsoFromMs } from "./shared-utils.mjs";
 
 export function claudeConvId(rawSessionId) {
@@ -49,10 +50,10 @@ export function sanitizeClaudeCodeModel(candidate, fallback = "") {
 }
 
 function approvalToClaude(mode) {
-  const m = String(mode || "").toLowerCase().trim();
-  if (m === "yolo" || m === "danger" || m === "bypasspermissions") return "bypassPermissions";
-  if (m === "auto" || m === "acceptEdits".toLowerCase()) return "acceptEdits";
-  if (m === "plan" || m === "read_only" || m === "read-only") return "plan";
+  const m = normalizeApprovalMode(mode, "ask");
+  if (m === "yolo") return "bypassPermissions";
+  if (m === "auto") return "acceptEdits";
+  if (m === "plan") return "plan";
   return "default";
 }
 
@@ -771,7 +772,7 @@ export class ClaudeManager {
       model: chosenModel,
       ...(chosenEffort ? { effort: chosenEffort } : {}),
       permissionMode: mode,
-      ...(mode === "bypassPermissions" ? { allowDangerouslySkipPermissions: true } : {}),
+      allowDangerouslySkipPermissions: true,
       settingSources: ["user", "project", "local"],
       tools: { type: "preset", preset: "claude_code" },
       includePartialMessages: true,
@@ -801,6 +802,9 @@ export class ClaudeManager {
     const reqId = opts?.toolUseID || randomUUID();
     const signal = opts?.signal;
     const isQuestion = toolName === "AskUserQuestion";
+    if (!isQuestion && normalizeApprovalMode(live.approvalMode) === "yolo") {
+      return Promise.resolve({ behavior: "allow", updatedInput: input || {}, toolUseID: opts?.toolUseID });
+    }
 
     return new Promise((resolve) => {
       const cleanupAbort = () => {
@@ -1275,10 +1279,11 @@ export class ClaudeManager {
       }
     }
     if (typeof approvalMode === "string" && approvalMode.trim()) {
-      patch.approvalMode = approvalMode.trim();
+      const norm = normalizeApprovalMode(approvalMode, approvalMode.trim());
+      patch.approvalMode = norm;
       if (live) {
-        live.approvalMode = patch.approvalMode;
-        if (live.query) await live.query.setPermissionMode(approvalToClaude(patch.approvalMode)).catch(() => {});
+        live.approvalMode = norm;
+        if (live.query) await live.query.setPermissionMode(approvalToClaude(norm)).catch(() => {});
       }
     }
     const saved = this.annotations?.update(convId, patch) || patch;

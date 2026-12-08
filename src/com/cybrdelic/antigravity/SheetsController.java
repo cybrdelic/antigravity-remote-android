@@ -67,6 +67,14 @@ final class SheetsController {
         default void setSelectedEffort(String effort) {}
         default String getSelectedApprovalMode() { return "ask"; }
         default void setSelectedApprovalMode(String mode) {}
+        default String getProviderApprovalMode(String provider) { return getSelectedApprovalMode(); }
+        default String getProviderEffort(String provider) { return getSelectedEffort(); }
+        default String getProviderModelId(String provider) { return getModelId(); }
+        default void setProviderApprovalMode(String provider, String mode) { setSelectedApprovalMode(mode); }
+        default void setProviderSettings(String provider, String engine, String model, String effort, String approvalMode) {}
+        default void setYoloAllProviders(boolean yolo) {}
+        default void loadProviderSettings(Runnable onLoaded) { if (onLoaded != null) onLoaded.run(); }
+        default void onOpenProviderSettingsSheet(String focusProvider) {}
         default String getSelectedWorkspace() { return ""; }
         default void setSelectedWorkspace(String cwd) {}
         default void onForkConversation(String convId) {}
@@ -1640,7 +1648,7 @@ final class SheetsController {
         showModelPicker(inActiveChat, null, false);
     }
 
-    private void showModelPicker(final boolean inActiveChat, final String overrideProvider, final boolean forceRefresh) {
+    void showModelPicker(final boolean inActiveChat, final String overrideProvider, final boolean forceRefresh) {
         final Theme th = host.theme();
         final String activeProv = overrideProvider != null && !overrideProvider.isEmpty()
             ? overrideProvider
@@ -1935,51 +1943,101 @@ final class SheetsController {
             target.addView(hsv);
         }
 
-        // Approval / Permission Mode for Codex & Claude Code
-        if ("codex".equals(provId) || "claude-code".equals(provId)) {
-            target.addView(sectionHeader("Permission & Approval Mode"));
-            HorizontalScrollView hsv = new HorizontalScrollView(ctx);
-            hsv.setHorizontalScrollBarEnabled(false);
-            LinearLayout mChips = new LinearLayout(ctx);
-            mChips.setOrientation(LinearLayout.HORIZONTAL);
-            String curAppr = host.getSelectedApprovalMode();
-            String[][] modes = {
-                {"ask", "Ask Approvals"},
-                {"auto", "Auto Edits"},
-                {"plan", "Plan / Read-Only"},
-                {"yolo", "Full Bypass"}
-            };
-            for (final String[] md : modes) {
-                boolean selM = md[0].equals(curAppr);
-                TextView ch = UiWidgets.text(ctx, md[1], 11.5f, selM ? th.ON_BLUE : th.MUTED, selM);
-                ch.setPadding(Theme.dp(ctx, 11), Theme.dp(ctx, 6), Theme.dp(ctx, 11), Theme.dp(ctx, 6));
-                ch.setBackground(Theme.rect(selM ? th.BLUE : th.SURFACE, th.BORDER,
-                    selM ? 0 : Math.max(1, Theme.dp(ctx, 1f)), Theme.dp(ctx, 9)));
-                LinearLayout.LayoutParams clp = new LinearLayout.LayoutParams(
-                    ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
-                clp.rightMargin = Theme.dp(ctx, 6);
-                ch.setLayoutParams(clp);
-                Spring.attachPressSpring(ch, 0.94f);
-                ch.setOnClickListener(v -> {
-                    host.haptics().tick(v);
-                    host.setSelectedApprovalMode(md[0]);
+        // Permission & Approval Mode for ALL providers (Gemini ACP, Codex, Claude Code)
+        final String provKey = Models.normalizeProviderKey(provId);
+        target.addView(sectionHeader("Permission & Approval Mode (YOLO)"));
+        HorizontalScrollView hsvAppr = new HorizontalScrollView(ctx);
+        hsvAppr.setHorizontalScrollBarEnabled(false);
+        LinearLayout mChips = new LinearLayout(ctx);
+        mChips.setOrientation(LinearLayout.HORIZONTAL);
+        final String curAppr = Models.normalizeApprovalMode(host.getSelectedApprovalMode());
+        final String[][] modes = {
+            {"ask", "Ask Approvals"},
+            {"auto", "Auto Edits"},
+            {"plan", "Plan / Read-Only"},
+            {"yolo", "\u26A1 YOLO Bypass"}
+        };
+        for (final String[] md : modes) {
+            final boolean selM = md[0].equals(curAppr);
+            final boolean isYoloChip = "yolo".equals(md[0]);
+            int fg = selM ? (isYoloChip ? Color.WHITE : th.ON_BLUE) : (isYoloChip ? th.AMBER : th.MUTED);
+            int bg = selM ? (isYoloChip ? th.AMBER : th.BLUE) : th.SURFACE;
+            int stroke = selM ? 0 : Math.max(1, Theme.dp(ctx, 1f));
+            TextView ch = UiWidgets.text(ctx, md[1], 11.5f, fg, selM || isYoloChip);
+            ch.setPadding(Theme.dp(ctx, 11), Theme.dp(ctx, 6), Theme.dp(ctx, 11), Theme.dp(ctx, 6));
+            ch.setBackground(Theme.rect(bg, isYoloChip && !selM ? th.AMBER : th.BORDER, stroke, Theme.dp(ctx, 9)));
+            LinearLayout.LayoutParams clp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+            clp.rightMargin = Theme.dp(ctx, 6);
+            ch.setLayoutParams(clp);
+            Spring.attachPressSpring(ch, 0.94f);
+            ch.setOnClickListener(v -> {
+                host.haptics().tick(v);
+                host.setSelectedApprovalMode(md[0]);
+                showModelPicker(inActiveChat, provId, false);
+            });
+            mChips.addView(ch);
+        }
+        hsvAppr.addView(mChips);
+        target.addView(hsvAppr);
+
+        boolean isClaudeProv = "claude".equals(provKey);
+        boolean isCodexProv = "codex".equals(provKey);
+        boolean isGeminiProv = "gemini".equals(provKey);
+        if (isClaudeProv && "yolo".equals(curAppr)) {
+            TextView yoloNote = UiWidgets.text(ctx,
+                "YOLO (bypassPermissions) auto-approves all tools and skips AskUserQuestion prompts.",
+                11f, th.AMBER, false);
+            LinearLayout.LayoutParams ynLp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+            ynLp.topMargin = Theme.dp(ctx, 6);
+            target.addView(yoloNote, ynLp);
+        } else if (isCodexProv && "yolo".equals(curAppr)) {
+            TextView codexYoloNote = UiWidgets.text(ctx,
+                "YOLO active: Codex runs with approvalPolicy=never & sandbox=danger-full-access.",
+                11f, th.AMBER, false);
+            LinearLayout.LayoutParams ynLp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+            ynLp.topMargin = Theme.dp(ctx, 6);
+            target.addView(codexYoloNote, ynLp);
+        } else if (isGeminiProv) {
+            boolean isAcpEng = "acp".equalsIgnoreCase(host.getChatEngine());
+            if (!isAcpEng && ("yolo".equals(curAppr) || "plan".equals(curAppr) || "auto".equals(curAppr))) {
+                TextView switchAcp = UiWidgets.text(ctx,
+                    "New chats use Desktop Sync (PC IDE policy). Tap to switch to Interactive ACP for phone YOLO & approvals \u203a",
+                    11f, th.AMBER, true);
+                switchAcp.setPadding(Theme.dp(ctx, 10), Theme.dp(ctx, 7), Theme.dp(ctx, 10), Theme.dp(ctx, 7));
+                switchAcp.setBackground(Theme.rect(th.SURFACE, th.AMBER, Math.max(1, Theme.dp(ctx, 1f)), Theme.dp(ctx, 8)));
+                switchAcp.setClickable(true);
+                Spring.attachPressSpring(switchAcp, 0.97f);
+                switchAcp.setOnClickListener(v -> {
+                    host.haptics().confirm(v);
+                    host.setChatEngine("acp");
                     showModelPicker(inActiveChat, provId, false);
                 });
-                mChips.addView(ch);
-            }
-            hsv.addView(mChips);
-            target.addView(hsv);
-            boolean isClaudeProv = "claude".equalsIgnoreCase(provId) || "claude-code".equalsIgnoreCase(provId);
-            if (isClaudeProv && "yolo".equalsIgnoreCase(curAppr)) {
-                TextView yoloNote = UiWidgets.text(ctx,
-                    "Full Bypass auto-approves tools and skips AskUserQuestion prompts; switch to Ask or Auto Edits for interactive questions.",
-                    11f, th.AMBER, false);
                 LinearLayout.LayoutParams ynLp = new LinearLayout.LayoutParams(
                     ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
                 ynLp.topMargin = Theme.dp(ctx, 6);
-                target.addView(yoloNote, ynLp);
+                target.addView(switchAcp, ynLp);
+            } else {
+                String gHint = isAcpEng
+                    ? ("yolo".equals(curAppr)
+                        ? "Interactive ACP YOLO: tool requests auto-approve remotely while questions stay interactive."
+                        : "Interactive ACP applies mode (" + Models.approvalModeHumanLabel(curAppr) + ") and thinking level live.")
+                    : "Desktop Sync mirrors your PC Antigravity IDE.";
+                TextView gTv = UiWidgets.text(ctx, gHint, 11f, "yolo".equals(curAppr) ? th.AMBER : th.FAINT, false);
+                LinearLayout.LayoutParams gLp = new LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+                gLp.topMargin = Theme.dp(ctx, 6);
+                target.addView(gTv, gLp);
             }
         }
+
+        target.addView(overviewRow("settings", "All Provider Settings & Defaults",
+            "Configure Gemini, Codex & Claude YOLO/effort defaults", th.BLUE_TEXT, v -> {
+                host.haptics().tick(v);
+                settingsSheets.showProviderSettingsSheet(provKey);
+            }));
 
         target.addView(UiWidgets.hairline(ctx, th, 6));
         if (inActiveChat) {
@@ -2121,6 +2179,10 @@ final class SheetsController {
 
     void showSettingsSheet() {
         settingsSheets.showSettingsSheet();
+    }
+
+    void showProviderSettingsSheet(final String focusProvider) {
+        settingsSheets.showProviderSettingsSheet(focusProvider);
     }
 
     // --------------------------------------------------- ISOLATED /BTW SHEET ----
