@@ -21,7 +21,7 @@ import { MessageQueueManager } from "./message-queue.mjs";
 import { executeGitAction, inspectGitRepos } from "./git-workspace.mjs";
 import { buildHandoffPrompt, buildSseHub, cleanTitle, parseTaskLogTail } from "./conversation-tools.mjs";
 import { createProviderRegistry } from "./provider-adapters.mjs";
-import { warnOnError } from "./shared-utils.mjs";
+import { formatQuestionReplyText, warnOnError } from "./shared-utils.mjs";
 import { createChatFeedCache } from "./chat-feed-cache.mjs";
 import { createLocalGeminiFeed } from "./local-antigravity-feed.mjs";
 import { createFeedCoordinator, enrichDesktopConversations } from "./feed-progress.mjs";
@@ -241,22 +241,6 @@ async function dispatchMessageToConversation(id, {
     approvalMode,
     mode,
   });
-}
-
-function formatQuestionReplyText(answers, formattedAnswer = "") {
-  const explicit = String(formattedAnswer || "").trim();
-  if (explicit) return explicit;
-  if (!answers || typeof answers !== "object") return "";
-  const entries = Object.entries(answers);
-  const lines = [];
-  for (const [k, v] of entries) {
-    const val = Array.isArray(v)
-      ? v.map((x) => String(x ?? "").trim()).filter(Boolean).join(", ")
-      : String(v ?? "").trim();
-    if (!val) continue;
-    lines.push(entries.length > 1 ? `${k}: ${val}` : val);
-  }
-  return lines.join("\n").trim();
 }
 
 async function resolveGeminiPermission(id, body = {}) {

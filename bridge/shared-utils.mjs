@@ -127,3 +127,20 @@ export function inferContextLimit(model, defaultLimit = 524288) {
   }
   return defaultLimit;
 }
+
+/** Formats multi-question UI answers into a clean follow-up reply string. */
+export function formatQuestionReplyText(answers, formattedAnswer = "") {
+  const explicit = String(formattedAnswer || "").trim();
+  if (explicit) return explicit;
+  if (!answers || typeof answers !== "object") return "";
+  const entries = Object.entries(answers);
+  const lines = [];
+  for (const [k, v] of entries) {
+    const val = Array.isArray(v)
+      ? v.map((x) => String(x ?? "").trim()).filter(Boolean).join(", ")
+      : String(v ?? "").trim();
+    if (!val) continue;
+    lines.push(entries.length > 1 ? `${k}: ${val}` : val);
+  }
+  return lines.join("\n").trim();
+}

@@ -2,7 +2,27 @@ import fs from "node:fs";
 import path from "node:path";
 import { cleanTitle, listProviderCommands } from "./conversation-tools.mjs";
 import { formatAttachmentsPrompt, getProviderKind, isNativeCodexId, safeConvDirName, splitAttachmentInputs } from "./workspace-files.mjs";
-import { warnOnError } from "./shared-utils.mjs";
+import { formatQuestionReplyText, warnOnError } from "./shared-utils.mjs";
+
+async function resolvePermissionWithFallback(adapter, id, body, resolveLive) {
+  try {
+    return await resolveLive();
+  } catch (err) {
+    const status = err?.statusCode || 0;
+    const canFallback = !body?.cancelled && Boolean(body?.fallbackToMessage);
+    const replyText = canFallback ? formatQuestionReplyText(body?.answers, body?.formattedAnswer) : "";
+    if ((status === 404 || status === 409) && replyText) {
+      await adapter.sendMessage(id, { prompt: replyText });
+      return {
+        ok: true,
+        resolvedPopup: false,
+        queuedMessage: true,
+        notice: "Sent answer in conversation.",
+      };
+    }
+    throw err;
+  }
+}
 
 /**
  * Unified provider adapter registry removing scattered codex/claude/acp/desktop switches
@@ -82,7 +102,7 @@ export function createProviderRegistry({
     },
     resolvePermission(id, body) {
       ensureNative("codex");
-      return codexManager.resolvePermission(id, body.requestId, body);
+      return resolvePermissionWithFallback(this, id, body, () => codexManager.resolvePermission(id, body.requestId, body));
     },
     async sendTranscript(req, res, id, { cursor, limit, compact }) {
       if (codexManager.isConfigured()) {
@@ -215,7 +235,7 @@ export function createProviderRegistry({
     },
     resolvePermission(id, body) {
       ensureNative("claude");
-      return claudeManager.resolvePermission(id, body.requestId, body);
+      return resolvePermissionWithFallback(this, id, body, () => claudeManager.resolvePermission(id, body.requestId, body));
     },
     async sendTranscript(req, res, id, { cursor, limit, compact }) {
       if (claudeManager.isConfigured()) {
@@ -333,7 +353,7 @@ export function createProviderRegistry({
       return acpManager.cancelSession(id);
     },
     resolvePermission(id, body) {
-      return acpManager.resolvePermission(id, body.requestId, body);
+      return resolvePermissionWithFallback(this, id, body, () => acpManager.resolvePermission(id, body.requestId, body));
     },
     async sendTranscript(req, res, id, { compact }) {
       const payload = acpManager.getTranscriptPayload(id);

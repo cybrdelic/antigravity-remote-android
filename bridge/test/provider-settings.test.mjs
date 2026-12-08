@@ -7,6 +7,7 @@ import path from "node:path";
 import { ProviderSettingsStore, normalizeApprovalMode, normalizeProviderKey } from "../provider-settings.mjs";
 import { AcpManager } from "../acp-manager.mjs";
 import { CodexManager } from "../codex-manager.mjs";
+import { ClaudeManager } from "../claude-manager.mjs";
 
 test("ProviderSettingsStore normalizes aliases, toggles yoloAll, and persists across restarts", () => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), "cybr-prov-settings-"));
@@ -137,4 +138,57 @@ test("CodexManager setSessionConfig updates approvalPolicy and sandbox for yolo/
   assert.equal(live.approvalMode, "plan");
   assert.equal(live.approvalPolicy, "on-request");
   assert.equal(live.sandbox, "read-only");
+});
+
+test("ClaudeManager #handleCanUseTool handles AskUserQuestion without qs ReferenceError and auto-allows Bash in yolo mode", async () => {
+  const events = [];
+  const claude = new ClaudeManager({
+    executable: process.execPath,
+    onEvent: (e) => events.push(e),
+  });
+  let sdkOpts = null;
+  let stopStream = null;
+  claude.loadSdk = async () => ({
+    renameSession: async () => {},
+    getSessionInfo: async () => null,
+    query({ options }) {
+      sdkOpts = options;
+      async function* gen() {
+        await new Promise((r) => { stopStream = r; });
+      }
+      const it = gen();
+      it.setModel = async () => {};
+      it.setPermissionMode = async () => {};
+      it.applyFlagSettings = async () => {};
+      it.interrupt = async () => { stopStream?.(); };
+      return it;
+    },
+  });
+
+  const { conversationId } = await claude.createSession({
+    cwd: os.tmpdir(),
+    prompt: "Check disk",
+    approvalMode: "yolo",
+    title: "Claude AskUserQuestion Test",
+  });
+  assert.ok(sdkOpts?.canUseTool);
+
+  // Non-question tool in YOLO mode auto-allows immediately
+  const bashDecision = await sdkOpts.canUseTool("Bash", { command: "echo hi" }, { toolUseID: "tool_bash_1" });
+  assert.equal(bashDecision.behavior, "allow");
+
+  // AskUserQuestion must NOT throw "qs is not defined" and must enqueue interactive question
+  const askPromise = sdkOpts.canUseTool("AskUserQuestion", {
+    questions: [
+      { header: "Scope", question: "Delete old folders?", multiSelect: false, options: [{ label: "Yes" }, { label: "No" }] },
+    ],
+  }, { toolUseID: "tool_ask_1" });
+
+  assert.ok(events.some((e) => e.type === "permission_request" && e.kind === "question" && e.title === "Scope"));
+  const resolved = claude.resolvePermission(conversationId, "tool_ask_1", { answers: { "Delete old folders?": ["Yes"] } });
+  assert.equal(resolved.ok, true);
+  const decision = await askPromise;
+  assert.equal(decision.behavior, "allow");
+  assert.equal(decision.updatedInput.answers["Delete old folders?"], "Yes");
+  stopStream?.();
 });

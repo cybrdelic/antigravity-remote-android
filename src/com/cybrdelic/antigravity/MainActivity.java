@@ -153,6 +153,7 @@ public class MainActivity extends Activity implements SheetsController.Host {
     private String lastChecklistSig = "";
     private String lastQuestionSig = "";
     private View cachedQuestionView = null;
+    private final Set<String> answeredQuestionSigs = new HashSet<>();
     private String lastPermSig = "";
     private View cachedPermView = null;
     private View stoppedBannerView = null;
@@ -3866,7 +3867,16 @@ public class MainActivity extends Activity implements SheetsController.Host {
         // Interactive ask_question card on unanswered waiting_input turn (when not already covered by pendingPermissions)
         List<Models.QuestionSpec> pendingQs = null;
         int qStepIndex = -1;
-        if (!hasPermCards && lastAssistantIdx >= 0) {
+        boolean hasLaterUserTurn = false;
+        if (lastAssistantIdx >= 0) {
+            for (int u = lastAssistantIdx + 1; u < payload.items.size(); u++) {
+                if ("user".equals(payload.items.get(u).kind)) {
+                    hasLaterUserTurn = true;
+                    break;
+                }
+            }
+        }
+        if (!hasPermCards && !hasLaterUserTurn && lastAssistantIdx >= 0) {
             Models.TimelineItem lastTurn = payload.items.get(lastAssistantIdx);
             qStepIndex = lastTurn.stepIndex;
             if (lastTurn.activity != null) {
@@ -3881,8 +3891,11 @@ public class MainActivity extends Activity implements SheetsController.Host {
                 }
             }
         }
-        if (pendingQs != null && !pendingQs.isEmpty()) {
-            String qSig = convId + ":" + qStepIndex + ":" + pendingQs.get(0).question + ":" + pendingQs.get(0).options.size();
+        String nextQuestionSig = (pendingQs != null && !pendingQs.isEmpty())
+            ? (convId + ":" + qStepIndex + ":" + pendingQs.get(0).question + ":" + pendingQs.get(0).options.size())
+            : "";
+        if (pendingQs != null && !pendingQs.isEmpty() && !answeredQuestionSigs.contains(nextQuestionSig)) {
+            final String qSig = nextQuestionSig;
             final int qIdxForSubmit = qStepIndex;
             if (!qSig.equals(lastQuestionSig) || cachedQuestionView == null) {
                 if (cachedQuestionView != null && cachedQuestionView.getParent() == chatStreamCol) {
@@ -3890,7 +3903,7 @@ public class MainActivity extends Activity implements SheetsController.Host {
                 }
                 lastQuestionSig = qSig;
                 cachedQuestionView = UiWidgets.buildQuestionCard(this, theme, pendingQs,
-                    (formattedAnswer, answersMap, cb) -> submitQuestionCardAnswer(convId, qIdxForSubmit, formattedAnswer, answersMap, cb),
+                    (formattedAnswer, answersMap, cb) -> submitQuestionCardAnswer(convId, qIdxForSubmit, qSig, formattedAnswer, answersMap, cb),
                     haptics);
                 overlayNewlyCreated = true;
             }
@@ -5030,7 +5043,8 @@ public class MainActivity extends Activity implements SheetsController.Host {
         });
     }
 
-    private void submitQuestionCardAnswer(final String convId, final int qStepIndex, final String formattedAnswer,
+    private void submitQuestionCardAnswer(final String convId, final int qStepIndex, final String qSig,
+                                          final String formattedAnswer,
                                           final Map<String, List<String>> answersMap,
                                           final UiWidgets.ActionCallback callback) {
         if (convId == null || convId.isEmpty()) {
@@ -5044,6 +5058,7 @@ public class MainActivity extends Activity implements SheetsController.Host {
                     convId, reqId, "accept", false, answersMap, true, formattedAnswer);
                 main.post(() -> {
                     if (destroyed) return;
+                    if (qSig != null && !qSig.isEmpty()) answeredQuestionSigs.add(qSig);
                     haptics.connected(rootFrame);
                     if (callback != null) callback.onComplete(true, res != null ? res.notice : "");
                     if (res != null && res.notice != null && !res.notice.isEmpty()) {

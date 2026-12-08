@@ -802,6 +802,7 @@ export class ClaudeManager {
     const reqId = opts?.toolUseID || randomUUID();
     const signal = opts?.signal;
     const isQuestion = toolName === "AskUserQuestion";
+    const qs = isQuestion && Array.isArray(input?.questions) ? input.questions : [];
     if (!isQuestion && normalizeApprovalMode(live.approvalMode) === "yolo") {
       return Promise.resolve({ behavior: "allow", updatedInput: input || {}, toolUseID: opts?.toolUseID });
     }
@@ -821,7 +822,6 @@ export class ClaudeManager {
       }
 
       if (isQuestion) {
-        const qs = Array.isArray(input?.questions) ? input.questions : [];
         live.pendingPermissions.set(reqId, {
           requestId: reqId,
           kind: "question",

@@ -209,3 +209,38 @@ test("desktopAdapter sendMessage invalidates preview caches and resolveHandoffCw
   assert.equal(await ctx.registry.resolveHandoffCwd("gem-1", ""), "D:\\Work\\ProjectA");
   assert.equal(await ctx.registry.resolveHandoffCwd("other-id", ""), "C:\\Users\\TestHome");
 });
+
+test("resolvePermission falls back to sendMessage on 409/404 when fallbackToMessage is true", async () => {
+  const ctx = makeStubDeps();
+  ctx.claudeManager.resolvePermission = async () => {
+    throw Object.assign(new Error("Permission/question already resolved or expired"), { statusCode: 409 });
+  };
+  ctx.codexManager.resolvePermission = async () => {
+    throw Object.assign(new Error("Approval/input request already resolved or expired"), { statusCode: 409 });
+  };
+
+  const claude = ctx.registry.forConversation("provider:native:claude:sess-1");
+  const claudeOut = await claude.resolvePermission("provider:native:claude:sess-1", {
+    requestId: "askq:1",
+    cancelled: false,
+    fallbackToMessage: true,
+    formattedAnswer: "Documents\\Codex old dated dirs",
+  });
+  assert.equal(claudeOut.ok, true);
+  assert.equal(claudeOut.resolvedPopup, false);
+  assert.equal(claudeOut.queuedMessage, true);
+  assert.ok(ctx.calls.some((c) => c[0] === "claude.sendMessage" && c[2].text.includes("Codex old dated dirs")));
+
+  const codex = ctx.registry.forConversation("provider:native:codex:thread-1");
+  const codexOut = await codex.resolvePermission("provider:native:codex:thread-1", {
+    requestId: "askq:2",
+    cancelled: false,
+    fallbackToMessage: true,
+    answers: { q1: ["Option B"] },
+  });
+  assert.equal(codexOut.queuedMessage, true);
+  assert.ok(ctx.calls.some((c) => c[0] === "codex.sendMessage" && c[2].text === "Option B"));
+
+  // Without fallbackToMessage, 409 must still propagate cleanly
+  await assert.rejects(() => claude.resolvePermission("provider:native:claude:sess-1", { requestId: "req-x" }), /expired/);
+});
