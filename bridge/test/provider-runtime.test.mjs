@@ -12,7 +12,7 @@ import { antigravityUsage, claudeUsage, readUsageCapture, writeUsageCapture } fr
 import { CodexManager, codexConvId, isValidCodexModelId, sanitizeCodexModel } from "../codex-manager.mjs";
 import { ClaudeManager, claudeConvId, isValidClaudeCodeModelId, sanitizeClaudeCodeModel } from "../claude-manager.mjs";
 import { aggregateAllProvidersUsage, parseClaudeSessionEvents, parseCodexSessionEvents } from "../usage-aggregator.mjs";
-import { ClaudeImagePool, claudeRichItems, detectClaudeExternalActivity, safeMarkdown } from "../claude-rich-history.mjs";
+import { ClaudeImagePool, claudeRichItems, detectClaudeExternalActivity, extractClaudeMainChainFromJsonl, safeMarkdown } from "../claude-rich-history.mjs";
 import { ProviderAnnotations } from "../provider-annotations.mjs";
 import { MessageQueueManager } from "../message-queue.mjs";
 import { executeGitAction, inspectGitRepos, validateWorkspaceAndFile } from "../git-workspace.mjs";
@@ -697,9 +697,144 @@ test("CodexManager and ClaudeManager handle question permissions, arrays, events
     const decision = await decisionPromise;
     assert.equal(decision.behavior, "allow");
     assert.deepEqual(decision.updatedInput.answers, { "Mode?": "Fast" });
-    assert.ok(claudeEvents.some((e) => e.type === "transcript_dirty" && e.convId === convCl));
+    assert.equal(claudeEvents.some((e) => e.type === "transcript_dirty" && e.convId === convCl), true);
     assert.throws(() => claude.resolvePermission(convCl, "tu_1", {}), (err) => err.statusCode === 409);
   } finally {
     await fs.rm(dir, { recursive: true, force: true });
   }
+});
+
+test("claudeRichItems, extractClaudeMainChainFromJsonl, and ClaudeManager detect mid-tool stops, heal orphaned parentUuids, and paginate by turns", async () => {
+  const convId = "provider:native:claude:" + "c".repeat(32);
+
+  // 1) Unanswered tool_use becomes STOPPED (when idle) or RUNNING (when live)
+  const rawEntries = [
+    { type: "user", uuid: "u1", parentUuid: null, timestamp: "2026-12-08T10:00:00Z", message: { role: "user", content: "Inspect branch" } },
+    {
+      type: "assistant",
+      uuid: "a1",
+      parentUuid: "u1",
+      timestamp: "2026-12-08T10:00:02Z",
+      message: {
+        role: "assistant",
+        model: "claude-opus-4-7",
+        stop_reason: "tool_use",
+        content: [
+          { type: "text", text: "Checking repository state." },
+          { type: "tool_use", id: "tu_done", name: "Bash", input: { command: "git status" } },
+        ],
+      },
+    },
+    { type: "user", uuid: "u2", parentUuid: "a1", timestamp: "2026-12-08T10:00:03Z", message: { role: "user", content: [{ type: "tool_result", tool_use_id: "tu_done", content: "clean" }] } },
+    {
+      type: "assistant",
+      uuid: "a2",
+      parentUuid: "u2",
+      timestamp: "2026-12-08T10:00:05Z",
+      message: {
+        role: "assistant",
+        model: "claude-opus-4-7",
+        stop_reason: "tool_use",
+        content: [{ type: "tool_use", id: "tu_open", name: "Bash", input: { command: "git pull" } }],
+      },
+    },
+  ];
+
+  const stoppedRich = claudeRichItems(rawEntries, convId, null, { isRunning: false });
+  assert.equal(stoppedRich.endedMidTurn, true);
+  assert.equal(stoppedRich.openToolCount, 1);
+  assert.equal(stoppedRich.items[1].wasStopped, true);
+  assert.equal(stoppedRich.items[1].activity.steps[0].status, "DONE");
+  assert.equal(stoppedRich.items[1].activity.steps[1].status, "STOPPED");
+
+  const runningRich = claudeRichItems(rawEntries, convId, null, { isRunning: true });
+  assert.equal(runningRich.items[1].wasStopped, false);
+  assert.equal(runningRich.items[1].activity.steps[1].status, "RUNNING");
+
+  // 2) extractClaudeMainChainFromJsonl bridges across orphaned parentUuid while respecting true rewind forks
+  const jsonlWithBreak = [
+    JSON.stringify({ type: "user", uuid: "m1", parentUuid: null, timestamp: "2026-12-08T09:00:00Z", message: { role: "user", content: "First prompt" } }),
+    JSON.stringify({ type: "assistant", uuid: "m2", parentUuid: "m1", timestamp: "2026-12-08T09:00:02Z", message: { role: "assistant", stop_reason: "end_turn", content: [{ type: "text", text: "First reply" }] } }),
+    JSON.stringify({ type: "user", uuid: "m3", parentUuid: "missing_parent_uuid", timestamp: "2026-12-08T09:02:00Z", message: { role: "user", content: "Resumed after break" } }),
+    JSON.stringify({ type: "assistant", uuid: "m4", parentUuid: "m3", timestamp: "2026-12-08T09:02:03Z", message: { role: "assistant", stop_reason: "end_turn", content: [{ type: "text", text: "Final reply" }] } }),
+  ].join("\n");
+  const recovered = extractClaudeMainChainFromJsonl(jsonlWithBreak);
+  assert.deepEqual(recovered.map((e) => e.uuid), ["m1", "m2", "m3", "m4"]);
+
+  const jsonlWithRewind = [
+    JSON.stringify({ type: "user", uuid: "r1", parentUuid: null, timestamp: "2026-12-08T09:00:00Z", message: { role: "user", content: "Root" } }),
+    JSON.stringify({ type: "assistant", uuid: "r2_abandoned", parentUuid: "r1", timestamp: "2026-12-08T09:00:02Z", message: { role: "assistant", stop_reason: "end_turn", content: [{ type: "text", text: "Abandoned" }] } }),
+    JSON.stringify({ type: "assistant", uuid: "r3_active", parentUuid: "r1", timestamp: "2026-12-08T09:01:00Z", message: { role: "assistant", stop_reason: "end_turn", content: [{ type: "text", text: "Rewound active" }] } }),
+  ].join("\n");
+  const rewound = extractClaudeMainChainFromJsonl(jsonlWithRewind);
+  assert.deepEqual(rewound.map((e) => e.uuid), ["r1", "r3_active"]);
+
+  // 3) Turn-based pagination & stopped derivedState in ClaudeManager
+  const rawSid = "ab".repeat(16);
+  const fullMessages = [];
+  for (let t = 1; t <= 3; t++) {
+    const uid = `user_${t}`;
+    const aid = `asst_${t}`;
+    fullMessages.push({
+      type: "user",
+      uuid: uid,
+      timestamp: `2026-12-08T10:0${t}:00Z`,
+      message: { role: "user", content: `Prompt ${t}` },
+    });
+    const steps = [];
+    for (let s = 1; s <= 6; s++) {
+      const tid = `tu_${t}_${s}`;
+      fullMessages.push({
+        type: "assistant",
+        uuid: `${aid}_pre_${s}`,
+        timestamp: `2026-12-08T10:0${t}:0${s}Z`,
+        message: { role: "assistant", model: "claude-opus-4-7", stop_reason: "tool_use", content: [{ type: "tool_use", id: tid, name: "Bash", input: { command: `echo ${s}` } }] },
+      });
+      if (!(t === 3 && s === 6)) {
+        fullMessages.push({
+          type: "user",
+          uuid: `tr_${t}_${s}`,
+          timestamp: `2026-12-08T10:0${t}:1${s}Z`,
+          message: { role: "user", content: [{ type: "tool_result", tool_use_id: tid, content: "ok" }] },
+        });
+      }
+      void steps;
+    }
+    if (t < 3) {
+      fullMessages.push({
+        type: "assistant",
+        uuid: `${aid}_done`,
+        timestamp: `2026-12-08T10:0${t}:30Z`,
+        message: { role: "assistant", model: "claude-opus-4-7", stop_reason: "end_turn", content: [{ type: "text", text: `Done ${t}` }] },
+      });
+    }
+  }
+  const staleMtime = Date.now() - 3_600_000;
+  const cm = new ClaudeManager({ executable: process.execPath });
+  cm.loadSdk = async () => ({
+    listSessions: async () => [{ sessionId: rawSid, summary: "Branch work", firstPrompt: "Prompt 1", lastModified: staleMtime, createdAt: staleMtime - 5000 }],
+    getSessionInfo: async () => ({ sessionId: rawSid, summary: "Branch work", firstPrompt: "Prompt 1", lastModified: staleMtime, createdAt: staleMtime - 5000 }),
+    getSessionMessages: async () => fullMessages,
+  });
+
+  const trPage1 = await cm.getTranscriptPayload(claudeConvId(rawSid), { limit: 4 });
+  assert.equal(trPage1.derivedState, "stopped");
+  assert.equal(trPage1.statusLabel, "Stopped");
+  assert.equal(trPage1.stoppedMidTurn, true);
+  assert.match(trPage1.statusDetail, /Bash/);
+  assert.equal(trPage1.items.length, 4);
+  assert.deepEqual(trPage1.items.map((x) => x.stepIndex), [2, 3, 4, 5]);
+  assert.equal(trPage1.items[0].kind, "user");
+  assert.equal(trPage1.items[0].text, "Prompt 2");
+  assert.equal(trPage1.items[3].kind, "assistant");
+  assert.equal(trPage1.items[3].wasStopped, true);
+  assert.equal(trPage1.items[3].activity.steps.at(-1).status, "STOPPED");
+  assert.equal(trPage1.hasMoreOlder, true);
+  assert.equal(trPage1.nextCursor, "2");
+
+  const trPage2 = await cm.getTranscriptPayload(claudeConvId(rawSid), { limit: 4, cursor: trPage1.nextCursor });
+  assert.equal(trPage2.items.length, 2);
+  assert.deepEqual(trPage2.items.map((x) => x.stepIndex), [0, 1]);
+  assert.equal(trPage2.items[0].text, "Prompt 1");
+  assert.equal(trPage2.hasMoreOlder, false);
 });

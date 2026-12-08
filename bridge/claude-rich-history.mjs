@@ -1,4 +1,6 @@
 import { randomBytes } from "node:crypto";
+import fs from "node:fs";
+import os from "node:os";
 import path from "node:path";
 import { buildEditDiffSnippet, clip, stringifyCompact } from "./shared-utils.mjs";
 
@@ -318,27 +320,112 @@ function mapClaudeToolUse(block, ctx) {
   return base;
 }
 
-export function detectClaudeExternalActivity(entries, lastModifiedMs = 0, nowMs = Date.now()) {
-  const mtime = Number(lastModifiedMs || 0);
-  if (!mtime || nowMs - mtime > 900_000) {
-    return { working: false, focus: "", startedMs: 0, openToolCount: 0 };
+function isClaudeMainEntry(entry, { includeSidechain = false } = {}) {
+  if (!entry || !["assistant", "user"].includes(entry.type)) return false;
+  if (entry.parent_tool_use_id || entry.parent_agent_id || entry.isMeta) return false;
+  if (!includeSidechain && entry.isSidechain) return false;
+  const m = entry.message;
+  if (m?.role && m.role !== entry.type) return false;
+  return true;
+}
+
+/**
+ * Resolve the on-disk Claude session JSONL file for a raw session UUID.
+ */
+export function resolveClaudeSessionJsonlPath(rawId, cwd = "", projectsRoot = path.join(os.homedir(), ".claude", "projects")) {
+  const id = String(rawId || "").trim();
+  if (!id || !/^[a-zA-Z0-9_-]{8,128}$/.test(id) || !projectsRoot) return "";
+  const fileName = `${id}.jsonl`;
+  try {
+    if (cwd) {
+      const encoded = String(cwd).replace(/[^a-zA-Z0-9]/g, "-");
+      const candidate = path.join(projectsRoot, encoded, fileName);
+      if (fs.existsSync(candidate)) return candidate;
+    }
+    if (!fs.existsSync(projectsRoot)) return "";
+    for (const dir of fs.readdirSync(projectsRoot, { withFileTypes: true })) {
+      if (!dir.isDirectory()) continue;
+      const candidate = path.join(projectsRoot, dir.name, fileName);
+      if (fs.existsSync(candidate)) return candidate;
+    }
+  } catch {}
+  return "";
+}
+
+/**
+ * Reconstruct the active main-thread user/assistant message chain from a Claude JSONL file.
+ * Unlike SDK getSessionMessages (which aborts on a single orphaned parentUuid), this walks
+ * backward along parentUuid, preserves rewind forks/compaction resets, and bridges across
+ * interrupted/missing parentUuid links so earlier conversation turns are never silently dropped.
+ */
+export function extractClaudeMainChainFromJsonl(rawText, { includeSidechain = false } = {}) {
+  if (typeof rawText !== "string" || !rawText.trim()) return [];
+  const entries = [];
+  for (const line of rawText.split(/\r?\n/)) {
+    if (!line) continue;
+    try {
+      const obj = JSON.parse(line);
+      if (obj && typeof obj === "object") entries.push(obj);
+    } catch {}
   }
+  if (!entries.length) return [];
+
+  const byUuid = new Map();
+  const mainList = [];
+  entries.forEach((e, idx) => {
+    if (e.uuid) byUuid.set(String(e.uuid), { e, idx });
+    if (isClaudeMainEntry(e, { includeSidechain })) mainList.push({ e, idx });
+  });
+  if (!mainList.length) return [];
+
+  const seenIdx = new Set();
+  const chain = [];
+  let cur = mainList[mainList.length - 1];
+  while (cur && !seenIdx.has(cur.idx)) {
+    seenIdx.add(cur.idx);
+    if (isClaudeMainEntry(cur.e, { includeSidechain })) {
+      chain.push(cur.e);
+    }
+    const parentUuid = cur.e.parentUuid ? String(cur.e.parentUuid) : "";
+    if (parentUuid && byUuid.has(parentUuid)) {
+      cur = byUuid.get(parentUuid);
+    } else if (parentUuid && !byUuid.has(parentUuid)) {
+      let prev = null;
+      for (let i = mainList.length - 1; i >= 0; i--) {
+        if (mainList[i].idx < cur.idx && !seenIdx.has(mainList[i].idx)) {
+          prev = mainList[i];
+          break;
+        }
+      }
+      cur = prev;
+    } else {
+      cur = null;
+    }
+  }
+  chain.reverse();
+  return chain;
+}
+
+/**
+ * Inspect whether the tail of a Claude entry sequence has unanswered tool calls or an
+ * incomplete turn (interrupted mid-tool, streaming with null stop_reason, or unanswered user turn).
+ */
+export function inspectClaudeTailState(entries, { includeSidechain = false } = {}) {
   const openTools = new Map();
   let lastMainEntry = null;
+  let lastMainAssistant = null;
   for (const entry of Array.isArray(entries) ? entries : []) {
-    if (!["assistant", "user"].includes(entry?.type) || entry.parent_tool_use_id || entry.parent_agent_id || entry.isMeta || entry.isSidechain) {
-      continue;
-    }
-    const m = entry.message;
-    if (m?.role && m.role !== entry.type) continue;
+    if (!isClaudeMainEntry(entry, { includeSidechain })) continue;
     lastMainEntry = entry;
-    const entryMs = entry.timestamp ? (Date.parse(entry.timestamp) || mtime) : mtime;
+    if (entry.type === "assistant") lastMainAssistant = entry;
+    const entryMs = entry.timestamp ? (Date.parse(entry.timestamp) || 0) : 0;
+    const m = entry.message;
     const blocks = typeof m?.content === "string" ? [{ type: "text", text: m.content }] : m?.content;
     if (!Array.isArray(blocks)) continue;
     if (entry.type === "assistant") {
       for (const b of blocks) {
         if (b?.type === "tool_use" && b.id) {
-          openTools.set(String(b.id), { name: String(b.name || "tool"), startedMs: entryMs });
+          openTools.set(String(b.id), { id: String(b.id), name: String(b.name || "tool"), startedMs: entryMs });
         }
       }
     } else if (entry.type === "user") {
@@ -349,31 +436,67 @@ export function detectClaudeExternalActivity(entries, lastModifiedMs = 0, nowMs 
       }
     }
   }
+
+  const lastStopReason = lastMainEntry?.type === "assistant" ? lastMainEntry.message?.stop_reason : undefined;
+  const incompleteStop = lastMainEntry?.type === "assistant"
+    && (lastStopReason === "tool_use" || lastStopReason === null || lastStopReason === "");
+  const endsWithUser = lastMainEntry?.type === "user";
+  const endedMidTurn = !includeSidechain && (openTools.size > 0 || incompleteStop || endsWithUser);
+
+  let stopReasonHint = "";
   if (openTools.size > 0) {
     const latest = Array.from(openTools.values()).at(-1);
+    stopReasonHint = `Stopped mid-tool (${latest?.name || "tool"}) before finishing`;
+  } else if (incompleteStop) {
+    stopReasonHint = "Stopped before finishing response";
+  } else if (endsWithUser) {
+    stopReasonHint = "Stopped before Claude responded";
+  }
+
+  return {
+    openTools,
+    lastMainEntry,
+    lastMainAssistant,
+    lastStopReason,
+    endedMidTurn,
+    stopReasonHint,
+  };
+}
+
+export function detectClaudeExternalActivity(entries, lastModifiedMs = 0, nowMs = Date.now()) {
+  const mtime = Number(lastModifiedMs || 0);
+  const tail = inspectClaudeTailState(entries);
+  const baseStop = { endedMidTurn: tail.endedMidTurn, stopReason: tail.endedMidTurn ? tail.stopReasonHint : "" };
+  if (!mtime || nowMs - mtime > 900_000) {
+    return { working: false, focus: "", startedMs: 0, openToolCount: tail.openTools.size, ...baseStop };
+  }
+  if (tail.openTools.size > 0) {
+    const latest = Array.from(tail.openTools.values()).at(-1);
     return {
       working: true,
       focus: `Running ${latest?.name || "tool"}…`,
       startedMs: latest?.startedMs || mtime,
-      openToolCount: openTools.size,
+      openToolCount: tail.openTools.size,
+      endedMidTurn: tail.endedMidTurn,
+      stopReason: tail.stopReasonHint,
     };
   }
   if (nowMs - mtime > 25_000) {
-    return { working: false, focus: "", startedMs: 0, openToolCount: 0 };
+    return { working: false, focus: "", startedMs: 0, openToolCount: 0, ...baseStop };
   }
-  if (lastMainEntry?.type === "user") {
-    const startedMs = lastMainEntry.timestamp ? (Date.parse(lastMainEntry.timestamp) || mtime) : mtime;
-    return { working: true, focus: "Thinking…", startedMs, openToolCount: 0 };
+  if (tail.lastMainEntry?.type === "user") {
+    const startedMs = tail.lastMainEntry.timestamp ? (Date.parse(tail.lastMainEntry.timestamp) || mtime) : mtime;
+    return { working: true, focus: "Thinking…", startedMs, openToolCount: 0, ...baseStop };
   }
-  const stopReason = lastMainEntry?.message?.stop_reason;
-  if (lastMainEntry?.type === "assistant" && (stopReason === null || stopReason === undefined || stopReason === "")) {
-    const startedMs = lastMainEntry.timestamp ? (Date.parse(lastMainEntry.timestamp) || mtime) : mtime;
-    return { working: true, focus: "Claude responding…", startedMs, openToolCount: 0 };
+  const stopReason = tail.lastMainEntry?.message?.stop_reason;
+  if (tail.lastMainEntry?.type === "assistant" && (stopReason === null || stopReason === undefined || stopReason === "")) {
+    const startedMs = tail.lastMainEntry.timestamp ? (Date.parse(tail.lastMainEntry.timestamp) || mtime) : mtime;
+    return { working: true, focus: "Claude responding…", startedMs, openToolCount: 0, ...baseStop };
   }
-  return { working: false, focus: "", startedMs: 0, openToolCount: 0 };
+  return { working: false, focus: "", startedMs: 0, openToolCount: 0, ...baseStop };
 }
 
-export function claudeRichItems(entries, conversationId, pool, { includeSidechain = false } = {}) {
+export function claudeRichItems(entries, conversationId, pool, { includeSidechain = false, isRunning = false } = {}) {
   let pageBytes = 0, pageImages = 0;
   const media = [];
   const artifacts = [];
@@ -603,6 +726,25 @@ export function claudeRichItems(entries, conversationId, pool, { includeSidechai
 
   flushOpenTurn();
 
+  const tail = inspectClaudeTailState(entries, { includeSidechain });
+  if (tail.openTools.size > 0) {
+    const stepStatus = isRunning ? "RUNNING" : "STOPPED";
+    for (const item of items) {
+      for (const step of item.activity?.steps || []) {
+        if (tail.openTools.has(step.name)) {
+          step.status = stepStatus;
+        }
+      }
+    }
+  }
+  if (!isRunning && tail.endedMidTurn && items.length > 0) {
+    const tailItem = items[items.length - 1];
+    if (tailItem.kind === "assistant" && (tail.openTools.size > 0 || tail.lastStopReason === "tool_use" || tail.lastStopReason === null || tail.lastStopReason === "")) {
+      tailItem.wasStopped = true;
+      tailItem.isLive = false;
+    }
+  }
+
   const contextInput = Number(latestUsage?.input_tokens || 0);
   const contextCache = Number(latestUsage?.cache_read_input_tokens || 0) + Number(latestUsage?.cache_creation_input_tokens || 0);
   const contextOutput = Number(latestUsage?.output_tokens || 0);
@@ -615,6 +757,9 @@ export function claudeRichItems(entries, conversationId, pool, { includeSidechai
     filesChanged: Array.from(filesChangedMap.values()),
     referencedPaths: Array.from(referencedPaths),
     activeSteps,
+    endedMidTurn: tail.endedMidTurn,
+    openToolCount: tail.openTools.size,
+    stopReasonHint: tail.stopReasonHint,
     usageSummary: {
       activeModel,
       contextUsedTokens,

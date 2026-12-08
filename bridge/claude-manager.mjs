@@ -3,7 +3,14 @@ import fs from "node:fs";
 import fsp from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
-import { ClaudeImagePool, claudeRichItems, detectClaudeExternalActivity, safeMarkdown } from "./claude-rich-history.mjs";
+import {
+  ClaudeImagePool,
+  claudeRichItems,
+  detectClaudeExternalActivity,
+  extractClaudeMainChainFromJsonl,
+  resolveClaudeSessionJsonlPath,
+  safeMarkdown,
+} from "./claude-rich-history.mjs";
 import { readLocalClaudeModelCatalogue } from "./provider-models.mjs";
 import { claudeUsage, writeUsageCapture } from "./provider-usage.mjs";
 import { normalizeApprovalMode } from "./provider-settings.mjs";
@@ -261,6 +268,28 @@ export class ClaudeManager {
     return this.rawByConvId.get(convId) || "";
   }
 
+  #resolveCompleteMessages(rawId, sdkMessages = [], cwd = "") {
+    const rawMsgs = Array.isArray(sdkMessages) ? sdkMessages : [];
+    const hintCwd = cwd || this.metaByRawId.get(rawId)?.cwd || this.liveByRawId.get(rawId)?.cwd || "";
+    const jsonlPath = resolveClaudeSessionJsonlPath(rawId, hintCwd);
+    if (!jsonlPath) return rawMsgs;
+    try {
+      const text = fs.readFileSync(jsonlPath, "utf8");
+      const chain = extractClaudeMainChainFromJsonl(text);
+      if (chain.length > rawMsgs.length) return chain;
+    } catch {}
+    return rawMsgs;
+  }
+
+  async #loadSessionMessages(rawId, cwd = "", sdk = null) {
+    const loadedSdk = sdk || await this.loadSdk().catch(() => null);
+    let sdkMsgs = [];
+    if (loadedSdk && typeof loadedSdk.getSessionMessages === "function") {
+      sdkMsgs = await loadedSdk.getSessionMessages(rawId, { includeSystemMessages: false }).catch(() => []);
+    }
+    return this.#resolveCompleteMessages(rawId, sdkMsgs, cwd);
+  }
+
   ensureLiveSession(rawId) {
     let live = this.liveByRawId.get(rawId);
     if (!live) {
@@ -347,6 +376,10 @@ export class ClaudeManager {
       ? Number((live?.activeStartedMs || 0) || (extFresh ? ext.startedMs : 0) || diskMs || 0)
       : 0;
     const focusText = live?.currentFocus || (extFresh ? ext.focus : "") || (isRunning ? "Working in Claude…" : "");
+    const extStopped = Boolean(!live?.query && !isRunning && ext?.endedMidTurn);
+    const effectiveStopped = !hasPendingQuestion && !hasPendingPerm && !isRunning
+      && Boolean(live?.stoppedMidTurn || extStopped);
+    const effectiveStopReason = live?.stopReason || (extStopped ? (ext?.stopReason || "") : "");
 
     let derivedState = "idle";
     let statusLabel = "Ready";
@@ -361,10 +394,10 @@ export class ClaudeManager {
       derivedState = "running";
       statusLabel = "Working";
       statusDetail = focusText;
-    } else if (live?.stoppedMidTurn) {
+    } else if (effectiveStopped) {
       derivedState = "stopped";
       statusLabel = "Stopped";
-      statusDetail = live.stopReason || "";
+      statusDetail = effectiveStopReason;
     }
 
     const contextUsedTokens = Number(usage?.contextUsedTokens || 0);
@@ -439,8 +472,8 @@ export class ClaudeManager {
         isWorking: isRunning,
         activeSinceMs,
         pendingPermissionCount: live ? live.pendingPermissions.size : 0,
-        stoppedMidTurn: Boolean(live?.stoppedMidTurn),
-        stopReason: live?.stopReason || "",
+        stoppedMidTurn: effectiveStopped,
+        stopReason: effectiveStopReason,
         hasCompletedTurn: Boolean(info.firstPrompt || info.summary),
         lastDurationSec: 0,
       },
@@ -466,11 +499,12 @@ export class ClaudeManager {
       if (Boolean(archived) !== isArch) continue;
       const live = this.liveByRawId.get(info.sessionId);
       const mtime = Number(info.lastModified || 0);
-      if (!live?.query && !live?.stoppedMidTurn && mtime && (now - mtime) < 900_000) {
+      if (!live?.query && !live?.stoppedMidTurn && mtime) {
+        const isRecentWindow = (now - mtime) < 900_000;
         const cachedExt = this.externalStateByRawId.get(info.sessionId);
-        const needCheck = !cachedExt
-          || cachedExt.diskMtime !== mtime
-          || (cachedExt.working && now - (cachedExt.checkedAt || 0) > 6000);
+        const needCheck = isRecentWindow
+          ? (!cachedExt || cachedExt.diskMtime !== mtime || (cachedExt.working && now - (cachedExt.checkedAt || 0) > 6000))
+          : (rows.length < 15 && (!cachedExt || cachedExt.diskMtime !== mtime));
         if (needCheck) {
           recentToCheck.push(info);
         }
@@ -481,8 +515,8 @@ export class ClaudeManager {
       await Promise.allSettled(recentToCheck.slice(0, 20).map(async (info) => {
         try {
           const mtime = Number(info.lastModified || 0);
-          const msgs = await sdk.getSessionMessages(info.sessionId, { includeSystemMessages: false });
-          const ext = detectClaudeExternalActivity(Array.isArray(msgs) ? msgs.slice(-32) : [], mtime, now);
+          const msgs = await this.#loadSessionMessages(info.sessionId, info.cwd || "", sdk);
+          const ext = detectClaudeExternalActivity(Array.isArray(msgs) ? msgs.slice(-120) : [], mtime, now);
           this.externalStateByRawId.set(info.sessionId, { ...ext, diskMtime: mtime, checkedAt: now });
         } catch {}
       }));
@@ -505,50 +539,57 @@ export class ClaudeManager {
     this.registerSessionMeta(sessInfo);
     const live = this.liveByRawId.get(rawId);
 
-    const msgs = Array.isArray(allMessages) ? allMessages : [];
-    const pageLimit = Math.max(10, Math.min(Number(limit) || 80, 200));
-    const endIdx = cursor && /^\d+$/.test(cursor) ? Math.min(msgs.length, Number(cursor)) : msgs.length;
-    const startIdx = Math.max(0, endIdx - pageLimit);
-    const pageSlice = msgs.slice(startIdx, endIdx);
-    const nextCursor = startIdx > 0 ? String(startIdx) : "";
+    const msgs = this.#resolveCompleteMessages(rawId, allMessages);
+    const nowMs = Date.now();
+    const diskMtime = Number(sessInfo.lastModified || 0);
+    const ext = !live?.query ? detectClaudeExternalActivity(msgs.slice(-120), diskMtime, nowMs) : null;
+    if (ext && !live?.query) {
+      if (ext.working || ext.endedMidTurn) {
+        this.externalStateByRawId.set(rawId, { ...ext, diskMtime, checkedAt: nowMs });
+      } else {
+        this.externalStateByRawId.delete(rawId);
+      }
+    }
+    const transcriptRunning = Boolean(live?.running || (ext?.working && !live?.stoppedMidTurn));
 
-    const rich = claudeRichItems(pageSlice, convId, this.#imagePool);
+    const fullRich = claudeRichItems(msgs, convId, this.#imagePool, { isRunning: transcriptRunning });
+    const allRichItems = Array.isArray(fullRich.items) ? fullRich.items : [];
+    const pageLimit = Math.max(4, Math.min(Number(limit) || 80, 200));
+    const endIdx = cursor && /^\d+$/.test(cursor) ? Math.min(allRichItems.length, Number(cursor)) : allRichItems.length;
+    const startIdx = Math.max(0, endIdx - pageLimit);
+    const nextCursor = startIdx > 0 ? String(startIdx) : "";
+    const rich = {
+      ...fullRich,
+      items: allRichItems.slice(startIdx, endIdx).map((it, i) => ({ ...it, stepIndex: startIdx + i })),
+    };
     if (rich.usageSummary?.contextUsedTokens > 0 || rich.usageSummary?.activeModel !== "claude") {
       this.usageByRawId.set(rawId, rich.usageSummary);
     }
 
     const items = [...rich.items];
 
-    if (!live?.query) {
-      const ext = detectClaudeExternalActivity(msgs.slice(-40), sessInfo.lastModified);
-      if (ext.working) {
-        this.externalStateByRawId.set(rawId, { ...ext, checkedAt: Date.now() });
-      } else {
-        this.externalStateByRawId.delete(rawId);
-      }
-      if (!cursor && ext.working && !live?.stoppedMidTurn) {
-        const lastItem = items.at(-1);
-        if (lastItem?.kind === "assistant") {
-          lastItem.isLive = true;
-        } else if (lastItem?.kind === "user") {
-          items.push({
-            kind: "assistant",
-            timestamp: new Date(ext.startedMs || Date.now()).toISOString(),
-            model: rich.usageSummary.activeModel || "claude",
-            text: "",
-            isLive: true,
-            wasStopped: false,
-            activity: {
-              durationSec: Math.max(1, Math.round((Date.now() - (ext.startedMs || Date.now())) / 1000)),
-              exploredCount: 0,
-              thoughts: [],
-              steps: [],
-            },
-            filesChanged: [],
-            artifacts: [],
-            media: [],
-          });
-        }
+    if (!live?.query && ext && !cursor && ext.working && !live?.stoppedMidTurn) {
+      const lastItem = items.at(-1);
+      if (lastItem?.kind === "assistant") {
+        lastItem.isLive = true;
+      } else if (lastItem?.kind === "user") {
+        items.push({
+          kind: "assistant",
+          timestamp: new Date(ext.startedMs || nowMs).toISOString(),
+          model: rich.usageSummary.activeModel || "claude",
+          text: "",
+          isLive: true,
+          wasStopped: false,
+          activity: {
+            durationSec: Math.max(1, Math.round((nowMs - (ext.startedMs || nowMs)) / 1000)),
+            exploredCount: 0,
+            thoughts: [],
+            steps: [],
+          },
+          filesChanged: [],
+          artifacts: [],
+          media: [],
+        });
       }
     }
 
@@ -593,7 +634,7 @@ export class ClaudeManager {
       }
     }
 
-    items.forEach((it, idx) => { it.stepIndex = idx; });
+    items.forEach((it, idx) => { it.stepIndex = startIdx + idx; });
 
     const subagents = Array.isArray(subagentIds)
       ? subagentIds.slice(0, 30).map((agentId) => ({

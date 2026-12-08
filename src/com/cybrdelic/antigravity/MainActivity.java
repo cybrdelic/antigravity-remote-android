@@ -3883,7 +3883,10 @@ public class MainActivity extends Activity implements SheetsController.Host {
                 for (int s = lastTurn.activity.steps.size() - 1; s >= 0; s--) {
                     Models.ToolCallItem tc = lastTurn.activity.steps.get(s);
                     if ("question".equals(tc.kind) && !tc.questions.isEmpty()) {
-                        if ("waiting_input".equals(payload.derivedState) || !"DONE".equalsIgnoreCase(tc.status)) {
+                        if ("waiting_input".equals(payload.derivedState)
+                            || (!"DONE".equalsIgnoreCase(tc.status)
+                                && !"ERROR".equalsIgnoreCase(tc.status)
+                                && !"STOPPED".equalsIgnoreCase(tc.status))) {
                             pendingQs = tc.questions;
                         }
                         break;
