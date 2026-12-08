@@ -1,7 +1,6 @@
 package com.cybrdelic.antigravity;
 
 import android.animation.ValueAnimator;
-import android.app.AlertDialog;
 import android.content.ClipData;
 import android.content.ClipboardManager;
 import android.content.Context;
@@ -150,7 +149,13 @@ final class SheetsController {
         default void onExportConversationMarkdown(Models.ConversationItem conv, boolean share) {}
         default boolean isBackgroundMonitorEnabled() { return false; }
         default void setBackgroundMonitorEnabled(boolean v) {}
+        default void onEnterHomeSelectMode(String initialId) {}
+        default void onEnterChatTurnSelectMode() {}
+        default void onOpenSwitchThreadSheet() {}
     }
+
+    interface ThreadPickCallback { void onPick(Models.ConversationItem conv); }
+    interface TextSubmitCallback { void onSubmit(String value); }
 
     interface ArtifactCallback { void onLoaded(String content, String error); }
     interface FilePreviewCallback { void onLoaded(Models.FilePreview preview, String error); }
@@ -806,9 +811,9 @@ final class SheetsController {
                         bCol.addView(UiWidgets.text(ctx, sub, 10.5f, th.FAINT, false));
                         bRow.addView(bCol, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
                         if (br.claimable) {
-                            TextView claimBtn = UiWidgets.boldText(ctx, "Claim Reset", 11f, th.ON_BLUE);
+                            TextView claimBtn = UiWidgets.boldText(ctx, "Claim", 11.5f, th.BLUE_TEXT);
                             claimBtn.setPadding(Theme.dp(ctx, 10), Theme.dp(ctx, 5), Theme.dp(ctx, 10), Theme.dp(ctx, 5));
-                            claimBtn.setBackground(Theme.rect(th.BLUE, Color.TRANSPARENT, 0, Theme.dp(ctx, 8)));
+                            claimBtn.setBackground(Theme.hoverBg(th.BLUE_SUBTLE, th.SURFACE_HOVER, Theme.dp(ctx, 8)));
                             Spring.attachPressSpring(claimBtn, 0.94f);
                             claimBtn.setOnClickListener(v -> {
                                 host.haptics().confirm(v);
@@ -1317,6 +1322,39 @@ final class SheetsController {
 
             LinearLayout trail = new LinearLayout(ctx);
             trail.setOrientation(LinearLayout.HORIZONTAL);
+            trail.setGravity(Gravity.CENTER_VERTICAL);
+            final String lowerName = fp.name.toLowerCase(Locale.US);
+            final boolean isMd = lowerName.endsWith(".md") || lowerName.endsWith(".txt");
+            final boolean isHtml = lowerName.endsWith(".html") || lowerName.endsWith(".htm");
+            final boolean[] wrapOn = {false};
+            final boolean[] htmlPreviewOn = {false};
+            final TextView[] codeTvRef = new TextView[1];
+            final ScrollView sv = new ScrollView(ctx);
+            final LinearLayout body = new LinearLayout(ctx);
+            final Runnable[] renderCodeRef = new Runnable[1];
+
+            final TextView wrapBtn = !isMd ? UiWidgets.text(ctx, "Wrap", 11.5f, th.MUTED, true) : null;
+            if (wrapBtn != null) {
+                wrapBtn.setPadding(Theme.dp(ctx, 8), Theme.dp(ctx, 4), Theme.dp(ctx, 8), Theme.dp(ctx, 4));
+                wrapBtn.setBackground(Theme.hoverBg(Color.TRANSPARENT, th.SURFACE_HOVER, Theme.dp(ctx, 7)));
+                trail.addView(wrapBtn);
+            }
+            if (!isMd) {
+                trail.addView(UiWidgets.framelessIconBtn(ctx, th, "search", th.MUTED, 15, 30, v -> {
+                    host.haptics().tick(v);
+                    showTextInputSheet("Jump to Line", "Line number (1\u2026)", "", "Go", true, val -> {
+                        try {
+                            int lineNum = Math.max(1, Integer.parseInt(val.trim()));
+                            TextView tv = codeTvRef[0];
+                            if (tv != null && tv.getLayout() != null) {
+                                int lineIdx = Math.min(tv.getLineCount() - 1, lineNum - 1);
+                                int y = tv.getLayout().getLineTop(Math.max(0, lineIdx));
+                                sv.smoothScrollTo(0, y);
+                            }
+                        } catch (Exception ignored) {}
+                    });
+                }));
+            }
             trail.addView(UiWidgets.framelessIconBtn(ctx, th, "quote", th.MUTED, 16, 30, v -> {
                 host.haptics().tick(v);
                 String sn = fp.content.length() > 360 ? fp.content.substring(0, 360) + "\u2026" : fp.content;
@@ -1344,56 +1382,52 @@ final class SheetsController {
                 return;
             }
 
-            final String lowerName = fp.name.toLowerCase(Locale.US);
-            final boolean isMd = lowerName.endsWith(".md") || lowerName.endsWith(".txt");
-            final boolean isHtml = lowerName.endsWith(".html") || lowerName.endsWith(".htm");
-            final boolean[] wrapOn = {false};
-            final boolean[] htmlPreviewOn = {false};
+            if (isHtml) {
+                LinearLayout seg = new LinearLayout(ctx);
+                seg.setOrientation(LinearLayout.HORIZONTAL);
+                seg.setPadding(Theme.dp(ctx, 3), Theme.dp(ctx, 3), Theme.dp(ctx, 3), Theme.dp(ctx, 3));
+                seg.setBackground(Theme.rect(th.SURFACE, Color.TRANSPARENT, 0, Theme.dp(ctx, 10)));
+                LinearLayout.LayoutParams segLp = new LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+                segLp.bottomMargin = Theme.dp(ctx, 8);
+                final TextView tabCode = UiWidgets.text(ctx, "Source", 12f, th.INK, true);
+                final TextView tabHtml = UiWidgets.text(ctx, "Preview", 12f, th.FAINT, false);
+                tabCode.setGravity(Gravity.CENTER);
+                tabHtml.setGravity(Gravity.CENTER);
+                tabCode.setPadding(0, Theme.dp(ctx, 6), 0, Theme.dp(ctx, 6));
+                tabHtml.setPadding(0, Theme.dp(ctx, 6), 0, Theme.dp(ctx, 6));
+                tabCode.setBackground(Theme.rect(th.SURFACE_HOVER, Color.TRANSPARENT, 0, Theme.dp(ctx, 8)));
+                seg.addView(tabCode, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+                seg.addView(tabHtml, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+                newSheet.addView(seg, segLp);
 
-            final ScrollView sv = new ScrollView(ctx);
+                tabCode.setOnClickListener(v -> {
+                    host.haptics().tick(v);
+                    htmlPreviewOn[0] = false;
+                    tabCode.setBackground(Theme.rect(th.SURFACE_HOVER, Color.TRANSPARENT, 0, Theme.dp(ctx, 8)));
+                    tabCode.setTextColor(th.INK);
+                    tabHtml.setBackground(null);
+                    tabHtml.setTextColor(th.FAINT);
+                    if (renderCodeRef[0] != null) renderCodeRef[0].run();
+                });
+                tabHtml.setOnClickListener(v -> {
+                    host.haptics().tick(v);
+                    htmlPreviewOn[0] = true;
+                    tabHtml.setBackground(Theme.rect(th.SURFACE_HOVER, Color.TRANSPARENT, 0, Theme.dp(ctx, 8)));
+                    tabHtml.setTextColor(th.INK);
+                    tabCode.setBackground(null);
+                    tabCode.setTextColor(th.FAINT);
+                    if (renderCodeRef[0] != null) renderCodeRef[0].run();
+                });
+            }
+
             sv.setLayoutParams(new LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, capSheetBodyPx(430)));
-            final LinearLayout body = new LinearLayout(ctx);
             body.setOrientation(LinearLayout.VERTICAL);
             sv.addView(body);
 
             if (!isMd) {
-                LinearLayout ctrlRow = new LinearLayout(ctx);
-                ctrlRow.setOrientation(LinearLayout.HORIZONTAL);
-                ctrlRow.setGravity(Gravity.CENTER_VERTICAL);
-                ctrlRow.setPadding(0, 0, 0, Theme.dp(ctx, 8));
-
-                final TextView wrapBtn = UiWidgets.text(ctx, "Wrap: Off", 11.5f, th.MUTED, true);
-                wrapBtn.setPadding(Theme.dp(ctx, 10), Theme.dp(ctx, 5), Theme.dp(ctx, 10), Theme.dp(ctx, 5));
-                wrapBtn.setBackground(Theme.rect(th.SURFACE, th.BORDER, Math.max(1, Theme.dp(ctx, 1f)), Theme.dp(ctx, 8)));
-                Spring.attachPressSpring(wrapBtn, 0.94f);
-                ctrlRow.addView(wrapBtn);
-
-                TextView jumpBtn = UiWidgets.text(ctx, "Jump to Line\u2026", 11.5f, th.BLUE_TEXT, true);
-                jumpBtn.setPadding(Theme.dp(ctx, 10), Theme.dp(ctx, 5), Theme.dp(ctx, 10), Theme.dp(ctx, 5));
-                jumpBtn.setBackground(Theme.rect(th.BLUE_SUBTLE, Color.TRANSPARENT, 0, Theme.dp(ctx, 8)));
-                LinearLayout.LayoutParams jLp = new LinearLayout.LayoutParams(
-                    ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
-                jLp.leftMargin = Theme.dp(ctx, 8);
-                jumpBtn.setLayoutParams(jLp);
-                Spring.attachPressSpring(jumpBtn, 0.94f);
-                ctrlRow.addView(jumpBtn);
-
-                final TextView htmlBtn = isHtml ? UiWidgets.text(ctx, "Preview HTML", 11.5f, th.GREEN, true) : null;
-                if (htmlBtn != null) {
-                    htmlBtn.setPadding(Theme.dp(ctx, 10), Theme.dp(ctx, 5), Theme.dp(ctx, 10), Theme.dp(ctx, 5));
-                    htmlBtn.setBackground(Theme.rect(th.GREEN_BG, Color.TRANSPARENT, 0, Theme.dp(ctx, 8)));
-                    LinearLayout.LayoutParams hLp = new LinearLayout.LayoutParams(
-                        ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
-                    hLp.leftMargin = Theme.dp(ctx, 8);
-                    htmlBtn.setLayoutParams(hLp);
-                    Spring.attachPressSpring(htmlBtn, 0.94f);
-                    ctrlRow.addView(htmlBtn);
-                }
-                newSheet.addView(ctrlRow);
-
-                final TextView[] codeTvRef = new TextView[1];
-                final Runnable renderCodeBody = () -> {
+                renderCodeRef[0] = () -> {
                     body.removeAllViews();
                     if (htmlPreviewOn[0]) {
                         WebView wv = new WebView(ctx);
@@ -1411,45 +1445,16 @@ final class SheetsController {
                         codeTvRef[0] = addNumberedCodeView(body, fp.content, wrapOn[0]);
                     }
                 };
-                renderCodeBody.run();
+                renderCodeRef[0].run();
 
-                wrapBtn.setOnClickListener(v -> {
-                    host.haptics().tick(v);
-                    wrapOn[0] = !wrapOn[0];
-                    htmlPreviewOn[0] = false;
-                    wrapBtn.setText(wrapOn[0] ? "Wrap: On" : "Wrap: Off");
-                    if (htmlBtn != null) htmlBtn.setText("Preview HTML");
-                    renderCodeBody.run();
-                });
-
-                jumpBtn.setOnClickListener(v -> {
-                    host.haptics().tick(v);
-                    final EditText lnEt = settingsInput("", "Line number (1\u2026)");
-                    lnEt.setInputType(android.text.InputType.TYPE_CLASS_NUMBER);
-                    new AlertDialog.Builder(ctx)
-                        .setTitle("Jump to Line")
-                        .setView(lnEt)
-                        .setPositiveButton("Go", (dlg, which) -> {
-                            try {
-                                int lineNum = Math.max(1, Integer.parseInt(lnEt.getText().toString().trim()));
-                                TextView tv = codeTvRef[0];
-                                if (tv != null && tv.getLayout() != null) {
-                                    int lineIdx = Math.min(tv.getLineCount() - 1, lineNum - 1);
-                                    int y = tv.getLayout().getLineTop(Math.max(0, lineIdx));
-                                    sv.smoothScrollTo(0, y);
-                                }
-                            } catch (Exception ignored) {}
-                        })
-                        .setNegativeButton("Cancel", null)
-                        .show();
-                });
-
-                if (htmlBtn != null) {
-                    htmlBtn.setOnClickListener(v -> {
+                if (wrapBtn != null) {
+                    wrapBtn.setOnClickListener(v -> {
                         host.haptics().tick(v);
-                        htmlPreviewOn[0] = !htmlPreviewOn[0];
-                        htmlBtn.setText(htmlPreviewOn[0] ? "Source Code" : "Preview HTML");
-                        renderCodeBody.run();
+                        wrapOn[0] = !wrapOn[0];
+                        wrapBtn.setTextColor(wrapOn[0] ? th.BLUE_TEXT : th.MUTED);
+                        wrapBtn.setBackground(Theme.hoverBg(wrapOn[0] ? th.BLUE_SUBTLE : Color.TRANSPARENT,
+                            th.SURFACE_HOVER, Theme.dp(ctx, 7)));
+                        if (renderCodeRef[0] != null) renderCodeRef[0].run();
                     });
                 }
             } else {
@@ -1510,13 +1515,13 @@ final class SheetsController {
         tv.setTextIsSelectable(true);
 
         if (wrapLines) {
-            tv.setBackground(Theme.rect(th.SURFACE, th.BORDER, Math.max(1, Theme.dp(ctx, 1f)), Theme.dp(ctx, 10)));
+            tv.setBackground(Theme.rect(th.SURFACE, Color.TRANSPARENT, 0, Theme.dp(ctx, 10)));
             tv.setPadding(Theme.dp(ctx, 10), Theme.dp(ctx, 10), Theme.dp(ctx, 10), Theme.dp(ctx, 10));
             target.addView(tv, new LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
         } else {
             HorizontalScrollView hsv = new HorizontalScrollView(ctx);
-            hsv.setBackground(Theme.rect(th.SURFACE, th.BORDER, Math.max(1, Theme.dp(ctx, 1f)), Theme.dp(ctx, 10)));
+            hsv.setBackground(Theme.rect(th.SURFACE, Color.TRANSPARENT, 0, Theme.dp(ctx, 10)));
             hsv.setPadding(Theme.dp(ctx, 10), Theme.dp(ctx, 10), Theme.dp(ctx, 10), Theme.dp(ctx, 10));
             hsv.addView(tv);
             target.addView(hsv);
@@ -1846,84 +1851,11 @@ final class SheetsController {
                         });
                         repoHdr.addView(stageAllBtn);
                     }
-                    body.addView(repoHdr);
-
-                    // Git repository actions bar: Branch switcher, Pull, Stash / Stash Pop
-                    HorizontalScrollView gitOpsScroll = new HorizontalScrollView(ctx);
-                    gitOpsScroll.setHorizontalScrollBarEnabled(false);
-                    LinearLayout gitOpsRow = new LinearLayout(ctx);
-                    gitOpsRow.setOrientation(LinearLayout.HORIZONTAL);
-                    gitOpsRow.setPadding(0, 0, 0, Theme.dp(ctx, 8));
-
-                    if (!rc.branches.isEmpty()) {
-                        TextView brBtn = UiWidgets.text(ctx, "Branch: " + (rc.branch.isEmpty() ? "HEAD" : rc.branch) + " \u25be",
-                            11.5f, th.INK, true);
-                        brBtn.setPadding(Theme.dp(ctx, 10), Theme.dp(ctx, 5), Theme.dp(ctx, 10), Theme.dp(ctx, 5));
-                        brBtn.setBackground(Theme.rect(th.SURFACE, th.BORDER, Math.max(1, Theme.dp(ctx, 1f)), Theme.dp(ctx, 8)));
-                        LinearLayout.LayoutParams bLp = new LinearLayout.LayoutParams(
-                            ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
-                        bLp.rightMargin = Theme.dp(ctx, 6);
-                        brBtn.setLayoutParams(bLp);
-                        Spring.attachPressSpring(brBtn, 0.94f);
-                        brBtn.setOnClickListener(v -> {
-                            host.haptics().tick(v);
-                            final CharSequence[] arr = rc.branches.toArray(new CharSequence[0]);
-                            new AlertDialog.Builder(ctx)
-                                .setTitle("Switch Branch (" + rc.workspaceName + ")")
-                                .setItems(arr, (dlg, which) -> {
-                                    String targetBr = arr[which].toString();
-                                    host.runExtendedGitAction(convId, rc.workspace, "checkout", "", "", false, targetBr, false, applyRepos[0]);
-                                })
-                                .show();
-                        });
-                        gitOpsRow.addView(brBtn);
-                    }
-
-                    TextView pullBtn = UiWidgets.text(ctx, "Pull", 11.5f, th.BLUE_TEXT, true);
-                    pullBtn.setPadding(Theme.dp(ctx, 10), Theme.dp(ctx, 5), Theme.dp(ctx, 10), Theme.dp(ctx, 5));
-                    pullBtn.setBackground(Theme.rect(th.BLUE_SUBTLE, Color.TRANSPARENT, 0, Theme.dp(ctx, 8)));
-                    LinearLayout.LayoutParams pLp = new LinearLayout.LayoutParams(
-                        ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
-                    pLp.rightMargin = Theme.dp(ctx, 6);
-                    pullBtn.setLayoutParams(pLp);
-                    Spring.attachPressSpring(pullBtn, 0.94f);
-                    pullBtn.setOnClickListener(v -> {
+                    repoHdr.addView(UiWidgets.framelessIconBtn(ctx, th, "more", th.MUTED, 15, 28, v -> {
                         host.haptics().tick(v);
-                        pullBtn.setEnabled(false);
-                        pullBtn.setText("Pulling\u2026");
-                        host.runExtendedGitAction(convId, rc.workspace, "pull", "", "", false, "", false, applyRepos[0]);
-                    });
-                    gitOpsRow.addView(pullBtn);
-
-                    if (!rc.files.isEmpty()) {
-                        TextView stashBtn = UiWidgets.text(ctx, "Stash", 11.5f, th.MUTED, true);
-                        stashBtn.setPadding(Theme.dp(ctx, 10), Theme.dp(ctx, 5), Theme.dp(ctx, 10), Theme.dp(ctx, 5));
-                        stashBtn.setBackground(Theme.rect(th.SURFACE, th.BORDER, Math.max(1, Theme.dp(ctx, 1f)), Theme.dp(ctx, 8)));
-                        LinearLayout.LayoutParams stLp = new LinearLayout.LayoutParams(
-                            ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
-                        stLp.rightMargin = Theme.dp(ctx, 6);
-                        stashBtn.setLayoutParams(stLp);
-                        Spring.attachPressSpring(stashBtn, 0.94f);
-                        stashBtn.setOnClickListener(v -> {
-                            host.haptics().tick(v);
-                            host.runExtendedGitAction(convId, rc.workspace, "stash", "", "", false, "", false, applyRepos[0]);
-                        });
-                        gitOpsRow.addView(stashBtn);
-                    }
-
-                    if (rc.stashCount > 0) {
-                        TextView popBtn = UiWidgets.text(ctx, "Pop Stash (" + rc.stashCount + ")", 11.5f, th.AMBER, true);
-                        popBtn.setPadding(Theme.dp(ctx, 10), Theme.dp(ctx, 5), Theme.dp(ctx, 10), Theme.dp(ctx, 5));
-                        popBtn.setBackground(Theme.rect(th.AMBER_BG, Color.TRANSPARENT, 0, Theme.dp(ctx, 8)));
-                        Spring.attachPressSpring(popBtn, 0.94f);
-                        popBtn.setOnClickListener(v -> {
-                            host.haptics().confirm(v);
-                            host.runExtendedGitAction(convId, rc.workspace, "stash_pop", "", "", false, "", false, applyRepos[0]);
-                        });
-                        gitOpsRow.addView(popBtn);
-                    }
-                    gitOpsScroll.addView(gitOpsRow);
-                    body.addView(gitOpsScroll);
+                        showGitRepoActionsSheet(convId, rc, applyRepos[0]);
+                    }));
+                    body.addView(repoHdr);
 
                     if (!rc.files.isEmpty()) {
                         LinearLayout commitCard = makeCardBox();
@@ -2084,37 +2016,9 @@ final class SheetsController {
         sLp.rightMargin = Theme.dp(ctx, 2);
         fHdr.addView(stageBtn, sLp);
 
-        fHdr.addView(UiWidgets.framelessIconBtn(ctx, th, "copy", th.MUTED, 14, 26, v -> {
+        fHdr.addView(UiWidgets.framelessIconBtn(ctx, th, "more", th.MUTED, 14, 26, v -> {
             host.haptics().tick(v);
-            UiWidgets.copyText(ctx, (gf.diff != null && !gf.diff.isEmpty()) ? gf.diff : gf.relPath);
-        }));
-
-        TextView discBtn = UiWidgets.text(ctx, "Discard", 10.5f, th.RED, true);
-        discBtn.setPadding(Theme.dp(ctx, 6), Theme.dp(ctx, 3), Theme.dp(ctx, 6), Theme.dp(ctx, 3));
-        discBtn.setBackground(Theme.rect(th.STOPPED_BG, Color.TRANSPARENT, 0, Theme.dp(ctx, 6)));
-        Spring.attachPressSpring(discBtn, 0.92f);
-        discBtn.setOnClickListener(v -> {
-            host.haptics().dismiss(v);
-            new AlertDialog.Builder(ctx)
-                .setTitle("Discard Changes?")
-                .setMessage("Revert all local edits to " + gf.relPath + "? This cannot be undone.")
-                .setPositiveButton("Discard", (d, w) ->
-                    host.runExtendedGitAction(convId, workspace, "discard", gf.relPath, "", false, "", true, refreshCb))
-                .setNegativeButton("Cancel", null)
-                .show();
-        });
-        LinearLayout.LayoutParams dLp = new LinearLayout.LayoutParams(
-            ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
-        dLp.leftMargin = Theme.dp(ctx, 4);
-        fHdr.addView(discBtn, dLp);
-
-        fHdr.addView(UiWidgets.framelessIconBtn(ctx, th, "quote", th.BLUE_TEXT, 14, 26, v -> {
-            host.haptics().tick(v);
-            String sn = (gf.diff != null && !gf.diff.isEmpty())
-                ? (gf.diff.length() > 360 ? gf.diff.substring(0, 360) + "\u2026" : gf.diff)
-                : gf.path;
-            closeModal();
-            host.onQuoteIntoComposer("Comment on " + gf.relPath, sn);
+            showFileDiffActionsSheet(convId, workspace, gf, refreshCb);
         }));
 
         body.addView(fHdr);
@@ -2690,31 +2594,11 @@ final class SheetsController {
                     }));
             }
             if (openC != null && !curConvId.isEmpty()) {
-                TextView hHdr = sectionHeader("Continue In Another Agent");
-                target.addView(hHdr);
-                LinearLayout hRow = new LinearLayout(ctx);
-                hRow.setOrientation(LinearLayout.HORIZONTAL);
-                String[][] targets = {{"codex", "Codex"}, {"claude", "Claude Code"}, {"gemini", "Gemini"}};
-                for (int i = 0; i < targets.length; i++) {
-                    final String[] tg = targets[i];
-                    TextView hb = UiWidgets.boldText(ctx, tg[1], 11.5f, th.INK);
-                    hb.setGravity(Gravity.CENTER);
-                    hb.setPadding(Theme.dp(ctx, 8), Theme.dp(ctx, 8), Theme.dp(ctx, 8), Theme.dp(ctx, 8));
-                    hb.setBackground(Theme.rect(th.SURFACE, th.BORDER, Math.max(1, Theme.dp(ctx, 1f)), Theme.dp(ctx, 8)));
-                    LinearLayout.LayoutParams hLp = new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f);
-                    if (i < targets.length - 1) hLp.rightMargin = Theme.dp(ctx, 6);
-                    hb.setLayoutParams(hLp);
-                    Spring.attachPressSpring(hb, 0.94f);
-                    hb.setOnClickListener(v -> {
+                target.addView(overviewRow("fork", "Continue in Another Agent",
+                    "Hand off to Codex, Claude, or Gemini", th.BLUE_TEXT, v -> {
                         host.haptics().tick(v);
-                        showHandoffSheet(curConvId, tg[0], "");
-                    });
-                    hRow.addView(hb);
-                }
-                LinearLayout.LayoutParams hrLp = new LinearLayout.LayoutParams(
-                    ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
-                hrLp.bottomMargin = Theme.dp(ctx, 10);
-                target.addView(hRow, hrLp);
+                        showHandoffSheet(curConvId, openC.isCodex() ? "claude" : "codex", "");
+                    }));
             }
         }
         if (!inActiveChat) {
@@ -3767,7 +3651,24 @@ final class SheetsController {
             closeModal();
             host.onExportConversationMarkdown(conv, true);
         }));
-        sheet.addView(overviewRow("fork", "Continue in another agent (Codex / Claude / Gemini)", "", th.BLUE_TEXT, v -> {
+        if (!host.getOpenConvId().isEmpty() && host.getOpenConvId().equals(conv.id)) {
+            sheet.addView(overviewRow("edit", "Select & export turns", "", th.MUTED, v -> {
+                host.haptics().tick(v);
+                closeModal();
+                host.onEnterChatTurnSelectMode();
+            }));
+            sheet.addView(overviewRow("sidebar", "Switch conversation", "", th.MUTED, v -> {
+                host.haptics().tick(v);
+                host.onOpenSwitchThreadSheet();
+            }));
+        } else {
+            sheet.addView(overviewRow("check", "Select multiple conversations", "", th.MUTED, v -> {
+                host.haptics().tick(v);
+                closeModal();
+                host.onEnterHomeSelectMode(conv.id);
+            }));
+        }
+        sheet.addView(overviewRow("fork", "Continue in another agent", "Codex / Claude / Gemini", th.BLUE_TEXT, v -> {
             host.haptics().tick(v);
             showHandoffSheet(conv.id, conv.isCodex() ? "claude" : "codex", "");
         }));
@@ -4030,10 +3931,11 @@ final class SheetsController {
 
         LinearLayout trail = new LinearLayout(ctx);
         trail.setOrientation(LinearLayout.HORIZONTAL);
-        final TextView followPill = UiWidgets.boldText(ctx, "Follow", 11f, th.GREEN);
-        followPill.setPadding(Theme.dp(ctx, 8), Theme.dp(ctx, 4), Theme.dp(ctx, 8), Theme.dp(ctx, 4));
-        followPill.setBackground(Theme.rect(th.GREEN_BG, Color.TRANSPARENT, 0, Theme.dp(ctx, 7)));
-        trail.addView(followPill);
+        trail.setGravity(Gravity.CENTER_VERTICAL);
+        final TextView followBtn = UiWidgets.boldText(ctx, "Following", 11.5f, th.GREEN);
+        followBtn.setPadding(Theme.dp(ctx, 8), Theme.dp(ctx, 4), Theme.dp(ctx, 8), Theme.dp(ctx, 4));
+        followBtn.setBackground(Theme.hoverBg(Color.TRANSPARENT, th.SURFACE_HOVER, Theme.dp(ctx, 7)));
+        trail.addView(followBtn);
         trail.addView(UiWidgets.framelessIconBtn(ctx, th, "copy", th.MUTED, 15, 30, v -> {
             host.haptics().tick(v);
             UiWidgets.copyText(ctx, buf.toString());
@@ -4047,7 +3949,7 @@ final class SheetsController {
         final ScrollView sv = new ScrollView(ctx);
         sv.setLayoutParams(new LinearLayout.LayoutParams(
             ViewGroup.LayoutParams.MATCH_PARENT, capSheetBodyPx(430)));
-        sv.setBackground(Theme.rect(th.SURFACE, th.BORDER, Math.max(1, Theme.dp(ctx, 1f)), Theme.dp(ctx, 10)));
+        sv.setBackground(Theme.rect(th.SURFACE, Color.TRANSPARENT, 0, Theme.dp(ctx, 10)));
         sv.setPadding(Theme.dp(ctx, 10), Theme.dp(ctx, 10), Theme.dp(ctx, 10), Theme.dp(ctx, 10));
         sheet.addView(sv);
 
@@ -4060,12 +3962,11 @@ final class SheetsController {
         hsv.addView(logTv);
         sv.addView(hsv);
 
-        followPill.setOnClickListener(v -> {
+        followBtn.setOnClickListener(v -> {
             host.haptics().tick(v);
             follow[0] = !follow[0];
-            followPill.setText(follow[0] ? "Follow" : "Paused");
-            followPill.setTextColor(follow[0] ? th.GREEN : th.MUTED);
-            followPill.setBackground(Theme.rect(follow[0] ? th.GREEN_BG : th.SURFACE, Color.TRANSPARENT, 0, Theme.dp(ctx, 7)));
+            followBtn.setText(follow[0] ? "Following" : "Paused");
+            followBtn.setTextColor(follow[0] ? th.GREEN : th.MUTED);
         });
 
         final Runnable[] tickRef = new Runnable[1];
@@ -4110,6 +4011,189 @@ final class SheetsController {
         tickRef[0].run();
     }
 
+    void showConfirmSheet(String title, String message, String confirmLabel, boolean destructive, final Runnable onConfirm) {
+        final Theme th = host.theme();
+        boolean morph = isModalAlive() && currentSheetHdr != null;
+        LinearLayout sheet = openBottomSheet(title, null, !morph);
+        if (message != null && !message.isEmpty()) {
+            TextView msgTv = UiWidgets.text(ctx, message, 13f, th.MUTED, false);
+            msgTv.setPadding(0, 0, 0, Theme.dp(ctx, 14));
+            sheet.addView(msgTv);
+        }
+        TextView confirmBtn = UiWidgets.boldText(ctx, confirmLabel, 13.5f, th.ON_BLUE);
+        confirmBtn.setGravity(Gravity.CENTER);
+        confirmBtn.setPadding(0, Theme.dp(ctx, 11), 0, Theme.dp(ctx, 11));
+        confirmBtn.setBackground(Theme.rect(destructive ? th.RED : th.BLUE, Color.TRANSPARENT, 0, Theme.dp(ctx, 10)));
+        Spring.attachPressSpring(confirmBtn, 0.96f);
+        confirmBtn.setOnClickListener(v -> {
+            host.haptics().dismiss(v);
+            closeModal();
+            if (onConfirm != null) onConfirm.run();
+        });
+        sheet.addView(confirmBtn);
+
+        TextView cancelBtn = UiWidgets.text(ctx, "Cancel", 13f, th.MUTED, true);
+        cancelBtn.setGravity(Gravity.CENTER);
+        cancelBtn.setPadding(0, Theme.dp(ctx, 12), 0, Theme.dp(ctx, 4));
+        cancelBtn.setBackground(Theme.hoverBg(Color.TRANSPARENT, th.SURFACE_HOVER, Theme.dp(ctx, 8)));
+        cancelBtn.setOnClickListener(v -> {
+            host.haptics().tick(v);
+            closeModal();
+        });
+        sheet.addView(cancelBtn);
+    }
+
+    void showTextInputSheet(String title, String hint, String prefill, String submitLabel, boolean numeric, final TextSubmitCallback cb) {
+        final Theme th = host.theme();
+        boolean morph = isModalAlive() && currentSheetHdr != null;
+        LinearLayout sheet = openBottomSheet(title, null, !morph);
+        final EditText et = settingsInput(prefill, hint);
+        if (numeric) et.setInputType(android.text.InputType.TYPE_CLASS_NUMBER);
+        sheet.addView(et);
+        TextView goBtn = UiWidgets.boldText(ctx, submitLabel, 13.5f, th.ON_BLUE);
+        goBtn.setGravity(Gravity.CENTER);
+        goBtn.setPadding(0, Theme.dp(ctx, 10), 0, Theme.dp(ctx, 10));
+        goBtn.setBackground(Theme.rect(th.BLUE, Color.TRANSPARENT, 0, Theme.dp(ctx, 10)));
+        LinearLayout.LayoutParams glp = new LinearLayout.LayoutParams(
+            ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        glp.topMargin = Theme.dp(ctx, 10);
+        Spring.attachPressSpring(goBtn, 0.96f);
+        goBtn.setOnClickListener(v -> {
+            host.haptics().confirm(v);
+            host.hideKeyboard(et);
+            String val = et.getText().toString().trim();
+            closeModal();
+            if (cb != null && !val.isEmpty()) cb.onSubmit(val);
+        });
+        sheet.addView(goBtn, glp);
+    }
+
+    void showSwitchThreadSheet(final List<Models.ConversationItem> pool, final String currentId,
+                               final Set<String> unreadDoneIds, final ThreadPickCallback cb) {
+        final Theme th = host.theme();
+        boolean morph = isModalAlive() && currentSheetHdr != null;
+        LinearLayout sheet = openBottomSheet("Switch Conversation", null, !morph);
+        if (pool == null || pool.isEmpty()) {
+            sheet.addView(UiWidgets.text(ctx, "No other conversations available.", 13f, th.FAINT, false));
+            return;
+        }
+        ScrollView sv = new ScrollView(ctx);
+        sv.setLayoutParams(new LinearLayout.LayoutParams(
+            ViewGroup.LayoutParams.MATCH_PARENT, capSheetBodyPx(400)));
+        sheet.addView(sv);
+        LinearLayout list = new LinearLayout(ctx);
+        list.setOrientation(LinearLayout.VERTICAL);
+        sv.addView(list);
+        for (int i = 0; i < pool.size(); i++) {
+            final Models.ConversationItem c = pool.get(i);
+            if (c.id.equals(currentId)) continue;
+            if (list.getChildCount() > 0) list.addView(UiWidgets.hairline(ctx, th, 8));
+            String ic = c.isCodex() ? "codex" : (c.isClaude() ? "claude" : "gemini");
+            String tag = c.isRunning() ? "Working" : (unreadDoneIds != null && unreadDoneIds.contains(c.id) ? "Done" : Models.formatIsoRelativeShort(c.updateTime));
+            int col = c.isRunning() ? th.GREEN : (unreadDoneIds != null && unreadDoneIds.contains(c.id) ? th.BLUE_TEXT : th.FAINT);
+            list.addView(overviewRow(ic, c.displayTitle(), tag, col, v -> {
+                host.haptics().tick(v);
+                closeModal();
+                if (cb != null) cb.onPick(c);
+            }));
+        }
+    }
+
+    private void showGitRepoActionsSheet(final String convId, final Models.GitRepoChanges rc, final GitDiffCallback cb) {
+        final Theme th = host.theme();
+        LinearLayout sheet = openBottomSheet(rc.workspaceName + " \u00b7 Git", null, false);
+        if (!rc.branches.isEmpty()) {
+            sheet.addView(overviewRow("code", "Switch branch", rc.branch.isEmpty() ? "HEAD" : rc.branch, th.BLUE_TEXT, v -> {
+                host.haptics().tick(v);
+                showGitBranchSheet(convId, rc, cb);
+            }));
+            sheet.addView(UiWidgets.hairline(ctx, th, 8));
+        }
+        sheet.addView(overviewRow("download", "Pull latest (fast-forward)", "", th.INK, v -> {
+            host.haptics().confirm(v);
+            closeModal();
+            host.runExtendedGitAction(convId, rc.workspace, "pull", "", "", false, "", false, cb);
+        }));
+        if (!rc.files.isEmpty()) {
+            sheet.addView(UiWidgets.hairline(ctx, th, 8));
+            sheet.addView(overviewRow("archive", "Stash working changes", "", th.MUTED, v -> {
+                host.haptics().confirm(v);
+                closeModal();
+                host.runExtendedGitAction(convId, rc.workspace, "stash", "", "", false, "", false, cb);
+            }));
+        }
+        if (rc.stashCount > 0) {
+            sheet.addView(UiWidgets.hairline(ctx, th, 8));
+            sheet.addView(overviewRow("refresh", "Pop latest stash", rc.stashCount + " stashed", th.AMBER, v -> {
+                host.haptics().confirm(v);
+                closeModal();
+                host.runExtendedGitAction(convId, rc.workspace, "stash_pop", "", "", false, "", false, cb);
+            }));
+        }
+    }
+
+    private void showGitBranchSheet(final String convId, final Models.GitRepoChanges rc, final GitDiffCallback cb) {
+        final Theme th = host.theme();
+        LinearLayout sheet = openBottomSheet("Switch Branch", null, false);
+        ScrollView sv = new ScrollView(ctx);
+        sv.setLayoutParams(new LinearLayout.LayoutParams(
+            ViewGroup.LayoutParams.MATCH_PARENT, capSheetBodyPx(360)));
+        sheet.addView(sv);
+        LinearLayout list = new LinearLayout(ctx);
+        list.setOrientation(LinearLayout.VERTICAL);
+        sv.addView(list);
+        for (int i = 0; i < rc.branches.size(); i++) {
+            final String br = rc.branches.get(i);
+            if (i > 0) list.addView(UiWidgets.hairline(ctx, th, 8));
+            boolean cur = br.equals(rc.branch);
+            list.addView(overviewRow("code", br, cur ? "Current" : "", cur ? th.GREEN : th.FAINT, v -> {
+                host.haptics().confirm(v);
+                closeModal();
+                host.runExtendedGitAction(convId, rc.workspace, "checkout", "", "", false, br, false, cb);
+            }));
+        }
+    }
+
+    private void showFileDiffActionsSheet(final String convId, final String workspace,
+                                          final Models.GitFileChange gf, final GitDiffCallback cb) {
+        final Theme th = host.theme();
+        LinearLayout sheet = openBottomSheet(gf.name, null, false);
+        if (gf.path != null && !gf.path.isEmpty()) {
+            sheet.addView(overviewRow("doc", "Open full file", gf.relPath, th.FAINT, v -> {
+                host.haptics().tick(v);
+                showFilePreviewSheet(convId, gf.path, gf.relPath);
+            }));
+            sheet.addView(UiWidgets.hairline(ctx, th, 8));
+        }
+        sheet.addView(overviewRow("copy", "Copy diff patch", "", th.FAINT, v -> {
+            host.haptics().tick(v);
+            UiWidgets.copyText(ctx, (gf.diff != null && !gf.diff.isEmpty()) ? gf.diff : gf.relPath);
+            closeModal();
+        }));
+        sheet.addView(UiWidgets.hairline(ctx, th, 8));
+        sheet.addView(overviewRow("quote", "Comment on file in composer", "", th.BLUE_TEXT, v -> {
+            host.haptics().tick(v);
+            String sn = (gf.diff != null && !gf.diff.isEmpty())
+                ? (gf.diff.length() > 360 ? gf.diff.substring(0, 360) + "\u2026" : gf.diff)
+                : gf.path;
+            closeModal();
+            host.onQuoteIntoComposer("Comment on " + gf.relPath, sn);
+        }));
+        sheet.addView(UiWidgets.hairline(ctx, th, 8));
+        LinearLayout discRow = (LinearLayout) overviewRow("trash", "Discard local changes", "", th.RED, v -> {
+            host.haptics().dismiss(v);
+            showConfirmSheet("Discard Changes?",
+                "Revert all local edits to " + gf.relPath + "? This cannot be undone.",
+                "Discard", true, () -> {
+                    host.runExtendedGitAction(convId, workspace, "discard", gf.relPath, "", false, "", true, cb);
+                    Toast.makeText(ctx, "Discarded " + gf.name, Toast.LENGTH_SHORT).show();
+                });
+        });
+        ((TextView) discRow.getChildAt(1)).setTextColor(th.RED);
+        ((ImageView) discRow.getChildAt(0)).setImageDrawable(new AgIcons("trash", th.RED).size(Theme.dp(ctx, 16)));
+        sheet.addView(discRow);
+    }
+
     void showHandoffSheet(final String convId, final String defaultProv, final String defaultModel) {
         if (convId == null || convId.isEmpty()) return;
         final Theme th = host.theme();
@@ -4121,8 +4205,10 @@ final class SheetsController {
             12f, th.MUTED, false));
 
         final String[] selProv = {defaultProv != null && !defaultProv.isEmpty() ? defaultProv : "codex"};
-        LinearLayout pRow = new LinearLayout(ctx);
-        pRow.setOrientation(LinearLayout.HORIZONTAL);
+        LinearLayout pSeg = new LinearLayout(ctx);
+        pSeg.setOrientation(LinearLayout.HORIZONTAL);
+        pSeg.setPadding(Theme.dp(ctx, 3), Theme.dp(ctx, 3), Theme.dp(ctx, 3), Theme.dp(ctx, 3));
+        pSeg.setBackground(Theme.rect(th.SURFACE, Color.TRANSPARENT, 0, Theme.dp(ctx, 10)));
         LinearLayout.LayoutParams prLp = new LinearLayout.LayoutParams(
             ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
         prLp.topMargin = Theme.dp(ctx, 10);
@@ -4133,29 +4219,25 @@ final class SheetsController {
             final int pos = i;
             final String[] po = provOpts[i];
             boolean act = po[0].equals(selProv[0]);
-            TextView tv = UiWidgets.text(ctx, po[1], 12.5f, act ? th.ON_BLUE : th.MUTED, act);
+            TextView tv = UiWidgets.text(ctx, po[1], 12.5f, act ? th.INK : th.FAINT, act);
             tv.setGravity(Gravity.CENTER);
-            tv.setPadding(0, Theme.dp(ctx, 8), 0, Theme.dp(ctx, 8));
-            tv.setBackground(Theme.rect(act ? th.BLUE : th.SURFACE, th.BORDER,
-                act ? 0 : Math.max(1, Theme.dp(ctx, 1f)), Theme.dp(ctx, 9)));
-            LinearLayout.LayoutParams bLp = new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f);
-            if (i < provOpts.length - 1) bLp.rightMargin = Theme.dp(ctx, 6);
-            tv.setLayoutParams(bLp);
-            Spring.attachPressSpring(tv, 0.94f);
+            tv.setPadding(0, Theme.dp(ctx, 7), 0, Theme.dp(ctx, 7));
+            if (act) tv.setBackground(Theme.rect(th.SURFACE_HOVER, Color.TRANSPARENT, 0, Theme.dp(ctx, 8)));
+            Spring.attachPressSpring(tv, 0.96f);
             tv.setOnClickListener(v -> {
                 host.haptics().tick(v);
                 selProv[0] = po[0];
                 for (int k = 0; k < btns.length; k++) {
                     boolean a = (k == pos);
-                    btns[k].setTextColor(a ? th.ON_BLUE : th.MUTED);
-                    btns[k].setBackground(Theme.rect(a ? th.BLUE : th.SURFACE, th.BORDER,
-                        a ? 0 : Math.max(1, Theme.dp(ctx, 1f)), Theme.dp(ctx, 9)));
+                    btns[k].setTextColor(a ? th.INK : th.FAINT);
+                    btns[k].setTypeface(a ? Typeface.create("sans-serif-medium", Typeface.NORMAL) : Typeface.DEFAULT);
+                    btns[k].setBackground(a ? Theme.rect(th.SURFACE_HOVER, Color.TRANSPARENT, 0, Theme.dp(ctx, 8)) : null);
                 }
             });
             btns[i] = tv;
-            pRow.addView(tv);
+            pSeg.addView(tv, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
         }
-        sheet.addView(pRow, prLp);
+        sheet.addView(pSeg, prLp);
 
         final EditText instEt = settingsInput("", "Optional instruction for next agent\u2026");
         instEt.setSingleLine(false);
@@ -4187,46 +4269,40 @@ final class SheetsController {
         boolean morph = isModalAlive() && currentSheetHdr != null;
         LinearLayout sheet = openBottomSheet("Codex AI Code Review", null, !morph);
 
-        sheet.addView(overviewRow("diff", "Review Uncommitted Changes", "Working tree + staged diff", th.GREEN, v -> {
+        sheet.addView(overviewRow("diff", "Review uncommitted changes", "Working tree + staged diff", th.GREEN, v -> {
             host.haptics().confirm(v);
             closeModal();
             host.onRunReviewScope(convId, "uncommitted", "");
         }));
+        sheet.addView(UiWidgets.hairline(ctx, th, 8));
 
-        final EditText argEt = settingsInput("", "Branch name, commit SHA, or custom focus");
+        final EditText argEt = settingsInput("", "Branch name, commit SHA, or custom instructions");
         LinearLayout.LayoutParams aLp = new LinearLayout.LayoutParams(
             ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
         aLp.topMargin = Theme.dp(ctx, 8);
-        aLp.bottomMargin = Theme.dp(ctx, 8);
+        aLp.bottomMargin = Theme.dp(ctx, 6);
         sheet.addView(argEt, aLp);
 
-        LinearLayout btnRow = new LinearLayout(ctx);
-        btnRow.setOrientation(LinearLayout.HORIZONTAL);
-        String[][] scopes = {{"baseBranch", "Vs Branch"}, {"commit", "Commit SHA"}, {"custom", "Custom Prompt"}};
+        String[][] scopes = {
+            {"code", "baseBranch", "Review diff against branch", "Uses branch name above"},
+            {"clock", "commit", "Review specific commit SHA", "Uses commit hash above"},
+            {"spark", "custom", "Custom review instructions", "Uses prompt above"}
+        };
         for (int i = 0; i < scopes.length; i++) {
             final String[] sc = scopes[i];
-            TextView b = UiWidgets.boldText(ctx, sc[1], 11.5f, th.BLUE_TEXT);
-            b.setGravity(Gravity.CENTER);
-            b.setPadding(Theme.dp(ctx, 6), Theme.dp(ctx, 8), Theme.dp(ctx, 6), Theme.dp(ctx, 8));
-            b.setBackground(Theme.rect(th.BLUE_SUBTLE, Color.TRANSPARENT, 0, Theme.dp(ctx, 8)));
-            LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f);
-            if (i < scopes.length - 1) lp.rightMargin = Theme.dp(ctx, 6);
-            b.setLayoutParams(lp);
-            Spring.attachPressSpring(b, 0.94f);
-            b.setOnClickListener(v -> {
+            if (i > 0) sheet.addView(UiWidgets.hairline(ctx, th, 8));
+            sheet.addView(overviewRow(sc[0], sc[2], sc[3], th.FAINT, v -> {
                 String val = argEt.getText().toString().trim();
                 if (val.isEmpty()) {
-                    Toast.makeText(ctx, "Enter " + sc[1].toLowerCase(Locale.US) + " above", Toast.LENGTH_SHORT).show();
+                    Toast.makeText(ctx, "Enter value above first", Toast.LENGTH_SHORT).show();
                     return;
                 }
                 host.haptics().confirm(v);
                 host.hideKeyboard(argEt);
                 closeModal();
-                host.onRunReviewScope(convId, sc[0], val);
-            });
-            btnRow.addView(b);
+                host.onRunReviewScope(convId, sc[1], val);
+            }));
         }
-        sheet.addView(btnRow);
     }
 
     void showRevertTurnSheet(final String convId) {
@@ -4258,15 +4334,11 @@ final class SheetsController {
                         final Models.RevertPoint rp = res.revertPoints.get(i);
                         list.addView(overviewRow("rewind", "Before Turn " + rp.index, rp.preview, th.AMBER, v -> {
                             host.haptics().dismiss(v);
-                            new AlertDialog.Builder(ctx)
-                                .setTitle("Revert Before Turn " + rp.index + "?")
-                                .setMessage("Roll thread back before \"" + rp.preview + "\"?")
-                                .setPositiveButton("Revert", (d, w) -> {
-                                    closeModal();
+                            showConfirmSheet("Revert Before Turn " + rp.index + "?",
+                                "Roll thread state back before \"" + rp.preview + "\"?",
+                                "Revert", true, () -> {
                                     host.onRevertCodexTurn(convId, rp.turnId);
-                                })
-                                .setNegativeButton("Cancel", null)
-                                .show();
+                                });
                         }));
                     }
                 });

@@ -779,10 +779,10 @@ final class MediaViewer {
 
         compareBtn = new TextView(ctx);
         compareBtn.setText("Compare");
-        compareBtn.setTextColor(0xFF60A5FA);
+        compareBtn.setTextColor(0xFFD1D5DB);
         compareBtn.setTextSize(12);
         compareBtn.setPadding(dp(12), dp(6), dp(12), dp(6));
-        compareBtn.setBackground(Theme.rect(0xFF172133, 0xFF2F5596, dp(1), dp(8)));
+        compareBtn.setBackground(Theme.rect(0xFF1B1D24, Color.TRANSPARENT, 0, dp(8)));
         LinearLayout.LayoutParams cmpLp = new LinearLayout.LayoutParams(
             LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT);
         cmpLp.leftMargin = dp(8);
@@ -1073,11 +1073,11 @@ final class MediaViewer {
         if (compareMode) {
             compareBtn.setText("Split On");
             compareBtn.setTextColor(0xFFFFFFFF);
-            compareBtn.setBackground(Theme.rect(0xFF2F7CF6, 0xFF60A5FA, dp(1), dp(8)));
+            compareBtn.setBackground(Theme.rect(0xFF2F7CF6, Color.TRANSPARENT, 0, dp(8)));
         } else {
             compareBtn.setText("Compare");
-            compareBtn.setTextColor(0xFF60A5FA);
-            compareBtn.setBackground(Theme.rect(0xFF172133, 0xFF2F5596, dp(1), dp(8)));
+            compareBtn.setTextColor(0xFFD1D5DB);
+            compareBtn.setBackground(Theme.rect(0xFF1B1D24, Color.TRANSPARENT, 0, dp(8)));
         }
     }
 

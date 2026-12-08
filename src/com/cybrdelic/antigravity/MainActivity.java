@@ -2,7 +2,6 @@ package com.cybrdelic.antigravity;
 
 import android.animation.ValueAnimator;
 import android.app.Activity;
-import android.app.AlertDialog;
 import android.content.Intent;
 import android.content.SharedPreferences;
 import android.content.pm.PackageManager;
@@ -124,8 +123,6 @@ public class MainActivity extends Activity implements SheetsController.Host {
     private final Set<String> unreadFinishedIds = new LinkedHashSet<>();
     private boolean homeSelectMode = false;
     private final Set<String> selectedHomeIds = new LinkedHashSet<>();
-    private HorizontalScrollView homeWorkingScroll;
-    private LinearLayout homeWorkingCol;
     private LinearLayout homeSelectBar;
     private TextView homeSelectCountTv;
     private final List<Models.SlashCommand> cachedConvCommands = new ArrayList<>();
@@ -876,7 +873,17 @@ public class MainActivity extends Activity implements SheetsController.Host {
         homeConnLabel.setClickable(true);
         homeConnLabel.setOnClickListener(v -> {
             haptics.tick(v);
-            sheets.showSettingsSheet();
+            List<Models.ConversationItem> runningNow = new ArrayList<>();
+            for (Models.ConversationItem c : conversations) {
+                if (!c.archived && c.isRunning()) runningNow.add(c);
+            }
+            if (runningNow.size() == 1) {
+                openConversation(runningNow.get(0));
+            } else if (runningNow.size() > 1) {
+                sheets.showSwitchThreadSheet(runningNow, "", unreadFinishedIds, conv -> openConversation(conv));
+            } else {
+                sheets.showSettingsSheet();
+            }
         });
         topBar.addView(homeConnLabel, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
 
@@ -1019,19 +1026,6 @@ public class MainActivity extends Activity implements SheetsController.Host {
             filterTabViews.put(t[0], tv);
         }
 
-        FrameLayout selBtn = new FrameLayout(this);
-        selBtn.setClickable(true);
-        selBtn.setBackground(Theme.hoverBg(Color.TRANSPARENT, theme.SURFACE_HOVER, dp(8)));
-        Spring.attachPressSpring(selBtn, 0.90f);
-        ImageView selIc = new ImageView(this);
-        selIc.setImageDrawable(new AgIcons("check", theme.FAINT).size(dp(15)));
-        selBtn.addView(selIc, new FrameLayout.LayoutParams(dp(15), dp(15), Gravity.CENTER));
-        selBtn.setOnClickListener(v -> {
-            haptics.tick(v);
-            toggleHomeSelectMode(!homeSelectMode);
-        });
-        stripBar.addView(selBtn, new LinearLayout.LayoutParams(dp(34), dp(32)));
-
         FrameLayout grpBtn = new FrameLayout(this);
         grpBtn.setClickable(true);
         grpBtn.setBackground(Theme.hoverBg(groupByProject ? theme.SURFACE_HOVER : Color.TRANSPARENT,
@@ -1052,41 +1046,27 @@ public class MainActivity extends Activity implements SheetsController.Host {
         });
         stripBar.addView(grpBtn, new LinearLayout.LayoutParams(dp(34), dp(32)));
 
-        // Working Now quick-jump strip when live agents are active
-        homeWorkingScroll = new HorizontalScrollView(this);
-        homeWorkingScroll.setHorizontalScrollBarEnabled(false);
-        homeWorkingScroll.setVisibility(View.GONE);
-        homeWorkingCol = new LinearLayout(this);
-        homeWorkingCol.setOrientation(LinearLayout.HORIZONTAL);
-        homeWorkingCol.setGravity(Gravity.CENTER_VERTICAL);
-        homeWorkingCol.setPadding(dp(14), dp(4), dp(14), dp(8));
-        homeWorkingScroll.addView(homeWorkingCol);
-        homeTopChrome.addView(homeWorkingScroll, new LinearLayout.LayoutParams(
-            ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
-
-        // Batch Multi-Select Cleanup Bar (Archive / Delete)
+        // Frameless Batch Multi-Select Cleanup Bar (Archive / Delete)
         homeSelectBar = new LinearLayout(this);
         homeSelectBar.setOrientation(LinearLayout.HORIZONTAL);
         homeSelectBar.setGravity(Gravity.CENTER_VERTICAL);
-        homeSelectBar.setPadding(dp(14), dp(6), dp(14), dp(8));
+        homeSelectBar.setPadding(dp(14), dp(6), dp(12), dp(8));
         homeSelectBar.setVisibility(View.GONE);
         homeSelectCountTv = UiWidgets.boldText(this, "0 selected", 12.5f, theme.INK);
         homeSelectBar.addView(homeSelectCountTv, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
         TextView hArchBtn = UiWidgets.boldText(this, "Archive", 12f, theme.BLUE_TEXT);
         hArchBtn.setPadding(dp(10), dp(5), dp(10), dp(5));
-        hArchBtn.setBackground(Theme.rect(theme.BLUE_SUBTLE, Color.TRANSPARENT, 0, dp(7)));
+        hArchBtn.setBackground(Theme.hoverBg(Color.TRANSPARENT, theme.SURFACE_HOVER, dp(7)));
         hArchBtn.setOnClickListener(v -> { haptics.confirm(v); performBatchHomeArchive(); });
         homeSelectBar.addView(hArchBtn);
         TextView hDelBtn = UiWidgets.boldText(this, "Delete", 12f, theme.RED);
         hDelBtn.setPadding(dp(10), dp(5), dp(10), dp(5));
-        hDelBtn.setBackground(Theme.rect(theme.STOPPED_BG, Color.TRANSPARENT, 0, dp(7)));
-        LinearLayout.LayoutParams hdl = new LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
-        hdl.leftMargin = dp(6);
-        hDelBtn.setLayoutParams(hdl);
+        hDelBtn.setBackground(Theme.hoverBg(Color.TRANSPARENT, theme.SURFACE_HOVER, dp(7)));
         hDelBtn.setOnClickListener(v -> { haptics.dismiss(v); performBatchHomeDelete(); });
         homeSelectBar.addView(hDelBtn);
         TextView hCancelBtn = UiWidgets.text(this, "Done", 12f, theme.MUTED, true);
         hCancelBtn.setPadding(dp(10), dp(5), dp(6), dp(5));
+        hCancelBtn.setBackground(Theme.hoverBg(Color.TRANSPARENT, theme.SURFACE_HOVER, dp(7)));
         hCancelBtn.setOnClickListener(v -> { haptics.tick(v); toggleHomeSelectMode(false); });
         homeSelectBar.addView(hCancelBtn);
         homeTopChrome.addView(homeSelectBar, new LinearLayout.LayoutParams(
@@ -1312,17 +1292,12 @@ public class MainActivity extends Activity implements SheetsController.Host {
         int stoppedCount = 0;
         int codexCount = 0;
         int claudeCount = 0;
-        List<Models.ConversationItem> runningConvs = new ArrayList<>();
         for (Models.ConversationItem c : conversations) {
             if (!c.archived) {
                 allCount++;
                 if (c.isNeedsAttention()) attentionCount++;
-                if (c.isRunning()) {
-                    runningCount++;
-                    runningConvs.add(c);
-                } else if (c.isStopped()) {
-                    stoppedCount++;
-                }
+                if (c.isRunning()) runningCount++;
+                else if (c.isStopped()) stoppedCount++;
                 if (c.isCodex()) codexCount++;
                 else if (c.isClaude()) claudeCount++;
                 else geminiCount++;
@@ -1330,43 +1305,6 @@ public class MainActivity extends Activity implements SheetsController.Host {
         }
         if (giBackdrop != null) {
             giBackdrop.setAgentActive(runningCount > 0);
-        }
-        if (homeWorkingScroll != null && homeWorkingCol != null) {
-            if (runningConvs.isEmpty() || homeSelectMode) {
-                homeWorkingScroll.setVisibility(View.GONE);
-            } else {
-                homeWorkingCol.removeAllViews();
-                TextView wkLbl = UiWidgets.boldText(this, "Working Now", 11f, theme.GREEN);
-                wkLbl.setPadding(0, 0, dp(8), 0);
-                homeWorkingCol.addView(wkLbl);
-                for (final Models.ConversationItem rc : runningConvs) {
-                    LinearLayout pill = new LinearLayout(this);
-                    pill.setOrientation(LinearLayout.HORIZONTAL);
-                    pill.setGravity(Gravity.CENTER_VERTICAL);
-                    pill.setPadding(dp(9), dp(4), dp(10), dp(4));
-                    pill.setBackground(Theme.rect(theme.SURFACE, Theme.withAlpha(theme.GREEN, 120),
-                        Math.max(1, dp(1)), dp(99)));
-                    View pd = new View(this);
-                    pd.setBackground(Theme.circle(theme.GREEN, Color.TRANSPARENT, 0));
-                    LinearLayout.LayoutParams pdl = new LinearLayout.LayoutParams(dp(5), dp(5));
-                    pdl.rightMargin = dp(6);
-                    pill.addView(pd, pdl);
-                    String pTxt = rc.displayTitle();
-                    if (pTxt.length() > 22) pTxt = pTxt.substring(0, 21) + "\u2026";
-                    pill.addView(UiWidgets.text(this, pTxt, 11.5f, theme.INK, true));
-                    LinearLayout.LayoutParams plp = new LinearLayout.LayoutParams(
-                        ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
-                    plp.rightMargin = dp(6);
-                    pill.setLayoutParams(plp);
-                    Spring.attachPressSpring(pill, 0.94f);
-                    pill.setOnClickListener(v -> {
-                        haptics.tick(v);
-                        openConversation(rc);
-                    });
-                    homeWorkingCol.addView(pill);
-                }
-                homeWorkingScroll.setVisibility(View.VISIBLE);
-            }
         }
         String fSig = allCount + "|" + attentionCount + "|" + geminiCount + "|" + runningCount + "|" + stoppedCount + "|" + codexCount + "|" + claudeCount + "|" + listFilter;
         if (fSig.equals(lastFilterStripSig)) return;
@@ -2074,11 +2012,19 @@ public class MainActivity extends Activity implements SheetsController.Host {
         findWrap.addView(chatFindCountTv);
         findWrap.addView(UiWidgets.framelessIconBtn(this, theme, "chevron_up", theme.MUTED, 14, 28, v -> {
             haptics.tick(v);
-            jumpChatFind(-1);
+            if (chatFindInput != null && chatFindInput.getText().toString().trim().isEmpty()) {
+                jumpUserPrompt(-1);
+            } else {
+                jumpChatFind(-1);
+            }
         }));
         findWrap.addView(UiWidgets.framelessIconBtn(this, theme, "chevron_down", theme.MUTED, 14, 28, v -> {
             haptics.tick(v);
-            jumpChatFind(1);
+            if (chatFindInput != null && chatFindInput.getText().toString().trim().isEmpty()) {
+                jumpUserPrompt(1);
+            } else {
+                jumpChatFind(1);
+            }
         }));
         findWrap.addView(UiWidgets.framelessIconBtn(this, theme, "close", theme.FAINT, 14, 28, v -> {
             haptics.tick(v);
@@ -2088,87 +2034,42 @@ public class MainActivity extends Activity implements SheetsController.Host {
             ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
         chatTopChrome.addView(chatFindBar);
 
-        // Prompt Jumper & Multi-Turn Export bar when searching or selecting turns
-        LinearLayout findTools = new LinearLayout(this);
-        findTools.setOrientation(LinearLayout.HORIZONTAL);
-        findTools.setGravity(Gravity.CENTER_VERTICAL);
-        findTools.setPadding(dp(4), dp(6), dp(4), 0);
-        TextView prevPromptBtn = UiWidgets.text(this, "\u25b2 Prev Prompt", 11.5f, theme.BLUE_TEXT, true);
-        prevPromptBtn.setPadding(dp(8), dp(4), dp(8), dp(4));
-        prevPromptBtn.setBackground(Theme.rect(theme.BLUE_SUBTLE, Color.TRANSPARENT, 0, dp(7)));
-        prevPromptBtn.setOnClickListener(v -> { haptics.tick(v); jumpUserPrompt(-1); });
-        findTools.addView(prevPromptBtn);
-        TextView nextPromptBtn = UiWidgets.text(this, "\u25bc Next Prompt", 11.5f, theme.BLUE_TEXT, true);
-        nextPromptBtn.setPadding(dp(8), dp(4), dp(8), dp(4));
-        nextPromptBtn.setBackground(Theme.rect(theme.BLUE_SUBTLE, Color.TRANSPARENT, 0, dp(7)));
-        LinearLayout.LayoutParams npl = new LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
-        npl.leftMargin = dp(6);
-        nextPromptBtn.setLayoutParams(npl);
-        nextPromptBtn.setOnClickListener(v -> { haptics.tick(v); jumpUserPrompt(1); });
-        findTools.addView(nextPromptBtn);
-        findTools.addView(new View(this), new LinearLayout.LayoutParams(0, 1, 1f));
-        TextView selTurnsBtn = UiWidgets.text(this, "Select Turns", 11.5f, theme.MUTED, true);
-        selTurnsBtn.setPadding(dp(8), dp(4), dp(8), dp(4));
-        selTurnsBtn.setBackground(Theme.rect(theme.SURFACE, theme.BORDER, Math.max(1, dp(1)), dp(7)));
-        selTurnsBtn.setOnClickListener(v -> {
-            haptics.tick(v);
-            toggleChatFind(false, "");
-            toggleTurnSelectMode(!turnSelectMode);
-        });
-        findTools.addView(selTurnsBtn);
-        TextView switchBtn = UiWidgets.text(this, "Switch Chat", 11.5f, theme.MUTED, true);
-        switchBtn.setPadding(dp(8), dp(4), dp(8), dp(4));
-        switchBtn.setBackground(Theme.rect(theme.SURFACE, theme.BORDER, Math.max(1, dp(1)), dp(7)));
-        LinearLayout.LayoutParams swl = new LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
-        swl.leftMargin = dp(6);
-        switchBtn.setLayoutParams(swl);
-        switchBtn.setOnClickListener(v -> {
-            haptics.tick(v);
-            toggleChatFind(false, "");
-            showThreadSwitcherDialog();
-        });
-        findTools.addView(switchBtn);
-        chatFindBar.setOrientation(LinearLayout.VERTICAL);
-        chatFindBar.addView(findTools);
-
-        // Multi-Select Turn Markdown Export bar
+        // Frameless Multi-Select Turn Export bar
         turnSelectBar = new LinearLayout(this);
         turnSelectBar.setOrientation(LinearLayout.HORIZONTAL);
         turnSelectBar.setGravity(Gravity.CENTER_VERTICAL);
-        turnSelectBar.setPadding(dp(12), dp(6), dp(12), dp(6));
+        turnSelectBar.setPadding(dp(14), dp(6), dp(12), dp(6));
         turnSelectBar.setVisibility(View.GONE);
-        turnSelectCountTv = UiWidgets.boldText(this, "0 turns", 12.5f, theme.INK);
+        turnSelectCountTv = UiWidgets.boldText(this, "0 selected", 12.5f, theme.INK);
         turnSelectBar.addView(turnSelectCountTv, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
-        TextView copyMdBtn = UiWidgets.boldText(this, "Copy MD", 11.5f, theme.BLUE_TEXT);
-        copyMdBtn.setPadding(dp(9), dp(5), dp(9), dp(5));
-        copyMdBtn.setBackground(Theme.rect(theme.BLUE_SUBTLE, Color.TRANSPARENT, 0, dp(7)));
+        TextView copyMdBtn = UiWidgets.boldText(this, "Copy", 12f, theme.BLUE_TEXT);
+        copyMdBtn.setPadding(dp(10), dp(5), dp(10), dp(5));
+        copyMdBtn.setBackground(Theme.hoverBg(Color.TRANSPARENT, theme.SURFACE_HOVER, dp(7)));
         copyMdBtn.setOnClickListener(v -> { haptics.confirm(v); exportSelectedTurnsMarkdown(false); });
         turnSelectBar.addView(copyMdBtn);
-        TextView shareMdBtn = UiWidgets.boldText(this, "Share", 11.5f, theme.ON_BLUE);
+        TextView shareMdBtn = UiWidgets.boldText(this, "Share", 12f, theme.BLUE_TEXT);
         shareMdBtn.setPadding(dp(10), dp(5), dp(10), dp(5));
-        shareMdBtn.setBackground(Theme.rect(theme.BLUE, Color.TRANSPARENT, 0, dp(7)));
-        LinearLayout.LayoutParams sml = new LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
-        sml.leftMargin = dp(6);
-        shareMdBtn.setLayoutParams(sml);
+        shareMdBtn.setBackground(Theme.hoverBg(Color.TRANSPARENT, theme.SURFACE_HOVER, dp(7)));
         shareMdBtn.setOnClickListener(v -> { haptics.confirm(v); exportSelectedTurnsMarkdown(true); });
         turnSelectBar.addView(shareMdBtn);
         TextView doneSelBtn = UiWidgets.text(this, "Done", 12f, theme.MUTED, true);
-        doneSelBtn.setPadding(dp(10), dp(5), dp(4), dp(5));
+        doneSelBtn.setPadding(dp(10), dp(5), dp(6), dp(5));
+        doneSelBtn.setBackground(Theme.hoverBg(Color.TRANSPARENT, theme.SURFACE_HOVER, dp(7)));
         doneSelBtn.setOnClickListener(v -> { haptics.tick(v); toggleTurnSelectMode(false); });
         turnSelectBar.addView(doneSelBtn);
         chatTopChrome.addView(turnSelectBar);
 
-        // Offline Reconnect Draft Queue Replay Banner
+        // Subtle Offline Reconnect Draft Replay notice
         offlineReplayBanner = new LinearLayout(this);
         offlineReplayBanner.setOrientation(LinearLayout.HORIZONTAL);
         offlineReplayBanner.setGravity(Gravity.CENTER_VERTICAL);
-        offlineReplayBanner.setPadding(dp(12), dp(5), dp(12), dp(6));
-        offlineReplayBanner.setBackgroundColor(theme.AMBER_BG);
+        offlineReplayBanner.setPadding(dp(14), dp(4), dp(12), dp(5));
         offlineReplayBanner.setVisibility(View.GONE);
-        offlineReplayTv = UiWidgets.text(this, "", 12f, theme.AMBER, true);
+        offlineReplayTv = UiWidgets.text(this, "", 11.5f, theme.AMBER, true);
         offlineReplayBanner.addView(offlineReplayTv, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
-        TextView retryNowBtn = UiWidgets.boldText(this, "Retry Now", 11.5f, theme.INK);
-        retryNowBtn.setPadding(dp(8), dp(3), dp(8), dp(3));
+        TextView retryNowBtn = UiWidgets.boldText(this, "Retry", 11.5f, theme.BLUE_TEXT);
+        retryNowBtn.setPadding(dp(8), dp(4), dp(8), dp(4));
+        retryNowBtn.setBackground(Theme.hoverBg(Color.TRANSPARENT, theme.SURFACE_HOVER, dp(7)));
         retryNowBtn.setOnClickListener(v -> { haptics.tick(v); flushPendingOfflineDrafts(); });
         offlineReplayBanner.addView(retryNowBtn);
         chatTopChrome.addView(offlineReplayBanner);
@@ -4703,8 +4604,12 @@ public class MainActivity extends Activity implements SheetsController.Host {
             Color.TRANSPARENT, 0));
         homeConnDot.setAlpha(1f);
         if (ok) {
-            homeConnLabel.setText(ep);
-            homeConnLabel.setTextColor(theme.FAINT);
+            int runCt = 0;
+            for (Models.ConversationItem c : conversations) {
+                if (!c.archived && c.isRunning()) runCt++;
+            }
+            homeConnLabel.setText(runCt > 0 ? (ep + " \u00b7 " + runCt + " running") : ep);
+            homeConnLabel.setTextColor(runCt > 0 ? theme.GREEN : theme.FAINT);
         } else if (connecting) {
             homeConnLabel.setText("Connecting\u2026");
             homeConnLabel.setTextColor(theme.FAINT);
@@ -5804,6 +5709,27 @@ public class MainActivity extends Activity implements SheetsController.Host {
         });
     }
 
+    @Override
+    public void onEnterHomeSelectMode(String initialId) {
+        homeSelectMode = true;
+        selectedHomeIds.clear();
+        if (initialId != null && !initialId.isEmpty()) selectedHomeIds.add(initialId);
+        if (homeSelectBar != null) homeSelectBar.setVisibility(View.VISIBLE);
+        updateHomeSelectBarCount();
+        updateFilterStrip();
+        renderHomeList(true);
+    }
+
+    @Override
+    public void onEnterChatTurnSelectMode() {
+        toggleTurnSelectMode(true);
+    }
+
+    @Override
+    public void onOpenSwitchThreadSheet() {
+        showThreadSwitcherDialog();
+    }
+
     private void toggleHomeSelectMode(boolean on) {
         homeSelectMode = on;
         selectedHomeIds.clear();
@@ -5846,10 +5772,9 @@ public class MainActivity extends Activity implements SheetsController.Host {
     private void performBatchHomeDelete() {
         if (selectedHomeIds.isEmpty()) return;
         final List<String> ids = new ArrayList<>(selectedHomeIds);
-        new AlertDialog.Builder(this)
-            .setTitle("Delete " + ids.size() + " conversations?")
-            .setMessage("This permanently removes the selected conversations from disk.")
-            .setPositiveButton("Delete", (d, w) -> {
+        sheets.showConfirmSheet("Delete " + ids.size() + " conversations?",
+            "This permanently removes the selected conversations from disk.",
+            "Delete", true, () -> {
                 toggleHomeSelectMode(false);
                 netExec.execute(() -> {
                     int ok = 0;
@@ -5866,9 +5791,7 @@ public class MainActivity extends Activity implements SheetsController.Host {
                         fetchConversations(false);
                     });
                 });
-            })
-            .setNegativeButton("Cancel", null)
-            .show();
+            });
     }
 
     private void showThreadSwitcherDialog() {
@@ -5886,17 +5809,8 @@ public class MainActivity extends Activity implements SheetsController.Host {
             toast("No other conversations available");
             return;
         }
-        final CharSequence[] labels = new CharSequence[pool.size()];
-        for (int i = 0; i < pool.size(); i++) {
-            Models.ConversationItem c = pool.get(i);
-            String prefix = c.isRunning() ? "\u25cf " : (unreadFinishedIds.contains(c.id) ? "\u2605 " : "");
-            String provLbl = c.isCodex() ? "Codex" : (c.isClaude() ? "Claude" : "Gemini");
-            labels[i] = prefix + c.displayTitle() + " (" + provLbl + ")";
-        }
-        new AlertDialog.Builder(this)
-            .setTitle("Switch Conversation")
-            .setItems(labels, (dlg, which) -> openConversation(pool.get(which)))
-            .show();
+        sheets.showSwitchThreadSheet(pool, openConvId != null ? openConvId : "", unreadFinishedIds,
+            conv -> openConversation(conv));
     }
 
     private void jumpUserPrompt(int delta) {
@@ -5950,7 +5864,7 @@ public class MainActivity extends Activity implements SheetsController.Host {
     private void applyTurnSelectionHighlight(int stepIdx, View box) {
         if (box == null) return;
         if (turnSelectMode && selectedTurnIndices.contains(stepIdx)) {
-            box.setBackground(Theme.rect(Theme.withAlpha(theme.BLUE, 28), theme.BLUE, Math.max(1, dp(1)), dp(10)));
+            box.setBackground(Theme.rect(Theme.withAlpha(theme.BLUE, theme.lightMode ? 22 : 28), Color.TRANSPARENT, 0, dp(10)));
             box.setPadding(dp(8), dp(6), dp(8), dp(6));
         } else {
             box.setBackground(null);
