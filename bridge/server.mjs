@@ -3321,10 +3321,7 @@ const server = http.createServer(async (req, res) => {
       const body = await readJsonBody(req);
       try {
         const claim = await claimAntigravityBankedReset({
-          resolveEnv: () => {
-            lsEnv = resolveLsEnv();
-            return lsEnv;
-          },
+          resolveEnv: () => getLiveLsEnv(),
           resetId: body.resetId || "",
           project: body.project || "",
         });
