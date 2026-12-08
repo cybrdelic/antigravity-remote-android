@@ -66,18 +66,6 @@ export function readLiveLsEnv(
 ) {
   const envAddr = env?.ANTIGRAVITY_LS_ADDRESS || "";
   const envToken = env?.ANTIGRAVITY_CSRF_TOKEN || "";
-  if (envAddr && envToken) {
-    if (!prevState || prevState.lsAddress !== envAddr || prevState.csrfToken !== envToken) {
-      try {
-        writeFileSync(
-          lsEnvPath,
-          JSON.stringify({ lsAddress: envAddr, csrfToken: envToken, updatedAt: new Date().toISOString() }, null, 2),
-          "utf8",
-        );
-      } catch {}
-    }
-    return { lsAddress: envAddr, csrfToken: envToken, mtimeMs: -1, reloaded: false };
-  }
 
   let mtimeMs = -1;
   try {
@@ -86,19 +74,44 @@ export function readLiveLsEnv(
     }
   } catch {}
 
-  if (!force && prevState && prevState.lsAddress && prevState.csrfToken && prevState.mtimeMs === mtimeMs && mtimeMs >= 0) {
+  // Initial load: seed ls-env.json from startup process env if provided
+  if (!prevState && envAddr && envToken) {
+    let seededMtime = mtimeMs;
+    try {
+      let existing = null;
+      if (existsSync(lsEnvPath)) {
+        existing = JSON.parse(readFileSync(lsEnvPath, "utf8"));
+      }
+      if (!existing || existing.lsAddress !== envAddr || existing.csrfToken !== envToken) {
+        writeFileSync(
+          lsEnvPath,
+          JSON.stringify({ lsAddress: envAddr, csrfToken: envToken, updatedAt: new Date().toISOString() }, null, 2),
+          "utf8",
+        );
+        seededMtime = Math.round(statSync(lsEnvPath).mtimeMs);
+      }
+    } catch {}
+    return { lsAddress: envAddr, csrfToken: envToken, mtimeMs: seededMtime, reloaded: false };
+  }
+
+  if (!force && prevState && prevState.lsAddress && prevState.csrfToken && mtimeMs >= 0 && prevState.mtimeMs === mtimeMs) {
     return { ...prevState, reloaded: false };
   }
 
-  let lsAddress = envAddr;
-  let csrfToken = envToken;
+  let lsAddress = "";
+  let csrfToken = "";
   try {
     if (existsSync(lsEnvPath)) {
       const saved = JSON.parse(readFileSync(lsEnvPath, "utf8"));
-      lsAddress = lsAddress || saved.lsAddress || "";
-      csrfToken = csrfToken || saved.csrfToken || "";
+      lsAddress = saved?.lsAddress || "";
+      csrfToken = saved?.csrfToken || "";
     }
   } catch {}
+
+  if (!lsAddress || !csrfToken) {
+    lsAddress = lsAddress || envAddr;
+    csrfToken = csrfToken || envToken;
+  }
 
   return {
     lsAddress,

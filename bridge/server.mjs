@@ -115,9 +115,28 @@ function loadOrCreateConfig() {
   return cfg;
 }
 
+let lsReachable = false;
+
+function resetLsCachesOnReload() {
+  lsReachable = false;
+  lsModelPlaceholderBySlug = new Map();
+  desktopConvCache.clear();
+  etagPayloadCache.clear();
+  idleGemHttpCache.clear();
+  usageMemo.dirty = true;
+  if (typeof readChatFeed?.invalidate === "function") {
+    readChatFeed.invalidate();
+  }
+}
+
 function getLiveLsEnv(force = false) {
   const next = readLiveLsEnv(LS_ENV_PATH, { prevState: lsEnv, force });
   lsEnv = { lsAddress: next.lsAddress, csrfToken: next.csrfToken, mtimeMs: next.mtimeMs };
+  if (next.reloaded) {
+    resetLsCachesOnReload();
+    sseHub?.emit?.("conversations_dirty", { scope: "desktop" });
+    sseHub?.emit?.("settings_dirty", { scope: "ls" });
+  }
   return lsEnv;
 }
 
@@ -562,13 +581,23 @@ async function postLsRpc(servicePath, body = {}, { signal = null, timeoutMs = 12
   };
 
   try {
-    return await invoke(curLs);
+    const out = await invoke(curLs);
+    if (!lsReachable) {
+      lsReachable = true;
+      sseHub?.emit?.("conversations_dirty", { scope: "desktop" });
+    }
+    return out;
   } catch (err) {
     if (!signal?.aborted && isLsConnectionError(err)) {
+      const prevAddr = curLs.lsAddress;
+      const prevTok = curLs.csrfToken;
       const refreshed = getLiveLsEnv(true);
-      if (refreshed.lsAddress && refreshed.csrfToken && (refreshed.lsAddress !== curLs.lsAddress || refreshed.csrfToken !== curLs.csrfToken)) {
-        return await invoke(refreshed);
+      if (refreshed.lsAddress && refreshed.csrfToken && (refreshed.lsAddress !== prevAddr || refreshed.csrfToken !== prevTok)) {
+        const retried = await invoke(refreshed);
+        lsReachable = true;
+        return retried;
       }
+      lsReachable = false;
     }
     throw err;
   }
@@ -1775,6 +1804,8 @@ const server = http.createServer(async (req, res) => {
       return sendJson(res, 200, {
         ok: true, bridge: "antigravity-native", authenticated: isAuthorized(req),
         lsConnected: Boolean(curLs.lsAddress && curLs.csrfToken),
+        lsReachable,
+        pid: process.pid,
         codexEnabled: codexManager.isConfigured(), claudeEnabled: claudeManager.isConfigured(),
         claudeAuthMode: (process.env.ANTHROPIC_API_KEY && String(process.env.ANTHROPIC_API_KEY).trim()) ? "api_key" : "cli_session",
         codexRunningCount: codexRunning, claudeRunningCount: claudeRunning,
@@ -1882,6 +1913,24 @@ server.listen(config.port, "0.0.0.0", () => {
   console.log(`Antigravity Native Bridge listening on http://0.0.0.0:${config.port}`);
   console.log(`LAN: http://${config.lanHost}:${config.port} | Tailscale: http://${config.tailscaleHost}:${config.port}`);
   console.log(`LS connected: ${Boolean(lsEnv.lsAddress && lsEnv.csrfToken)}`);
+  try {
+    let lsWatchTimer = null;
+    fs.watch(__dirname, (_ev, filename) => {
+      if (filename && String(filename) !== "ls-env.json") return;
+      clearTimeout(lsWatchTimer);
+      lsWatchTimer = setTimeout(() => {
+        const prevAddr = lsEnv.lsAddress;
+        const prevTok = lsEnv.csrfToken;
+        const next = getLiveLsEnv(true);
+        if (next.lsAddress && next.csrfToken && (next.lsAddress !== prevAddr || next.csrfToken !== prevTok)) {
+          console.log(`[bridge] Reloaded LS credentials from ls-env.json (${next.lsAddress})`);
+          callConversationService("ListConversations", { pageSize: 25, includeArchived: false }, AbortSignal.timeout(10000)).catch(() => {});
+          providerModels().catch(() => {});
+        }
+      }, 100);
+      lsWatchTimer.unref?.();
+    }).unref?.();
+  } catch {}
   setTimeout(() => {
     readChatFeed("desktop:active:25", () => callConversationService("ListConversations", { pageSize: 25, includeArchived: false }, AbortSignal.timeout(30000))).catch(() => {});
     if (codexManager.isConfigured()) {

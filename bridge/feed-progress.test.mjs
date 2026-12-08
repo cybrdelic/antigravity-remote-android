@@ -571,6 +571,20 @@ test("gemini-helpers resolve direct exe, reload updated ls-env, map placeholders
     assert.equal(reloadedEnv.csrfToken, "tok2");
     assert.equal(reloadedEnv.reloaded, true);
 
+    // Must still reload newer ls-env.json even when started with initial process env vars
+    const seededEnvPath = path.join(dir, "ls-env-seeded.json");
+    const staleProcessEnv = { ANTIGRAVITY_LS_ADDRESS: "127.0.0.1:3001", ANTIGRAVITY_CSRF_TOKEN: "tokA" };
+    const seeded = readLiveLsEnv(seededEnvPath, { env: staleProcessEnv });
+    assert.equal(seeded.lsAddress, "127.0.0.1:3001");
+    assert.equal(seeded.csrfToken, "tokA");
+    const laterTime = new Date(Date.now() + 3000);
+    await fsp.writeFile(seededEnvPath, JSON.stringify({ lsAddress: "127.0.0.1:3002", csrfToken: "tokB" }), "utf8");
+    await fsp.utimes(seededEnvPath, laterTime, laterTime);
+    const hotReloaded = readLiveLsEnv(seededEnvPath, { env: staleProcessEnv, prevState: seeded, force: true });
+    assert.equal(hotReloaded.lsAddress, "127.0.0.1:3002");
+    assert.equal(hotReloaded.csrfToken, "tokB");
+    assert.equal(hotReloaded.reloaded, true);
+
     const placeholders = buildModelPlaceholderMap([
       { label: "Gemini 4 Neon (XHigh)", modelOrAlias: { model: "MODEL_PLACEHOLDER_M535" } },
     ]);
