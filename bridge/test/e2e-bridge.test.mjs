@@ -1,12 +1,15 @@
 import test from "node:test";
 import assert from "node:assert/strict";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
 import { AcpManager } from "../acp-manager.mjs";
 import { CodexManager, codexConvId } from "../codex-manager.mjs";
 import { ClaudeManager, claudeConvId } from "../claude-manager.mjs";
 
 test("AcpManager handles permission/question requests, emits SSE events, and resolves cleanly", async () => {
   const events = [];
-  const acp = new AcpManager({ onEvent: (ev) => events.push(ev) });
+  const acp = new AcpManager({ onEvent: (ev) => events.push(ev), storePath: "" });
   const sent = [];
   acp.sendRaw = (obj) => sent.push(obj);
 
@@ -165,4 +168,72 @@ test("ClaudeManager.readModelCatalog annotates models, computes revision hash, a
   assert.equal(cat.models.length, 3);
   const fable = cat.models.find((m) => m.id === "fable");
   assert.match(fable.description, /Requires extra Claude usage credits/i);
+});
+
+test("AcpManager persists sessions across restarts and lazily runs session/load on continue", async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "cybr-acp-store-"));
+  const storePath = path.join(dir, "acp-sessions.json");
+  try {
+    const acp1 = new AcpManager({ storePath });
+    acp1.sessions.set("acp:raw_persist", {
+      id: "acp:raw_persist",
+      rawSid: "raw_persist",
+      source: "acp",
+      cwd: process.cwd(),
+      projectId: "proj",
+      title: "Persisted Chat",
+      summary: "Summary",
+      createTime: "2026-12-08T10:00:00.000Z",
+      updateTime: "2026-12-08T10:05:00.000Z",
+      pinned: true,
+      starred: false,
+      archived: false,
+      runState: "RUN_STATE_RUNNING",
+      activeModel: "gemini-4-neon-high",
+      currentFocus: "",
+      lastReplySnippet: "Done",
+      stoppedMidTurn: false,
+      stopReason: "",
+      hasCompletedTurn: true,
+      activeSteps: [],
+      pendingPermissions: new Map(),
+      items: [{ stepIndex: 0, kind: "assistant", text: "Hello from disk", isLive: true, wasStopped: false, activity: null, filesChanged: [], artifacts: [], media: [] }],
+      loadedInChild: true,
+      context: { activeModel: "gemini-4-neon-high", contextPct: 5 },
+    });
+    acp1.saveNow();
+
+    const acp2 = new AcpManager({ storePath });
+    const restored = acp2.sessions.get("acp:raw_persist");
+    assert.ok(restored);
+    assert.equal(restored.loadedInChild, false);
+    assert.equal(restored.runState, "RUN_STATE_IDLE");
+    assert.equal(restored.stoppedMidTurn, true);
+    assert.equal(restored.activeModel, "gemini-4-neon-high");
+    assert.equal(restored.pinned, true);
+    assert.equal(restored.items.length, 1);
+    assert.equal(restored.items[0].isLive, false);
+
+    // Mock ensureInitialized + sendRequest to verify session/load & suppressReplayUpdates
+    const calls = [];
+    acp2.ensureInitialized = async () => {};
+    acp2.sendRequest = async (method, params) => {
+      calls.push({ method, params });
+      if (method === "session/load") {
+        // Simulate agy acp replaying chunks during load
+        acp2.handleSessionUpdate({ sessionId: "raw_persist", update: { sessionUpdate: "agent_message_chunk", text: "DUPLICATE" } });
+        return { sessionId: "raw_persist", models: { availableModels: [], currentModelId: "gemini-4-hydrogen-high" } };
+      }
+      return {};
+    };
+    await acp2.ensureSessionLoaded(restored);
+    assert.equal(restored.loadedInChild, true);
+    assert.equal(calls[0].method, "session/load");
+    assert.equal(calls[1].method, "session/set_model");
+    assert.equal(calls[1].params.modelId, "gemini-4-neon-high");
+    assert.equal(restored.items.length, 1);
+    assert.equal(restored.items[0].text, "Hello from disk");
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
 });

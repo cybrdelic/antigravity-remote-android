@@ -298,6 +298,7 @@ public class MainActivity extends Activity implements SheetsController.Host {
     private boolean wasOpenConvRunning = false;
     private long lastManualModelChangeAtMs = 0L;
     private String lastManualModelConvId = "";
+    private String manualModelConvId = "";
     private LinearLayout autocompleteBox;
     private LinearLayout projectBarRow;
     private TextView projectBarLabel;
@@ -3127,6 +3128,7 @@ public class MainActivity extends Activity implements SheetsController.Host {
         openConvGen++;
         inChatScreen = true;
         openConvId = item.id;
+        manualModelConvId = "";
         activeTranscript = null;
         lastRenderedSig = "";
         lastHeaderSig = "";
@@ -3199,6 +3201,7 @@ public class MainActivity extends Activity implements SheetsController.Host {
         openConvGen++;
         inChatScreen = false;
         openConvId = null;
+        manualModelConvId = "";
         activeTranscript = null;
         lastRenderedSig = "";
         lastHeaderSig = "";
@@ -4600,12 +4603,13 @@ public class MainActivity extends Activity implements SheetsController.Host {
 
         if (inChatScreen && temp.id.equals(openConvId)) {
             openConvId = created.id;
+            manualModelConvId = "";
             if (activeTranscript != null) {
                 activeTranscript.conversation = created;
                 updateChatHeaderState(created, activeTranscript);
             }
             if (chatTitleTv != null) chatTitleTv.setText(created.displayTitle());
-            if ("new".equals(composerTarget)) setComposerTarget("reply");
+            if ("new".equals(composerTarget) || "followup".equals(composerTarget)) setComposerTarget("reply");
             updateComposerTargetUi();
             startSseStream();
             fetchConversationCommands(created.id);
@@ -5275,7 +5279,8 @@ public class MainActivity extends Activity implements SheetsController.Host {
                     }
                     activeTranscript = payload;
                     if (payload.context != null && !payload.context.activeModel.isEmpty()
-                            && !(convId.equals(lastManualModelConvId) && (System.currentTimeMillis() - lastManualModelChangeAtMs) < 5000L)) {
+                            && !convId.equals(manualModelConvId)
+                            && !(convId.equals(lastManualModelConvId) && (System.currentTimeMillis() - lastManualModelChangeAtMs) < 12000L)) {
                         String txProv = (payload.conversation != null)
                             ? Models.normalizeProviderKey(payload.conversation.provider)
                             : selectedProvider;
@@ -5792,6 +5797,11 @@ public class MainActivity extends Activity implements SheetsController.Host {
         selectedModelLabel = (modelLabel != null && !modelLabel.trim().isEmpty())
             ? modelLabel.trim() : formatCatalogOrHumanLabel(selectedProvider, modelId);
         String p = Models.normalizeProviderKey(selectedProvider);
+        if (openConvId != null && !openConvId.isEmpty()) {
+            manualModelConvId = openConvId;
+            lastManualModelConvId = openConvId;
+            lastManualModelChangeAtMs = System.currentTimeMillis();
+        }
         prefs.edit()
             .putString("modelId", selectedModelId)
             .putString("modelLabel", selectedModelLabel)
@@ -5850,8 +5860,13 @@ public class MainActivity extends Activity implements SheetsController.Host {
         }
         boolean isDesktopGemini = !conv.isCodex() && !conv.isClaude() && !"acp".equalsIgnoreCase(conv.source);
         if (isDesktopGemini) {
-            if (!selectedModelId.isEmpty() && !selectedModelId.equals(conv.activeModel)) {
-                toast("Model selected for new/continue chats (" + Models.formatModelHuman(selectedModelId) + ")");
+            if (!selectedModelId.isEmpty() && !selectedModelId.equalsIgnoreCase(conv.activeModel)) {
+                if ("reply".equals(composerTarget)) {
+                    setComposerTarget("followup");
+                }
+                toast("Next send continues in Follow-up with " + Models.formatModelHuman(selectedModelId));
+            } else if (!selectedModelId.isEmpty() && selectedModelId.equalsIgnoreCase(conv.activeModel) && "followup".equals(composerTarget)) {
+                setComposerTarget("reply");
             }
             return;
         }

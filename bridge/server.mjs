@@ -1406,6 +1406,30 @@ async function handleForkFollowup(req, res, id) {
     return sendJson(res, 200, forked);
   }
 
+  if (kind === "acp") {
+    if (!promptText) return sendJson(res, 400, { error: "prompt is required" });
+    const srcTr = acpManager.getTranscriptPayload(id);
+    const srcConv = srcTr?.conversation || {};
+    const title = srcConv.annotations?.title || srcConv.state?.summary || id;
+    const snippet = srcConv.telemetry?.lastReplySnippet || "";
+    const handoff = [
+      `Continuing from ACP conversation "${title}" (${id}).`,
+      snippet ? `Previous context: ${snippet}` : "",
+      "",
+      `User follow-up: ${promptText}${formatAttachmentsPrompt(body.attachments)}`,
+    ].filter(Boolean).join("\n");
+    const cwd = body.cwd || acpManager.sessions.get(id)?.cwd || SCRATCH_ROOT;
+    const acpRes = await acpManager.createSession({
+      cwd,
+      title: `${cleanTitle(title, "ACP")} · Follow-up`.slice(0, 72),
+      prompt: handoff,
+      model: body.model || srcConv.telemetry?.activeModel || "orchestrator",
+    });
+    readChatFeed.invalidate();
+    sseHub.emit("conversations_dirty", { convId: acpRes?.conversationId || "" });
+    return sendJson(res, 200, acpRes);
+  }
+
   if (!promptText) return sendJson(res, 400, { error: "prompt is required" });
   const convResp = await callConversationService("GetConversation", { conversationId: id });
   const conv = convResp.conversation || convResp;

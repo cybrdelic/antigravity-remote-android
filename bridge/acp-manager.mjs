@@ -5,6 +5,7 @@ import os from "node:os";
 import { stringifyCompact as sharedStringifyCompact } from "./shared-utils.mjs";
 
 const HOME = os.homedir();
+const DEFAULT_ACP_STORE_FILE = path.join(HOME, ".cybr-remote", "acp-sessions.json");
 
 function resolveAgyBinary() {
   const candidates = [
@@ -52,9 +53,12 @@ function formatAcpStepLabel(kind, status, title) {
 const stringifyCompact = (obj, maxLen = 3500) => sharedStringifyCompact(obj, maxLen, "\n…(truncated)");
 
 export class AcpManager {
-  constructor({ onEvent = null } = {}) {
+  #saveTimer = null;
+
+  constructor({ onEvent = null, agyPath = "", storePath = DEFAULT_ACP_STORE_FILE } = {}) {
     this.onEvent = onEvent;
-    this.agyPath = resolveAgyBinary();
+    this.agyPath = agyPath || resolveAgyBinary();
+    this.storePath = storePath ? String(storePath) : "";
     this.child = null;
     this.buffer = "";
     this.nextRpcId = 1;
@@ -68,6 +72,172 @@ export class AcpManager {
     this.cliUsageEvents = [];
     this.availableModels = [];
     this.modelsFetchedAt = 0;
+    this.#loadStore();
+  }
+
+  #sanitizePersistedItems(items) {
+    if (!Array.isArray(items)) return [];
+    return items.slice(-120).map((it, idx) => ({
+      stepIndex: typeof it.stepIndex === "number" ? it.stepIndex : idx,
+      kind: it.kind === "user" ? "user" : "assistant",
+      timestamp: it.timestamp || new Date().toISOString(),
+      model: String(it.model || ""),
+      text: String(it.text || ""),
+      isLive: false,
+      wasStopped: Boolean(it.wasStopped),
+      activity: it.activity ? {
+        durationSec: Number(it.activity.durationSec || 0),
+        exploredCount: Number(it.activity.exploredCount || 0),
+        thoughts: Array.isArray(it.activity.thoughts) ? [...it.activity.thoughts] : [],
+        steps: Array.isArray(it.activity.steps) ? it.activity.steps.map((s) => ({
+          ...s,
+          status: s.status === "RUNNING" || s.status === "WAITING" ? "STOPPED" : s.status,
+        })) : [],
+      } : null,
+      filesChanged: Array.isArray(it.filesChanged) ? [...it.filesChanged] : [],
+      artifacts: Array.isArray(it.artifacts) ? [...it.artifacts] : [],
+      media: Array.isArray(it.media) ? [...it.media] : [],
+    }));
+  }
+
+  #loadStore() {
+    if (!this.storePath) return;
+    try {
+      if (!fs.existsSync(this.storePath)) return;
+      const parsed = JSON.parse(fs.readFileSync(this.storePath, "utf8"));
+      const list = Array.isArray(parsed?.sessions) ? parsed.sessions : [];
+      for (const raw of list) {
+        if (!raw || !raw.rawSid) continue;
+        const rawSid = String(raw.rawSid);
+        const id = String(raw.id || `acp:${rawSid}`);
+        const wasRunning = raw.runState === "RUN_STATE_RUNNING" || raw.runState === "RUN_STATE_CANCELLING";
+        const items = this.#sanitizePersistedItems(raw.items);
+        const sess = {
+          id,
+          rawSid,
+          source: "acp",
+          cwd: String(raw.cwd || path.join(HOME, ".gemini", "antigravity", "scratch")),
+          projectId: String(raw.projectId || "outside-of-project"),
+          title: String(raw.title || "ACP Session"),
+          summary: String(raw.summary || ""),
+          createTime: String(raw.createTime || new Date().toISOString()),
+          updateTime: String(raw.updateTime || raw.createTime || new Date().toISOString()),
+          pinned: Boolean(raw.pinned),
+          starred: Boolean(raw.starred),
+          archived: Boolean(raw.archived),
+          runState: "RUN_STATE_IDLE",
+          activeModel: String(raw.activeModel || "agy-acp"),
+          currentFocus: "",
+          lastReplySnippet: String(raw.lastReplySnippet || ""),
+          stoppedMidTurn: Boolean(raw.stoppedMidTurn || wasRunning),
+          stopReason: wasRunning ? "Bridge restarted mid-turn" : String(raw.stopReason || ""),
+          hasCompletedTurn: Boolean(raw.hasCompletedTurn || items.some((i) => i.kind === "assistant" && !i.wasStopped)),
+          activeSteps: [],
+          pendingPermissions: new Map(),
+          items,
+          loadedInChild: false,
+          _suppressReplayUpdates: false,
+          context: {
+            activeModel: String(raw.context?.activeModel || raw.activeModel || "agy-acp"),
+            contextUsedTokens: Number(raw.context?.contextUsedTokens || 0),
+            contextLimitTokens: Number(raw.context?.contextLimitTokens || 1048576),
+            contextPct: Number(raw.context?.contextPct || 0),
+            inputTokens: Number(raw.context?.inputTokens || 0),
+            cacheReadTokens: Number(raw.context?.cacheReadTokens || 0),
+            outputTokens: Number(raw.context?.outputTokens || 0),
+            cumulativeInputTokens: Number(raw.context?.cumulativeInputTokens || 0),
+            cumulativeOutputTokens: Number(raw.context?.cumulativeOutputTokens || 0),
+            cumulativeCacheTokens: Number(raw.context?.cumulativeCacheTokens || 0),
+            userPromptTokens: Number(raw.context?.userPromptTokens || 0),
+            toolPayloadTokens: Number(raw.context?.toolPayloadTokens || 0),
+            turnCount: Number(raw.context?.turnCount || 0),
+            totalDurationSec: Number(raw.context?.totalDurationSec || 0),
+          },
+        };
+        this.sessions.set(id, sess);
+        this.byRawSid.set(rawSid, id);
+      }
+      if (Array.isArray(parsed?.availableModels) && parsed.availableModels.length > 0) {
+        this.availableModels = parsed.availableModels;
+      }
+    } catch {}
+  }
+
+  saveNow() {
+    if (!this.storePath) return;
+    if (this.#saveTimer) {
+      clearTimeout(this.#saveTimer);
+      this.#saveTimer = null;
+    }
+    try {
+      const dir = path.dirname(this.storePath);
+      fs.mkdirSync(dir, { recursive: true });
+      const sessions = Array.from(this.sessions.values())
+        .sort((a, b) => String(b.updateTime || "").localeCompare(String(a.updateTime || "")))
+        .slice(0, 80)
+        .map((s) => ({
+          id: s.id,
+          rawSid: s.rawSid,
+          cwd: s.cwd,
+          projectId: s.projectId,
+          title: s.title,
+          summary: s.summary,
+          createTime: s.createTime,
+          updateTime: s.updateTime,
+          pinned: Boolean(s.pinned),
+          starred: Boolean(s.starred),
+          archived: Boolean(s.archived),
+          runState: s.runState,
+          activeModel: s.activeModel,
+          lastReplySnippet: s.lastReplySnippet,
+          stoppedMidTurn: Boolean(s.stoppedMidTurn),
+          stopReason: s.stopReason,
+          hasCompletedTurn: Boolean(s.hasCompletedTurn),
+          items: this.#sanitizePersistedItems(s.items),
+          context: { ...s.context },
+        }));
+      const tmp = `${this.storePath}.${process.pid}.${Date.now()}.tmp`;
+      fs.writeFileSync(tmp, JSON.stringify({ version: 1, availableModels: this.availableModels, sessions }, null, 2), "utf8");
+      fs.renameSync(tmp, this.storePath);
+    } catch {}
+  }
+
+  #scheduleSave(delayMs = 150) {
+    if (!this.storePath) return;
+    if (this.#saveTimer) return;
+    this.#saveTimer = setTimeout(() => {
+      this.#saveTimer = null;
+      this.saveNow();
+    }, delayMs);
+    if (typeof this.#saveTimer.unref === "function") this.#saveTimer.unref();
+  }
+
+  async ensureSessionLoaded(sess) {
+    if (!sess) return;
+    await this.ensureInitialized();
+    if (sess.loadedInChild) return;
+    const hadItems = Array.isArray(sess.items) && sess.items.length > 0;
+    sess._suppressReplayUpdates = hadItems;
+    try {
+      const loadRes = await this.sendRequest("session/load", {
+        sessionId: sess.rawSid,
+        cwd: sess.cwd && fs.existsSync(sess.cwd) ? sess.cwd : path.join(HOME, ".gemini", "antigravity", "scratch"),
+        mcpServers: [],
+      }, 15000);
+      sess.loadedInChild = true;
+      const avail = loadRes?.models && Array.isArray(loadRes.models.availableModels) ? loadRes.models.availableModels : [];
+      if (avail.length > 0) {
+        this.availableModels = avail;
+        this.modelsFetchedAt = Date.now();
+      }
+      const wantModel = String(sess.activeModel || "").trim();
+      const loadedModel = String(loadRes?.models?.currentModelId || "").trim();
+      if (wantModel && wantModel !== "agy-acp" && wantModel.toLowerCase() !== loadedModel.toLowerCase()) {
+        await this.sendRequest("session/set_model", { sessionId: sess.rawSid, modelId: wantModel }, 8000).catch(() => {});
+      }
+    } finally {
+      sess._suppressReplayUpdates = false;
+    }
   }
 
   #emitProgress(sess, immediateList = false, throttleMs = 850) {
@@ -197,11 +367,14 @@ export class AcpManager {
           pnd.reject(exitErr);
         }
         this.pendingRpc.clear();
+        let anyStopped = false;
         for (const sess of this.sessions.values()) {
+          sess.loadedInChild = false;
           if (sess.runState === "RUN_STATE_RUNNING" || sess.runState === "RUN_STATE_CANCELLING") {
             sess.runState = "RUN_STATE_IDLE";
             sess.stoppedMidTurn = true;
             sess.stopReason = `ACP process exited (${code})`;
+            anyStopped = true;
             const last = sess.items[sess.items.length - 1];
             if (last && last.kind === "assistant" && last.isLive) {
               last.isLive = false;
@@ -209,6 +382,7 @@ export class AcpManager {
             }
           }
         }
+        if (anyStopped) this.#scheduleSave(50);
       });
 
       resolve();
@@ -412,13 +586,15 @@ export class AcpManager {
     const convId = this.byRawSid.get(sid);
     const sess = convId ? this.sessions.get(convId) : null;
     const upd = params.update;
-    if (!sess || !upd) return;
+    if (!sess || !upd || sess._suppressReplayUpdates) return;
 
     const kind = upd.sessionUpdate;
     sess.updateTime = new Date().toISOString();
 
     if (kind === "session_info_update" && upd.title) {
       sess.title = String(upd.title);
+      this.#emitProgress(sess, true);
+      this.#scheduleSave();
       return;
     }
     if (kind === "usage_update") {
@@ -430,6 +606,7 @@ export class AcpManager {
           Math.round((sess.context.contextUsedTokens / sess.context.contextLimitTokens) * 1000) / 10
         );
       }
+      this.#emitProgress(sess, false);
       return;
     }
     if (kind === "plan" && Array.isArray(upd.entries)) {
@@ -437,6 +614,7 @@ export class AcpManager {
         title: String(e.content || e.title || ""),
         status: String(e.status || "pending"),
       }));
+      this.#emitProgress(sess, false);
       return;
     }
 
@@ -450,6 +628,8 @@ export class AcpManager {
       if (text) {
         turn.text += text;
         sess.lastReplySnippet = turn.text.replace(/\s+/g, " ").trim().slice(0, 180);
+        this.#emitProgress(sess, false);
+        this.#scheduleSave(600);
       }
       return;
     }
@@ -461,6 +641,7 @@ export class AcpManager {
       if (text) {
         if (!turn.activity.thoughts.length) turn.activity.thoughts.push("");
         turn.activity.thoughts[0] += text;
+        this.#emitProgress(sess, false);
       }
       return;
     }
@@ -562,6 +743,9 @@ export class AcpManager {
       summary: String(prompt || "").slice(0, 140),
       createTime: now,
       updateTime: now,
+      pinned: false,
+      starred: false,
+      archived: false,
       runState: "RUN_STATE_IDLE",
       activeModel: chosenModel || (available[0] && available[0].modelId) || "agy-acp",
       currentFocus: "",
@@ -572,8 +756,10 @@ export class AcpManager {
       activeSteps: [],
       pendingPermissions: new Map(),
       items: [],
+      loadedInChild: true,
+      _suppressReplayUpdates: false,
       context: {
-        activeModel: chosenModel || "agy-acp",
+        activeModel: chosenModel || (available[0] && available[0].modelId) || "agy-acp",
         contextUsedTokens: 0,
         contextLimitTokens: 1048576,
         contextPct: 0,
@@ -591,6 +777,7 @@ export class AcpManager {
     };
     this.sessions.set(convId, sess);
     this.byRawSid.set(rawSid, convId);
+    this.saveNow();
 
     if (prompt && String(prompt).trim()) {
       this.startPromptTurn(sess, String(prompt).trim());
@@ -711,6 +898,7 @@ export class AcpManager {
         }
         this.onEvent?.({ type: "turn_completed", convId: sess.id, status: stopReason === "cancelled" ? "stopped" : "completed" });
         this.#emitProgress(sess, true);
+        this.saveNow();
       })
       .catch((err) => {
         assistantTurn.isLive = false;
@@ -722,13 +910,14 @@ export class AcpManager {
         sess.updateTime = new Date().toISOString();
         this.onEvent?.({ type: "turn_completed", convId: sess.id, status: "stopped" });
         this.#emitProgress(sess, true);
+        this.saveNow();
       });
   }
 
   async sendPrompt(convId, promptText, { model = "" } = {}) {
     const sess = this.sessions.get(convId);
     if (!sess) throw new Error("ACP session not found");
-    await this.ensureInitialized();
+    await this.ensureSessionLoaded(sess);
     const wantModel = String(model || "").trim();
     if (wantModel && wantModel.toLowerCase() !== String(sess.activeModel || "").toLowerCase()) {
       const chosen = this.availableModels.length ? this.pickModelId(wantModel, this.availableModels) : wantModel;
@@ -750,7 +939,9 @@ export class AcpManager {
     sess.runState = "RUN_STATE_CANCELLING";
     sess.updateTime = new Date().toISOString();
     try {
-      await this.sendRequest("session/cancel", { sessionId: sess.rawSid }, 5000);
+      if (sess.loadedInChild) {
+        await this.sendRequest("session/cancel", { sessionId: sess.rawSid }, 5000);
+      }
     } catch {
       // session/cancel can return no result or close quickly; resolve cleanly
     }
@@ -769,12 +960,16 @@ export class AcpManager {
         ? this.pickModelId(annotations.model.trim(), this.availableModels)
         : annotations.model.trim();
       if (chosen) {
-        await this.ensureInitialized().catch(() => {});
-        await this.sendRequest("session/set_model", { sessionId: sess.rawSid, modelId: chosen }, 8000).catch(() => {});
         sess.activeModel = chosen;
         if (sess.context) sess.context.activeModel = chosen;
         sess.updateTime = new Date().toISOString();
+        this.#emitProgress(sess, true);
+        this.saveNow();
+        await this.ensureSessionLoaded(sess).catch(() => {});
+        await this.sendRequest("session/set_model", { sessionId: sess.rawSid, modelId: chosen }, 8000).catch(() => {});
       }
+    } else {
+      this.saveNow();
     }
     return { conversation: this.serializeConversationItem(sess) };
   }
@@ -782,11 +977,12 @@ export class AcpManager {
   deleteSession(convId) {
     const sess = this.sessions.get(convId);
     if (!sess) return { ok: true };
-    if (sess.runState === "RUN_STATE_RUNNING") {
+    if (sess.runState === "RUN_STATE_RUNNING" && sess.loadedInChild) {
       this.sendRequest("session/cancel", { sessionId: sess.rawSid }, 2000).catch(() => {});
     }
     this.byRawSid.delete(sess.rawSid);
     this.sessions.delete(convId);
+    this.saveNow();
     return { ok: true };
   }
 
