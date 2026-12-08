@@ -167,8 +167,8 @@ final class SheetsController {
 
     final Context ctx;
     final Host host;
-    private final SettingsThemeSheets settingsSheets = new SettingsThemeSheets(this);
-    private final FilesAndDiffSheets filesSheets = new FilesAndDiffSheets(this);
+    private final SettingsThemeSheets settingsSheets;
+    private final FilesAndDiffSheets filesSheets;
     private final FrameLayout modalOverlay;
     private FrameLayout currentSheetFrame;
     private LiquidGlassLensView currentSheetLens;
@@ -223,6 +223,8 @@ final class SheetsController {
     SheetsController(Context ctx, Host host, FrameLayout rootFrame) {
         this.ctx = ctx;
         this.host = host;
+        this.settingsSheets = new SettingsThemeSheets(this);
+        this.filesSheets = new FilesAndDiffSheets(this);
 
         modalOverlay = new FrameLayout(ctx);
         modalOverlay.setVisibility(View.GONE);
