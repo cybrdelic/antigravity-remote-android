@@ -13,9 +13,7 @@ import android.graphics.RuntimeShader;
 import android.graphics.Shader;
 import android.os.Build;
 import android.view.View;
-import android.view.ViewGroup;
 import android.view.ViewTreeObserver;
-import android.widget.ScrollView;
 
 /**
  * Hardware-accelerated Apple Liquid Glass optical lens View.

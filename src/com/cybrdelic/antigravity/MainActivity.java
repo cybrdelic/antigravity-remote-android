@@ -6,10 +6,7 @@ import android.content.ClipData;
 import android.content.Intent;
 import android.content.SharedPreferences;
 import android.content.pm.PackageManager;
-import android.content.res.AssetFileDescriptor;
-import android.database.Cursor;
 import android.graphics.Bitmap;
-import android.graphics.BitmapFactory;
 import android.graphics.Canvas;
 import android.graphics.Color;
 import android.graphics.Insets;
@@ -20,21 +17,16 @@ import android.graphics.drawable.ColorDrawable;
 import android.net.ConnectivityManager;
 import android.net.Network;
 import android.net.NetworkCapabilities;
-import android.net.NetworkRequest;
 import android.net.Uri;
 import android.os.Build;
 import android.os.Bundle;
 import android.os.Handler;
 import android.os.Looper;
-import android.provider.OpenableColumns;
 import android.speech.RecognizerIntent;
-import android.text.Editable;
 import android.text.TextUtils;
-import android.text.TextWatcher;
 import android.util.TypedValue;
 import android.view.GestureDetector;
 import android.view.Gravity;
-import android.view.KeyEvent;
 import android.view.MotionEvent;
 import android.view.VelocityTracker;
 import android.view.View;
@@ -58,8 +50,6 @@ import android.widget.Toast;
 
 import org.json.JSONObject;
 
-import java.io.ByteArrayOutputStream;
-import java.io.InputStream;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.Comparator;
@@ -72,9 +62,11 @@ import java.util.Locale;
 import java.util.Map;
 import java.util.Set;
 import java.util.UUID;
+import java.util.concurrent.Callable;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.function.Consumer;
 
 public class MainActivity extends Activity implements SheetsController.Host {
     private static final int REQ_VOICE = 4091;
@@ -1104,25 +1096,21 @@ public class MainActivity extends Activity implements SheetsController.Host {
         searchInput.setPadding(dp(10), 0, dp(6), 0);
         searchInput.setImeOptions(EditorInfo.IME_ACTION_SEARCH);
         if (!searchQuery.isEmpty()) searchInput.setText(searchQuery);
-        searchInput.addTextChangedListener(new TextWatcher() {
-            public void beforeTextChanged(CharSequence s, int a, int b, int c) {}
-            public void onTextChanged(CharSequence s, int a, int b, int c) {}
-            public void afterTextChanged(Editable e) {
-                searchQuery = e.toString().trim();
-                if (searchClearBtn != null) {
-                    FlipAnimator.animateVisibility(searchBarContainer, searchClearBtn,
-                        !searchQuery.isEmpty(), dp(8), 0f, 0.80f);
-                }
-                main.removeCallbacks(remoteSearchRunnable);
-                if (searchQuery.length() >= 2) {
-                    main.postDelayed(remoteSearchRunnable, 280L);
-                } else {
-                    remoteSearchResults.clear();
-                    remoteSearchQuery = "";
-                }
-                renderHomeList(false);
+        searchInput.addTextChangedListener(MainIoAndExport.afterTextChanged(s -> {
+            searchQuery = s.trim();
+            if (searchClearBtn != null) {
+                FlipAnimator.animateVisibility(searchBarContainer, searchClearBtn,
+                    !searchQuery.isEmpty(), dp(8), 0f, 0.80f);
             }
-        });
+            main.removeCallbacks(remoteSearchRunnable);
+            if (searchQuery.length() >= 2) {
+                main.postDelayed(remoteSearchRunnable, 280L);
+            } else {
+                remoteSearchResults.clear();
+                remoteSearchQuery = "";
+            }
+            renderHomeList(false);
+        }));
         searchInput.setOnEditorActionListener((v, id, ev) -> {
             hideKeyboard(v);
             return true;
@@ -1394,13 +1382,7 @@ public class MainActivity extends Activity implements SheetsController.Host {
         homeInput.setMaxLines(3);
         homeInput.setBackgroundColor(Color.TRANSPARENT);
         homeInput.setPadding(dp(6), dp(5), dp(6), dp(5));
-        homeInput.addTextChangedListener(new TextWatcher() {
-            public void beforeTextChanged(CharSequence s, int a, int b, int c) {}
-            public void onTextChanged(CharSequence s, int a, int b, int c) {}
-            public void afterTextChanged(Editable e) {
-                updateHomeSendVisual();
-            }
-        });
+        homeInput.addTextChangedListener(MainIoAndExport.afterTextChanged(s -> updateHomeSendVisual()));
         quickCard.addView(homeInput, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
 
         homeSendBtn = new FrameLayout(this);
@@ -2185,13 +2167,7 @@ public class MainActivity extends Activity implements SheetsController.Host {
         chatFindInput.setTextSize(TypedValue.COMPLEX_UNIT_SP, 13f);
         chatFindInput.setSingleLine(true);
         chatFindInput.setBackgroundColor(Color.TRANSPARENT);
-        chatFindInput.addTextChangedListener(new TextWatcher() {
-            public void beforeTextChanged(CharSequence s, int a, int b, int c) {}
-            public void onTextChanged(CharSequence s, int a, int b, int c) {}
-            public void afterTextChanged(Editable e) {
-                performChatFind(e.toString());
-            }
-        });
+        chatFindInput.addTextChangedListener(MainIoAndExport.afterTextChanged(this::performChatFind));
         findWrap.addView(chatFindInput, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
         chatFindCountTv = UiWidgets.text(this, "", 11f, theme.MUTED, true);
         chatFindCountTv.setPadding(dp(6), 0, dp(4), 0);
@@ -2488,14 +2464,10 @@ public class MainActivity extends Activity implements SheetsController.Host {
         chatInput.setMaxLines(5);
         chatInput.setBackgroundColor(Color.TRANSPARENT);
         chatInput.setPadding(dp(2), dp(2), dp(4), dp(8));
-        chatInput.addTextChangedListener(new TextWatcher() {
-            public void beforeTextChanged(CharSequence s, int a, int b, int c) {}
-            public void onTextChanged(CharSequence s, int a, int b, int c) {}
-            public void afterTextChanged(Editable e) {
-                updateComposerSendVisual();
-                updateAutocompleteMenu(e.toString());
-            }
-        });
+        chatInput.addTextChangedListener(MainIoAndExport.afterTextChanged(s -> {
+            updateComposerSendVisual();
+            updateAutocompleteMenu(s);
+        }));
         composerCard.addView(chatInput, new LinearLayout.LayoutParams(
             ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
         attachComposerSwipeDownHide(composerCard, chatInput);
@@ -4205,23 +4177,21 @@ public class MainActivity extends Activity implements SheetsController.Host {
 
         if ("user".equals(item.kind)) {
             View ub = UiWidgets.buildUserBubble(this, theme, item.text);
-            ub.setOnClickListener(v -> {
-                haptics.tick(v);
+            Runnable openUserActions = () -> {
                 if (turnSelectMode) {
                     toggleTurnSelection(item.stepIndex, box);
                     return;
                 }
                 Models.ConversationItem c = activeTranscript != null ? activeTranscript.conversation : null;
                 sheets.showUserPromptActionsSheet(c, item.text);
+            };
+            ub.setOnClickListener(v -> {
+                haptics.tick(v);
+                openUserActions.run();
             });
             ub.setOnLongClickListener(v -> {
                 haptics.confirm(v);
-                if (turnSelectMode) {
-                    toggleTurnSelection(item.stepIndex, box);
-                    return true;
-                }
-                Models.ConversationItem c = activeTranscript != null ? activeTranscript.conversation : null;
-                sheets.showUserPromptActionsSheet(c, item.text);
+                openUserActions.run();
                 return true;
             });
             box.addView(ub);
@@ -4318,39 +4288,6 @@ public class MainActivity extends Activity implements SheetsController.Host {
         }
     }
 
-    private long queryUriSize(Uri uri) {
-        try (Cursor cur = getContentResolver().query(uri, new String[]{OpenableColumns.SIZE}, null, null, null)) {
-            if (cur != null && cur.moveToFirst()) {
-                int idx = cur.getColumnIndex(OpenableColumns.SIZE);
-                if (idx >= 0 && !cur.isNull(idx)) return cur.getLong(idx);
-            }
-        } catch (Exception ignored) {}
-        try (AssetFileDescriptor afd = getContentResolver().openAssetFileDescriptor(uri, "r")) {
-            if (afd != null && afd.getLength() >= 0) return afd.getLength();
-        } catch (Exception ignored) {}
-        return -1L;
-    }
-
-    private Bitmap decodeLocalThumb(Uri uri) {
-        try {
-            BitmapFactory.Options bounds = new BitmapFactory.Options();
-            bounds.inJustDecodeBounds = true;
-            try (InputStream is = getContentResolver().openInputStream(uri)) {
-                if (is != null) BitmapFactory.decodeStream(is, null, bounds);
-            }
-            if (bounds.outWidth <= 0 || bounds.outHeight <= 0) return null;
-            int sample = 1;
-            while ((bounds.outWidth / sample) > 160 || (bounds.outHeight / sample) > 160) sample *= 2;
-            BitmapFactory.Options opts = new BitmapFactory.Options();
-            opts.inSampleSize = sample;
-            try (InputStream is = getContentResolver().openInputStream(uri)) {
-                return is != null ? BitmapFactory.decodeStream(is, null, opts) : null;
-            }
-        } catch (Exception ignored) {
-            return null;
-        }
-    }
-
     private void handlePickedAttachmentUri(final Uri uri) {
         handlePickedAttachmentUri(uri, null, "", true, null);
     }
@@ -4358,23 +4295,13 @@ public class MainActivity extends Activity implements SheetsController.Host {
     private void handlePickedAttachmentUri(final Uri uri, final String targetConvOverride,
                                            final String workspaceOverride, final boolean intoComposer,
                                            final Runnable onDone) {
-        String name = "attachment.bin";
-        try (Cursor cur = getContentResolver().query(uri, null, null, null, null)) {
-            if (cur != null && cur.moveToFirst()) {
-                int idx = cur.getColumnIndex(OpenableColumns.DISPLAY_NAME);
-                if (idx >= 0) {
-                    String n = cur.getString(idx);
-                    if (n != null && !n.isEmpty()) name = n;
-                }
-            }
-        } catch (Exception ignored) {}
-        final long knownSize = queryUriSize(uri);
+        final String fileName = MainIoAndExport.queryUriDisplayName(getContentResolver(), uri);
+        final long knownSize = MainIoAndExport.queryUriSize(getContentResolver(), uri);
         if (knownSize > MAX_UPLOAD_BYTES) {
-            toast(name + " exceeds 48 MB upload limit");
+            toast(fileName + " exceeds 48 MB upload limit");
             if (onDone != null) main.post(onDone);
             return;
         }
-        final String fileName = name;
         String detMime = getContentResolver().getType(uri);
         final String mime = (detMime != null && !detMime.isEmpty()) ? detMime : "application/octet-stream";
         final String convForUpload = (targetConvOverride != null)
@@ -4402,7 +4329,7 @@ public class MainActivity extends Activity implements SheetsController.Host {
 
         if (mime.startsWith("image/")) {
             netExec.execute(() -> {
-                Bitmap thumb = decodeLocalThumb(uri);
+                Bitmap thumb = MainIoAndExport.decodeLocalThumb(getContentResolver(), uri);
                 if (thumb != null) {
                     main.post(() -> {
                         if (!destroyed && draftAttachments.contains(draft)) {
@@ -4430,7 +4357,7 @@ public class MainActivity extends Activity implements SheetsController.Host {
 
     private void uploadDraftWorker(final Models.AttachmentDraft draft, final Uri uri, final String convForUpload,
                                    final String workspaceOverride, final boolean intoComposer, final Runnable onDone) {
-        final long knownSize = draft.sizeBytes > 0 ? draft.sizeBytes : queryUriSize(uri);
+        final long knownSize = draft.sizeBytes > 0 ? draft.sizeBytes : MainIoAndExport.queryUriSize(getContentResolver(), uri);
         netExec.execute(() -> {
             try {
                 final Models.AttachmentDraft uploaded = api.uploadAttachmentStream(
@@ -4509,19 +4436,12 @@ public class MainActivity extends Activity implements SheetsController.Host {
 
     // --------------------------------------------------------- NETWORK CALLS ----
 
-    private String composeFinalPrompt(String rawPrompt, List<Models.AttachmentDraft> drafts) {
-        StringBuilder sb = new StringBuilder();
-        for (Models.AttachmentDraft d : drafts) {
-            if (d != null && d.isQuote && !d.quoteText.isEmpty()) {
-                sb.append("[Regarding ").append(d.name).append("]\n");
-                for (String l : d.quoteText.split("\n")) {
-                    sb.append("> ").append(l).append('\n');
-                }
-                sb.append('\n');
-            }
-        }
-        sb.append(rawPrompt != null ? rawPrompt.trim() : "");
-        return sb.toString().trim();
+    private <T> void runBridgeCall(Callable<T> call, Consumer<T> onOk, Consumer<String> onErr) {
+        MainIoAndExport.runAsync(netExec, main, call, () -> destroyed, onOk, onErr);
+    }
+
+    private <T> void runBridgeCall(Callable<T> call, Consumer<T> onOk, final String errPrefix) {
+        MainIoAndExport.runAsync(netExec, main, call, () -> destroyed, onOk, msg -> toast(errPrefix + msg));
     }
 
     private List<Models.ConversationItem> conversationsCopyPendingOnly() {
@@ -4551,12 +4471,6 @@ public class MainActivity extends Activity implements SheetsController.Host {
         renderHomeList();
     }
 
-    private String providerDisplayName(String prov) {
-        if ("codex".equalsIgnoreCase(prov)) return "Codex";
-        if ("claude".equalsIgnoreCase(prov) || "claude-code".equalsIgnoreCase(prov)) return "Claude Code";
-        return "Gemini";
-    }
-
     private Models.ConversationItem beginOptimisticNewChat(String displayPrompt, String promptText,
                                                            String prov, String mdl, String eff,
                                                            String appr, String proj) {
@@ -4571,7 +4485,7 @@ public class MainActivity extends Activity implements SheetsController.Host {
         temp.title = cleanTitle;
         temp.summary = promptText != null ? promptText : cleanTitle;
         temp.provider = prov != null ? prov : "gemini";
-        temp.providerLabel = providerDisplayName(temp.provider);
+        temp.providerLabel = MainIoAndExport.providerDisplayName(temp.provider);
         temp.activeModel = mdl != null ? mdl : "";
         temp.effort = eff != null ? eff : "";
         temp.approvalMode = appr != null ? appr : "";
@@ -4707,7 +4621,7 @@ public class MainActivity extends Activity implements SheetsController.Host {
             return;
         }
         final String displayRaw = raw.isEmpty() ? "Inspect attached file(s)." : raw;
-        final String prompt = composeFinalPrompt(displayRaw, draftAttachments);
+        final String prompt = MainIoAndExport.composeFinalPrompt(displayRaw, draftAttachments);
         final List<Models.AttachmentDraft> atts = new ArrayList<>(draftAttachments);
         final String prov = selectedProvider;
         final String mdl = selectedModelId;
@@ -4738,103 +4652,91 @@ public class MainActivity extends Activity implements SheetsController.Host {
                     finishOptimisticNewChat(tempConv, created);
                 });
             } catch (Exception e) {
-                main.post(() -> {
-                    sendingPrompt = false;
-                    updateHomeSendVisual();
-                    removeConversationById(tempConv.id);
-                    renderHomeList();
-                    if (inChatScreen && tempConv.id.equals(openConvId)) {
-                        closeChatToHome();
-                        if (homeInput != null && homeInput.getText().toString().isEmpty()) {
-                            homeInput.setText(displayRaw);
-                            homeInput.setSelection(displayRaw.length());
-                        }
-                    }
-                    toast("Send failed: " + e.getMessage());
-                });
+                main.post(() -> handleHomeQuickSendFailure(tempConv, displayRaw, e));
             }
         });
     }
 
-    private void submitComposer() {
-        if (sendingPrompt || chatInput == null) return;
-        String raw = chatInput.getText().toString().trim();
-        if (raw.isEmpty() && draftAttachments.isEmpty()) return;
+    private void handleHomeQuickSendFailure(Models.ConversationItem tempConv, String displayRaw, Exception e) {
+        sendingPrompt = false;
+        updateHomeSendVisual();
+        removeConversationById(tempConv.id);
+        renderHomeList();
+        if (inChatScreen && tempConv.id.equals(openConvId)) {
+            closeChatToHome();
+            if (homeInput != null && homeInput.getText().toString().isEmpty()) {
+                homeInput.setText(displayRaw);
+                homeInput.setSelection(displayRaw.length());
+            }
+        }
+        toast("Send failed: " + e.getMessage());
+    }
+
+    private void dismissComposerSlashInput(boolean removeDraft) {
+        if (removeDraft) draftTexts.remove(currentDraftKey());
+        if (chatInput != null) chatInput.setText("");
+        if (autocompleteBox != null) autocompleteBox.setVisibility(View.GONE);
+        hideKeyboard(chatInput);
+    }
+
+    private boolean tryHandleComposerSlashCommand(String raw) {
         if (raw.equals("/btw") || raw.startsWith("/btw ")) {
             String q = raw.length() > 4 ? raw.substring(4).trim() : "";
-            draftTexts.remove(currentDraftKey());
-            chatInput.setText("");
-            if (autocompleteBox != null) autocompleteBox.setVisibility(View.GONE);
-            hideKeyboard(chatInput);
+            dismissComposerSlashInput(true);
             sheets.showBtwSheet(openConvId, q);
-            return;
+            return true;
         }
-
         if (raw.equals("/diff") || raw.equals("/git")) {
-            chatInput.setText("");
-            if (autocompleteBox != null) autocompleteBox.setVisibility(View.GONE);
-            hideKeyboard(chatInput);
+            dismissComposerSlashInput(false);
             if (openConvId != null) {
                 List<Models.FileChangeItem> fc = activeTranscript != null ? activeTranscript.filesChanged : new ArrayList<>();
                 sheets.showReviewChangesSheet(openConvId, fc);
             } else {
                 toast("Open a conversation first");
             }
-            return;
+            return true;
         }
         if (raw.equals("/files")) {
-            chatInput.setText("");
-            if (autocompleteBox != null) autocompleteBox.setVisibility(View.GONE);
-            hideKeyboard(chatInput);
+            dismissComposerSlashInput(false);
             sheets.showFilesBrowserSheet(openConvId != null ? openConvId : "_workspace");
-            return;
+            return true;
         }
         if (raw.equals("/model")) {
-            chatInput.setText("");
-            if (autocompleteBox != null) autocompleteBox.setVisibility(View.GONE);
-            hideKeyboard(chatInput);
+            dismissComposerSlashInput(false);
             sheets.showModelPicker(openConvId != null);
-            return;
+            return true;
         }
         if (raw.equals("/usage")) {
-            chatInput.setText("");
-            if (autocompleteBox != null) autocompleteBox.setVisibility(View.GONE);
-            hideKeyboard(chatInput);
+            dismissComposerSlashInput(false);
             onOpenUsageSheet();
-            return;
+            return true;
         }
         if (raw.equals("/find") || raw.startsWith("/find ")) {
             String fq = raw.length() > 5 ? raw.substring(5).trim() : "";
-            chatInput.setText("");
+            if (chatInput != null) chatInput.setText("");
             if (autocompleteBox != null) autocompleteBox.setVisibility(View.GONE);
             toggleChatFind(true, fq);
-            return;
+            return true;
         }
         if (openConvId != null && (raw.equals("/revert") || raw.startsWith("/revert "))) {
-            chatInput.setText("");
-            draftTexts.remove(currentDraftKey());
-            if (autocompleteBox != null) autocompleteBox.setVisibility(View.GONE);
-            hideKeyboard(chatInput);
+            dismissComposerSlashInput(true);
             if (openConvId.startsWith("provider:native:codex:")) {
                 sheets.showRevertTurnSheet(openConvId);
             } else {
                 toast("/revert is supported on Codex threads");
             }
-            return;
+            return true;
         }
         if (openConvId != null && (raw.equals("/compact") || raw.equals("/review") || raw.startsWith("/review "))) {
             String cmd = raw.startsWith("/review") ? "review" : "compact";
             String cArgs = (cmd.equals("review") && raw.length() > 7) ? raw.substring(7).trim() : "";
-            chatInput.setText("");
-            draftTexts.remove(currentDraftKey());
-            if (autocompleteBox != null) autocompleteBox.setVisibility(View.GONE);
-            hideKeyboard(chatInput);
+            dismissComposerSlashInput(true);
             if ("review".equals(cmd) && cArgs.isEmpty() && openConvId.startsWith("provider:native:codex:")) {
                 sheets.showReviewScopeSheet(openConvId);
             } else {
                 executeSlashCommand(openConvId, cmd, cArgs);
             }
-            return;
+            return true;
         }
         if (openConvId != null && raw.startsWith("/") && !raw.startsWith("/queue") && !raw.startsWith("/steer")
                 && openConvId.equals(cachedCommandsConvId)) {
@@ -4843,15 +4745,109 @@ public class MainActivity extends Activity implements SheetsController.Host {
             String typedArgs = parts.length > 1 ? parts[1].trim() : "";
             for (Models.SlashCommand sc : cachedConvCommands) {
                 if ("claude-sdk".equals(sc.scope) && sc.name.equalsIgnoreCase(typedCmd)) {
-                    chatInput.setText("");
-                    draftTexts.remove(currentDraftKey());
-                    if (autocompleteBox != null) autocompleteBox.setVisibility(View.GONE);
-                    hideKeyboard(chatInput);
+                    dismissComposerSlashInput(true);
                     executeSlashCommand(openConvId, sc.name, typedArgs);
-                    return;
+                    return true;
                 }
             }
         }
+        return false;
+    }
+
+    private Models.TimelineItem createOptimisticUserTurn(String currentConv, String prompt) {
+        if (activeTranscript == null) {
+            activeTranscript = new Models.TranscriptPayload();
+            for (Models.ConversationItem c : conversations) {
+                if (currentConv.equals(c.id)) {
+                    activeTranscript.conversation = c;
+                    break;
+                }
+            }
+        }
+        Models.TimelineItem optimisticUserItem = new Models.TimelineItem();
+        optimisticUserItem.kind = "user";
+        optimisticUserItem.stepIndex = activeTranscript.items.size() + 1;
+        optimisticUserItem.text = prompt;
+        optimisticUserItem.timestamp = java.time.Instant.now().toString();
+        activeTranscript.items.add(optimisticUserItem);
+        activeTranscript.isWorking = true;
+        activeTranscript.derivedState = "running";
+        activeTranscript.latestFocus = "Sending\u2026";
+        if (activeTranscript.conversation != null) {
+            activeTranscript.conversation.runState = "RUN_STATE_RUNNING";
+            activeTranscript.conversation.derivedState = "running";
+            activeTranscript.conversation.isWorking = true;
+            activeTranscript.conversation.updateTime = optimisticUserItem.timestamp;
+        }
+        for (Models.ConversationItem hc : conversations) {
+            if (currentConv.equals(hc.id)) {
+                hc.runState = "RUN_STATE_RUNNING";
+                hc.derivedState = "running";
+                hc.isWorking = true;
+                hc.updateTime = optimisticUserItem.timestamp;
+                break;
+            }
+        }
+        renderHomeList();
+        lastRenderedSig = "";
+        optimisticTurnConvId = currentConv;
+        optimisticTurnMinItems = activeTranscript.items.size();
+        optimisticTurnUntilMs = System.currentTimeMillis() + 6500L;
+        renderTranscriptUI(activeTranscript, true);
+        return optimisticUserItem;
+    }
+
+    private void handleComposerSendFailure(Exception e, String currentConv, String prompt,
+                                         String mdl, String eff, String appr, List<Models.AttachmentDraft> atts,
+                                         Models.ConversationItem tempConvRef, Models.TimelineItem optItemRef,
+                                         String restoreRawText) {
+        sendingPrompt = false;
+        updateComposerSendVisual();
+        String errMsg = e.getMessage() != null ? e.getMessage() : "Network error";
+        String errLow = errMsg.toLowerCase(Locale.US);
+        boolean ambiguousDelivery = e instanceof ApiClient.AmbiguousDeliveryException
+            || errLow.contains("delivery is uncertain");
+        boolean transientNet = !ambiguousDelivery && (errLow.contains("unreachable")
+            || errLow.contains("connect") || errLow.contains("refused")
+            || errLow.contains("timeout") || errLow.contains("timed out")
+            || errLow.contains("socket"));
+        if (tempConvRef != null) {
+            removeConversationById(tempConvRef.id);
+            renderHomeList();
+            if (inChatScreen && tempConvRef.id.equals(openConvId)) {
+                openConvId = null;
+                lastRenderedSig = "";
+                renderEmptyChatCanvas();
+            }
+        } else if (optItemRef != null && activeTranscript != null && currentConv != null && currentConv.equals(openConvId)) {
+            activeTranscript.items.remove(optItemRef);
+            lastRenderedSig = "";
+            renderTranscriptUI(activeTranscript, false);
+        }
+        if (ambiguousDelivery && currentConv != null && !currentConv.isEmpty()) {
+            toast("Connection dropped after send — refreshing chat");
+            if (currentConv.equals(openConvId)) fetchTranscript(currentConv, true);
+            fetchConversations(false);
+        } else if (transientNet && currentConv != null && !currentConv.isEmpty() && atts.isEmpty()) {
+            pendingOfflineDrafts.add(new String[]{currentConv, prompt, mdl, eff, appr});
+            if (chatInput != null) chatInput.setText("");
+            draftTexts.remove(currentDraftKey());
+            updateOfflineReplayBanner();
+            toast("Bridge offline — saved draft to replay on reconnect");
+        } else {
+            if (chatInput != null && chatInput.getText().toString().isEmpty() && !restoreRawText.isEmpty()) {
+                chatInput.setText(restoreRawText);
+                chatInput.setSelection(restoreRawText.length());
+            }
+            toast("Send failed: " + errMsg);
+        }
+    }
+
+    private void submitComposer() {
+        if (sendingPrompt || chatInput == null) return;
+        String raw = chatInput.getText().toString().trim();
+        if (raw.isEmpty() && draftAttachments.isEmpty()) return;
+        if (tryHandleComposerSlashCommand(raw)) return;
 
         boolean explicitQueue = false;
         boolean explicitSteer = false;
@@ -4876,7 +4872,7 @@ public class MainActivity extends Activity implements SheetsController.Host {
             toast("Waiting for upload to finish\u2026");
             return;
         }
-        final String prompt = composeFinalPrompt(cleanRaw.isEmpty() ? "Inspect attached file(s)." : cleanRaw, draftAttachments);
+        final String prompt = MainIoAndExport.composeFinalPrompt(cleanRaw.isEmpty() ? "Inspect attached file(s)." : cleanRaw, draftAttachments);
         final List<Models.AttachmentDraft> atts = new ArrayList<>(draftAttachments);
         haptics.confirm(composerSendBtn);
         hideKeyboard(chatInput);
@@ -4901,8 +4897,7 @@ public class MainActivity extends Activity implements SheetsController.Host {
 
         final boolean isNewOrFollowup = ("new".equals(mode) || ("followup".equals(mode) && currentConv != null)) && !shouldQueue;
         final String displayRaw = cleanRaw.isEmpty() ? "Inspect attached file(s)." : cleanRaw;
-        final String draftKeyNow = currentDraftKey();
-        draftTexts.remove(draftKeyNow);
+        draftTexts.remove(currentDraftKey());
         if (chatInput != null) chatInput.setText("");
         draftAttachments.clear();
         attachThumbs.clear();
@@ -4913,45 +4908,7 @@ public class MainActivity extends Activity implements SheetsController.Host {
         if (isNewOrFollowup) {
             tempConv = beginOptimisticNewChat(displayRaw, prompt, prov, mdl, eff, appr, proj);
         } else if (!shouldQueue && currentConv != null) {
-            if (activeTranscript == null) {
-                activeTranscript = new Models.TranscriptPayload();
-                for (Models.ConversationItem c : conversations) {
-                    if (currentConv.equals(c.id)) {
-                        activeTranscript.conversation = c;
-                        break;
-                    }
-                }
-            }
-            optimisticUserItem = new Models.TimelineItem();
-            optimisticUserItem.kind = "user";
-            optimisticUserItem.stepIndex = activeTranscript.items.size() + 1;
-            optimisticUserItem.text = prompt;
-            optimisticUserItem.timestamp = java.time.Instant.now().toString();
-            activeTranscript.items.add(optimisticUserItem);
-            activeTranscript.isWorking = true;
-            activeTranscript.derivedState = "running";
-            activeTranscript.latestFocus = "Sending\u2026";
-            if (activeTranscript.conversation != null) {
-                activeTranscript.conversation.runState = "RUN_STATE_RUNNING";
-                activeTranscript.conversation.derivedState = "running";
-                activeTranscript.conversation.isWorking = true;
-                activeTranscript.conversation.updateTime = optimisticUserItem.timestamp;
-            }
-            for (Models.ConversationItem hc : conversations) {
-                if (currentConv.equals(hc.id)) {
-                    hc.runState = "RUN_STATE_RUNNING";
-                    hc.derivedState = "running";
-                    hc.isWorking = true;
-                    hc.updateTime = optimisticUserItem.timestamp;
-                    break;
-                }
-            }
-            renderHomeList();
-            lastRenderedSig = "";
-            optimisticTurnConvId = currentConv;
-            optimisticTurnMinItems = activeTranscript.items.size();
-            optimisticTurnUntilMs = System.currentTimeMillis() + 6500L;
-            renderTranscriptUI(activeTranscript, true);
+            optimisticUserItem = createOptimisticUserTurn(currentConv, prompt);
         }
 
         final Models.ConversationItem tempConvRef = tempConv;
@@ -4999,48 +4956,8 @@ public class MainActivity extends Activity implements SheetsController.Host {
                     }
                 });
             } catch (Exception e) {
-                main.post(() -> {
-                    sendingPrompt = false;
-                    updateComposerSendVisual();
-                    String errMsg = e.getMessage() != null ? e.getMessage() : "Network error";
-                    String errLow = errMsg.toLowerCase(Locale.US);
-                    boolean ambiguousDelivery = e instanceof ApiClient.AmbiguousDeliveryException
-                        || errLow.contains("delivery is uncertain");
-                    boolean transientNet = !ambiguousDelivery && (errLow.contains("unreachable")
-                        || errLow.contains("connect") || errLow.contains("refused")
-                        || errLow.contains("timeout") || errLow.contains("timed out")
-                        || errLow.contains("socket"));
-                    if (tempConvRef != null) {
-                        removeConversationById(tempConvRef.id);
-                        renderHomeList();
-                        if (inChatScreen && tempConvRef.id.equals(openConvId)) {
-                            openConvId = null;
-                            lastRenderedSig = "";
-                            renderEmptyChatCanvas();
-                        }
-                    } else if (optItemRef != null && activeTranscript != null && currentConv != null && currentConv.equals(openConvId)) {
-                        activeTranscript.items.remove(optItemRef);
-                        lastRenderedSig = "";
-                        renderTranscriptUI(activeTranscript, false);
-                    }
-                    if (ambiguousDelivery && currentConv != null && !currentConv.isEmpty()) {
-                        toast("Connection dropped after send — refreshing chat");
-                        if (currentConv.equals(openConvId)) fetchTranscript(currentConv, true);
-                        fetchConversations(false);
-                    } else if (transientNet && currentConv != null && !currentConv.isEmpty() && atts.isEmpty()) {
-                        pendingOfflineDrafts.add(new String[]{currentConv, prompt, mdl, eff, appr});
-                        if (chatInput != null) chatInput.setText("");
-                        draftTexts.remove(currentDraftKey());
-                        updateOfflineReplayBanner();
-                        toast("Bridge offline — saved draft to replay on reconnect");
-                    } else {
-                        if (chatInput != null && chatInput.getText().toString().isEmpty() && !restoreRawText.isEmpty()) {
-                            chatInput.setText(restoreRawText);
-                            chatInput.setSelection(restoreRawText.length());
-                        }
-                        toast("Send failed: " + errMsg);
-                    }
-                });
+                main.post(() -> handleComposerSendFailure(
+                    e, currentConv, prompt, mdl, eff, appr, atts, tempConvRef, optItemRef, restoreRawText));
             }
         });
     }
@@ -5523,28 +5440,16 @@ public class MainActivity extends Activity implements SheetsController.Host {
 
     @Override
     public void loadSubagentTranscript(final String convId, final String subagentId, final SheetsController.SubagentTranscriptCallback cb) {
-        netExec.execute(() -> {
-            try {
-                final Models.TranscriptPayload p = api.getSubagentTranscript(convId, subagentId);
-                main.post(() -> { if (!destroyed) cb.onLoaded(p, null); });
-            } catch (Exception e) {
-                main.post(() -> { if (!destroyed) cb.onLoaded(null, e.getMessage()); });
-            }
-        });
+        runBridgeCall(() -> api.getSubagentTranscript(convId, subagentId),
+            p -> cb.onLoaded(p, null), err -> cb.onLoaded(null, err));
     }
 
     @Override
     public void runGitAction(final String convId, final String workspace, final String action,
                              final String filePath, final String message, final boolean stageAll,
                              final SheetsController.GitDiffCallback cb) {
-        netExec.execute(() -> {
-            try {
-                final List<Models.GitRepoChanges> repos = api.runGitAction(convId, workspace, action, filePath, message, stageAll);
-                main.post(() -> { if (!destroyed) cb.onLoaded(repos, null); });
-            } catch (Exception e) {
-                main.post(() -> { if (!destroyed) cb.onLoaded(null, e.getMessage()); });
-            }
-        });
+        runBridgeCall(() -> api.runGitAction(convId, workspace, action, filePath, message, stageAll),
+            repos -> cb.onLoaded(repos, null), err -> cb.onLoaded(null, err));
     }
 
     @Override
@@ -5561,18 +5466,11 @@ public class MainActivity extends Activity implements SheetsController.Host {
     public void onForkConversationWithPrompt(final String convId, final String prompt) {
         if (convId == null || convId.isEmpty()) return;
         toast("Forking branch with prompt\u2026");
-        netExec.execute(() -> {
-            try {
-                final Models.ConversationItem forked = api.sendFollowup(convId, prompt, selectedModelId, selectedEffort, selectedApprovalMode, null);
-                main.post(() -> {
-                    if (destroyed) return;
-                    fetchConversations(false);
-                    if (forked != null && !forked.id.isEmpty()) openConversation(forked);
-                });
-            } catch (Exception e) {
-                main.post(() -> toast("Fork failed: " + e.getMessage()));
-            }
-        });
+        runBridgeCall(() -> api.sendFollowup(convId, prompt, selectedModelId, selectedEffort, selectedApprovalMode, null),
+            forked -> {
+                fetchConversations(false);
+                if (forked != null && !forked.id.isEmpty()) openConversation(forked);
+            }, "Fork failed: ");
     }
 
     @Override
@@ -5591,23 +5489,16 @@ public class MainActivity extends Activity implements SheetsController.Host {
     private void executeSlashCommand(final String convId, final String command, final String args) {
         if (convId == null || convId.isEmpty()) return;
         toast("Running /" + command + "\u2026");
-        netExec.execute(() -> {
-            try {
-                api.runChatCommand(convId, command, args);
-                main.post(() -> {
-                    if (destroyed) return;
-                    haptics.confirm(rootFrame);
-                    toast("/" + command + " started");
-                    if (convId.equals(openConvId)) {
-                        fetchTranscript(convId, false);
-                        main.removeCallbacks(pollRunnable);
-                        main.postDelayed(pollRunnable, 900L);
-                    }
-                });
-            } catch (Exception e) {
-                main.post(() -> toast("/" + command + " failed: " + e.getMessage()));
-            }
-        });
+        runBridgeCall(() -> { api.runChatCommand(convId, command, args); return null; },
+            ignored -> {
+                haptics.confirm(rootFrame);
+                toast("/" + command + " started");
+                if (convId.equals(openConvId)) {
+                    fetchTranscript(convId, false);
+                    main.removeCallbacks(pollRunnable);
+                    main.postDelayed(pollRunnable, 900L);
+                }
+            }, "/" + command + " failed: ");
     }
 
     private void applyQueueResult(final String convId, final Models.QueueState q) {
@@ -5620,76 +5511,40 @@ public class MainActivity extends Activity implements SheetsController.Host {
     }
 
     private void toggleQueuePaused(final String convId, final boolean paused) {
-        netExec.execute(() -> {
-            try {
-                final Models.QueueState q = api.setQueuePaused(convId, paused);
-                main.post(() -> applyQueueResult(convId, q));
-            } catch (Exception e) {
-                main.post(() -> toast("Queue error: " + e.getMessage()));
-            }
-        });
+        runBridgeCall(() -> api.setQueuePaused(convId, paused),
+            q -> applyQueueResult(convId, q), "Queue error: ");
     }
 
     private void clearQueueForConv(final String convId) {
-        netExec.execute(() -> {
-            try {
-                final Models.QueueState q = api.clearQueue(convId);
-                main.post(() -> applyQueueResult(convId, q));
-            } catch (Exception e) {
-                main.post(() -> toast("Clear queue failed: " + e.getMessage()));
-            }
-        });
+        runBridgeCall(() -> api.clearQueue(convId),
+            q -> applyQueueResult(convId, q), "Clear queue failed: ");
     }
 
     private void updateQueuedText(final String convId, final String qid, final String text) {
-        netExec.execute(() -> {
-            try {
-                final Models.QueueState q = api.updateQueuedItem(convId, qid, text, "");
-                main.post(() -> applyQueueResult(convId, q));
-            } catch (Exception e) {
-                main.post(() -> toast("Update failed: " + e.getMessage()));
-            }
-        });
+        runBridgeCall(() -> api.updateQueuedItem(convId, qid, text, ""),
+            q -> applyQueueResult(convId, q), "Update failed: ");
     }
 
     private void moveQueuedItemUp(final String convId, final String qid) {
-        netExec.execute(() -> {
-            try {
-                final Models.QueueState q = api.updateQueuedItem(convId, qid, null, "up");
-                main.post(() -> applyQueueResult(convId, q));
-            } catch (Exception e) {
-                main.post(() -> toast("Move failed: " + e.getMessage()));
-            }
-        });
+        runBridgeCall(() -> api.updateQueuedItem(convId, qid, null, "up"),
+            q -> applyQueueResult(convId, q), "Move failed: ");
     }
 
     private void sendQueuedNow(final String convId, final String qid, final String action) {
-        netExec.execute(() -> {
-            try {
-                final Models.QueueState q = api.sendQueuedItemNow(convId, qid, action);
-                main.post(() -> {
-                    applyQueueResult(convId, q);
-                    if (convId.equals(openConvId)) {
-                        fetchTranscript(convId, true);
-                        main.removeCallbacks(pollRunnable);
-                        main.postDelayed(pollRunnable, 900L);
-                    }
-                });
-            } catch (Exception e) {
-                main.post(() -> toast("Send failed: " + e.getMessage()));
-            }
-        });
+        runBridgeCall(() -> api.sendQueuedItemNow(convId, qid, action),
+            q -> {
+                applyQueueResult(convId, q);
+                if (convId.equals(openConvId)) {
+                    fetchTranscript(convId, true);
+                    main.removeCallbacks(pollRunnable);
+                    main.postDelayed(pollRunnable, 900L);
+                }
+            }, "Send failed: ");
     }
 
     private void removeQueuedItem(final String convId, final String qid) {
-        netExec.execute(() -> {
-            try {
-                final Models.QueueState q = api.deleteQueuedItem(convId, qid);
-                main.post(() -> applyQueueResult(convId, q));
-            } catch (Exception e) {
-                main.post(() -> toast("Remove failed: " + e.getMessage()));
-            }
-        });
+        runBridgeCall(() -> api.deleteQueuedItem(convId, qid),
+            q -> applyQueueResult(convId, q), "Remove failed: ");
     }
     @Override public boolean isHomeSortByRecent() { return homeSortByRecent; }
     @Override public void setHomeSortByRecent(boolean v) {
@@ -5956,20 +5811,11 @@ public class MainActivity extends Activity implements SheetsController.Host {
         toast("Forking conversation\u2026");
         final boolean isNativeCodexOrClaude = convId.startsWith("provider:native:codex:") || convId.startsWith("provider:native:claude:");
         final String forkPrompt = isNativeCodexOrClaude ? "" : "Continue from this checkpoint cleanly.";
-        netExec.execute(() -> {
-            try {
-                final Models.ConversationItem forked = api.sendFollowup(convId, forkPrompt, selectedModelId, selectedEffort, selectedApprovalMode, null);
-                main.post(() -> {
-                    if (destroyed) return;
-                    fetchConversations(false);
-                    if (forked != null && !forked.id.isEmpty()) {
-                        openConversation(forked);
-                    }
-                });
-            } catch (Exception e) {
-                main.post(() -> toast("Fork failed: " + e.getMessage()));
-            }
-        });
+        runBridgeCall(() -> api.sendFollowup(convId, forkPrompt, selectedModelId, selectedEffort, selectedApprovalMode, null),
+            forked -> {
+                fetchConversations(false);
+                if (forked != null && !forked.id.isEmpty()) openConversation(forked);
+            }, "Fork failed: ");
     }
 
     @Override public String getComposerTarget() { return composerTarget; }
@@ -6079,52 +5925,38 @@ public class MainActivity extends Activity implements SheetsController.Host {
 
     @Override
     public void onToggleAnnotation(final String convId, final String key, final boolean value) {
-        netExec.execute(() -> {
-            try {
-                JSONObject body = new JSONObject();
-                body.put(key, value);
-                api.updateConversation(convId, body);
-                main.post(() -> {
-                    fetchConversations(false);
-                    if (convId.equals(openConvId)) fetchTranscript(convId, false);
-                });
-            } catch (Exception e) {
-                main.post(() -> toast("Update failed: " + e.getMessage()));
-            }
-        });
+        runBridgeCall(() -> {
+            JSONObject body = new JSONObject();
+            body.put(key, value);
+            api.updateConversation(convId, body);
+            return null;
+        }, ignored -> {
+            fetchConversations(false);
+            if (convId.equals(openConvId)) fetchTranscript(convId, false);
+        }, "Update failed: ");
     }
 
     @Override
     public void onRenameConversation(final String convId, final String title) {
-        netExec.execute(() -> {
-            try {
-                JSONObject body = new JSONObject();
-                body.put("title", title);
-                api.updateConversation(convId, body);
-                main.post(() -> {
-                    fetchConversations(false);
-                    if (convId.equals(openConvId)) fetchTranscript(convId, false);
-                });
-            } catch (Exception e) {
-                main.post(() -> toast("Rename failed: " + e.getMessage()));
-            }
-        });
+        runBridgeCall(() -> {
+            JSONObject body = new JSONObject();
+            body.put("title", title);
+            api.updateConversation(convId, body);
+            return null;
+        }, ignored -> {
+            fetchConversations(false);
+            if (convId.equals(openConvId)) fetchTranscript(convId, false);
+        }, "Rename failed: ");
     }
 
     @Override
     public void onDeleteConversation(final String convId) {
-        netExec.execute(() -> {
-            try {
-                api.deleteConversation(convId);
-                main.post(() -> {
-                    toast("Conversation deleted");
-                    if (convId.equals(openConvId)) closeChatToHome();
-                    else fetchConversations(false);
-                });
-            } catch (Exception e) {
-                main.post(() -> toast("Delete failed: " + e.getMessage()));
-            }
-        });
+        runBridgeCall(() -> { api.deleteConversation(convId); return null; },
+            ignored -> {
+                toast("Conversation deleted");
+                if (convId.equals(openConvId)) closeChatToHome();
+                else fetchConversations(false);
+            }, "Delete failed: ");
     }
 
     @Override
@@ -6215,26 +6047,14 @@ public class MainActivity extends Activity implements SheetsController.Host {
 
     @Override
     public void loadArtifactText(final String convId, final String filename, final SheetsController.ArtifactCallback cb) {
-        netExec.execute(() -> {
-            try {
-                final String content = api.getArtifactContent(convId, filename);
-                main.post(() -> { if (!destroyed) cb.onLoaded(content, null); });
-            } catch (Exception e) {
-                main.post(() -> { if (!destroyed) cb.onLoaded("", e.getMessage()); });
-            }
-        });
+        runBridgeCall(() -> api.getArtifactContent(convId, filename),
+            content -> cb.onLoaded(content, null), err -> cb.onLoaded("", err));
     }
 
     @Override
     public void loadFilePreview(final String convId, final String path, final SheetsController.FilePreviewCallback cb) {
-        netExec.execute(() -> {
-            try {
-                final Models.FilePreview fp = api.getFilePreview(convId, path);
-                main.post(() -> { if (!destroyed) cb.onLoaded(fp, null); });
-            } catch (Exception e) {
-                main.post(() -> { if (!destroyed) cb.onLoaded(null, e.getMessage()); });
-            }
-        });
+        runBridgeCall(() -> api.getFilePreview(convId, path),
+            fp -> cb.onLoaded(fp, null), err -> cb.onLoaded(null, err));
     }
 
     @Override
@@ -6245,15 +6065,9 @@ public class MainActivity extends Activity implements SheetsController.Host {
     @Override
     public void loadFilesListing(final String convId, final String query, final String cwd,
                                  final String dir, final String scope, final SheetsController.FilesListingCallback cb) {
-        netExec.execute(() -> {
-            try {
-                final String effCwd = (cwd != null && !cwd.isEmpty()) ? cwd : selectedWorkspace;
-                final ApiClient.FilesListing listing = api.listFiles(convId, query, effCwd, dir, scope);
-                main.post(() -> { if (!destroyed) cb.onLoaded(listing, null); });
-            } catch (Exception e) {
-                main.post(() -> { if (!destroyed) cb.onLoaded(null, e.getMessage()); });
-            }
-        });
+        final String effCwd = (cwd != null && !cwd.isEmpty()) ? cwd : selectedWorkspace;
+        runBridgeCall(() -> api.listFiles(convId, query, effCwd, dir, scope),
+            listing -> cb.onLoaded(listing, null), err -> cb.onLoaded(null, err));
     }
 
     @Override
@@ -6308,95 +6122,51 @@ public class MainActivity extends Activity implements SheetsController.Host {
 
     @Override
     public void onDeleteUploadedFile(final String convId, final String filePath, final Runnable onDeleted) {
-        netExec.execute(() -> {
-            try {
-                api.deleteUploadedFile(convId, filePath);
-                main.post(() -> {
-                    if (destroyed) return;
-                    haptics.tick(rootFrame);
-                    toast("Deleted uploaded file");
-                    if (onDeleted != null) onDeleted.run();
-                });
-            } catch (Exception e) {
-                main.post(() -> toast("Delete failed: " + e.getMessage()));
-            }
-        });
+        runBridgeCall(() -> { api.deleteUploadedFile(convId, filePath); return null; },
+            ignored -> {
+                haptics.tick(rootFrame);
+                toast("Deleted uploaded file");
+                if (onDeleted != null) onDeleted.run();
+            }, "Delete failed: ");
     }
 
     @Override
     public void loadGitDiff(final String convId, final SheetsController.GitDiffCallback cb) {
-        netExec.execute(() -> {
-            try {
-                final List<Models.GitRepoChanges> repos = api.getGitDiff(convId);
-                main.post(() -> { if (!destroyed) cb.onLoaded(repos, null); });
-            } catch (Exception e) {
-                main.post(() -> { if (!destroyed) cb.onLoaded(null, e.getMessage()); });
-            }
-        });
+        runBridgeCall(() -> api.getGitDiff(convId),
+            repos -> cb.onLoaded(repos, null), err -> cb.onLoaded(null, err));
     }
 
     @Override
     public void loadUsageSummary(final SheetsController.UsageCallback cb) {
-        netExec.execute(() -> {
-            try {
-                final Models.UsageSummary usage = api.getUsage();
-                main.post(() -> {
-                    if (destroyed) return;
-                    cachedUsage = usage;
-                    cb.onLoaded(usage, null);
-                });
-            } catch (Exception e) {
-                main.post(() -> { if (!destroyed) cb.onLoaded(null, e.getMessage()); });
-            }
-        });
+        runBridgeCall(() -> api.getUsage(),
+            usage -> {
+                cachedUsage = usage;
+                cb.onLoaded(usage, null);
+            }, err -> cb.onLoaded(null, err));
     }
 
     @Override
     public void loadProviderModels(final boolean forceRefresh, final SheetsController.ProviderModelsCallback cb) {
-        netExec.execute(() -> {
-            try {
-                final List<Models.ProviderModelCatalog> cats = api.getProviderModels(forceRefresh);
-                main.post(() -> { if (!destroyed) cb.onLoaded(cats, null); });
-            } catch (Exception e) {
-                main.post(() -> { if (!destroyed) cb.onLoaded(null, e.getMessage()); });
-            }
-        });
+        runBridgeCall(() -> api.getProviderModels(forceRefresh),
+            cats -> cb.onLoaded(cats, null), err -> cb.onLoaded(null, err));
     }
 
     @Override
     public void loadProviderLimits(final SheetsController.ProviderLimitsCallback cb) {
-        netExec.execute(() -> {
-            try {
-                final List<ProviderLimits.Account> accs = api.getProviderLimits();
-                main.post(() -> { if (!destroyed) cb.onLoaded(accs, null); });
-            } catch (Exception e) {
-                main.post(() -> { if (!destroyed) cb.onLoaded(null, e.getMessage()); });
-            }
-        });
+        runBridgeCall(() -> api.getProviderLimits(),
+            accs -> cb.onLoaded(accs, null), err -> cb.onLoaded(null, err));
     }
 
     @Override
     public void probeProviderLimits(final SheetsController.ProviderLimitsCallback cb) {
-        netExec.execute(() -> {
-            try {
-                final List<ProviderLimits.Account> accs = api.probeProviderLimits();
-                main.post(() -> { if (!destroyed) cb.onLoaded(accs, null); });
-            } catch (Exception e) {
-                main.post(() -> { if (!destroyed) cb.onLoaded(null, e.getMessage()); });
-            }
-        });
+        runBridgeCall(() -> api.probeProviderLimits(),
+            accs -> cb.onLoaded(accs, null), err -> cb.onLoaded(null, err));
     }
 
     @Override
     public void loadWorkspaces(final SheetsController.WorkspacesCallback cb) {
-        netExec.execute(() -> {
-            try {
-                final ApiClient.WorkspacesListing listing = api.getWorkspaces();
-                main.post(() -> { if (!destroyed) cb.onLoaded(listing, null); });
-            } catch (Exception e) {
-                main.post(() -> { if (!destroyed) cb.onLoaded(null, e.getMessage()); });
-            }
-        });
+        runBridgeCall(() -> api.getWorkspaces(),
+            listing -> cb.onLoaded(listing, null), err -> cb.onLoaded(null, err));
     }
 
     @Override
@@ -6417,24 +6187,12 @@ public class MainActivity extends Activity implements SheetsController.Host {
                                       final String targetModel, final String prompt) {
         if (convId == null || convId.isEmpty()) return;
         toast("Handing off to " + targetProvider + "\u2026");
-        netExec.execute(() -> {
-            try {
-                String eff = "codex".equals(targetProvider) || "claude".equals(targetProvider) ? selectedEffort : "";
-                final Models.ConversationItem created = api.handoffConversation(
-                    convId, targetProvider, targetModel, chatEngine, selectedWorkspace, prompt);
-                main.post(() -> {
-                    if (destroyed) return;
-                    fetchConversations(false);
-                    if (created != null && !created.id.isEmpty()) {
-                        openConversation(created);
-                    } else {
-                        toast("Handoff created");
-                    }
-                });
-            } catch (Exception e) {
-                main.post(() -> toast("Handoff failed: " + e.getMessage()));
-            }
-        });
+        runBridgeCall(() -> api.handoffConversation(convId, targetProvider, targetModel, chatEngine, selectedWorkspace, prompt),
+            created -> {
+                fetchConversations(false);
+                if (created != null && !created.id.isEmpty()) openConversation(created);
+                else toast("Handoff created");
+            }, "Handoff failed: ");
     }
 
     @Override
@@ -6442,93 +6200,65 @@ public class MainActivity extends Activity implements SheetsController.Host {
                                        final String filePath, final String message, final boolean stageAll,
                                        final String branch, final boolean confirm,
                                        final SheetsController.GitDiffCallback cb) {
-        netExec.execute(() -> {
-            try {
-                final List<Models.GitRepoChanges> repos = api.runGitAction(
-                    convId, workspace, action, filePath, message, stageAll, branch, confirm);
-                main.post(() -> { if (!destroyed) cb.onLoaded(repos, null); });
-            } catch (Exception e) {
-                main.post(() -> { if (!destroyed) cb.onLoaded(null, e.getMessage()); });
-            }
-        });
+        runBridgeCall(() -> api.runGitAction(convId, workspace, action, filePath, message, stageAll, branch, confirm),
+            repos -> cb.onLoaded(repos, null), err -> cb.onLoaded(null, err));
     }
 
     @Override
     public void onClaimBankedReset(final String resetId, final SheetsController.ProviderLimitsCallback cb) {
-        netExec.execute(() -> {
-            try {
-                final List<ProviderLimits.Account> accs = api.claimAntigravityReset(resetId, "");
-                main.post(() -> { if (!destroyed && cb != null) cb.onLoaded(accs, null); });
-            } catch (Exception e) {
-                main.post(() -> { if (!destroyed && cb != null) cb.onLoaded(null, e.getMessage()); });
-            }
-        });
+        runBridgeCall(() -> api.claimAntigravityReset(resetId, ""),
+            accs -> { if (cb != null) cb.onLoaded(accs, null); },
+            err -> { if (cb != null) cb.onLoaded(null, err); });
     }
 
     @Override
     public void onRunReviewScope(final String convId, final String scope, final String arg) {
         if (convId == null || convId.isEmpty()) return;
         toast("Starting review\u2026");
-        netExec.execute(() -> {
-            try {
-                JSONObject extra = new JSONObject();
-                extra.put("scope", scope != null ? scope : "uncommitted");
-                if ("baseBranch".equals(scope)) extra.put("branch", arg);
-                else if ("commit".equals(scope)) extra.put("commitSha", arg);
-                else if ("custom".equals(scope)) extra.put("instructions", arg);
-                api.runChatCommand(convId, "review", "", extra);
-                main.post(() -> {
-                    if (destroyed) return;
-                    haptics.confirm(rootFrame);
-                    if (convId.equals(openConvId)) fetchTranscript(convId, false);
-                });
-            } catch (Exception e) {
-                main.post(() -> toast("Review failed: " + e.getMessage()));
-            }
-        });
+        runBridgeCall(() -> {
+            JSONObject extra = new JSONObject();
+            extra.put("scope", scope != null ? scope : "uncommitted");
+            if ("baseBranch".equals(scope)) extra.put("branch", arg);
+            else if ("commit".equals(scope)) extra.put("commitSha", arg);
+            else if ("custom".equals(scope)) extra.put("instructions", arg);
+            api.runChatCommand(convId, "review", "", extra);
+            return null;
+        }, ignored -> {
+            haptics.confirm(rootFrame);
+            if (convId.equals(openConvId)) fetchTranscript(convId, false);
+        }, "Review failed: ");
     }
 
     @Override
     public void onRevertCodexTurn(final String convId, final String turnId) {
         if (convId == null || convId.isEmpty() || turnId == null || turnId.isEmpty()) return;
         toast("Reverting thread\u2026");
-        netExec.execute(() -> {
-            try {
-                JSONObject extra = new JSONObject();
-                extra.put("beforeTurnId", turnId);
-                api.runChatCommand(convId, "revert", "", extra);
-                main.post(() -> {
-                    if (destroyed) return;
-                    haptics.confirm(rootFrame);
-                    toast("Thread reverted");
-                    if (convId.equals(openConvId)) fetchTranscript(convId, false);
-                });
-            } catch (Exception e) {
-                main.post(() -> toast("Revert failed: " + e.getMessage()));
-            }
-        });
+        runBridgeCall(() -> {
+            JSONObject extra = new JSONObject();
+            extra.put("beforeTurnId", turnId);
+            api.runChatCommand(convId, "revert", "", extra);
+            return null;
+        }, ignored -> {
+            haptics.confirm(rootFrame);
+            toast("Thread reverted");
+            if (convId.equals(openConvId)) fetchTranscript(convId, false);
+        }, "Revert failed: ");
     }
 
     @Override
     public void onExportConversationMarkdown(final Models.ConversationItem conv, final boolean share) {
         if (conv == null || conv.id.isEmpty()) return;
         if (activeTranscript != null && conv.id.equals(openConvId) && !activeTranscript.items.isEmpty()) {
-            shareOrCopyMarkdown(conv.displayTitle(), buildConversationMarkdown(conv.displayTitle(), activeTranscript.items), share);
+            MainIoAndExport.shareOrCopyMarkdown(
+                this, conv.displayTitle(), MainIoAndExport.buildConversationMarkdown(conv.displayTitle(), activeTranscript.items), share);
             return;
         }
         toast("Loading transcript for export\u2026");
-        netExec.execute(() -> {
-            try {
-                final Models.TranscriptPayload tp = api.getTranscript(conv.id, -1);
-                main.post(() -> {
-                    if (destroyed) return;
-                    String md = buildConversationMarkdown(conv.displayTitle(), tp.items);
-                    shareOrCopyMarkdown(conv.displayTitle(), md, share);
-                });
-            } catch (Exception e) {
-                main.post(() -> toast("Export failed: " + e.getMessage()));
-            }
-        });
+        runBridgeCall(() -> api.getTranscript(conv.id, -1),
+            tp -> {
+                String md = MainIoAndExport.buildConversationMarkdown(conv.displayTitle(), tp.items);
+                MainIoAndExport.shareOrCopyMarkdown(this, conv.displayTitle(), md, share);
+            }, "Export failed: ");
     }
 
     @Override
@@ -6842,51 +6572,9 @@ public class MainActivity extends Activity implements SheetsController.Host {
         }
         String title = (activeTranscript.conversation != null)
             ? activeTranscript.conversation.displayTitle() : "Conversation";
-        String md = buildConversationMarkdown(title, chosen);
+        String md = MainIoAndExport.buildConversationMarkdown(title, chosen);
         toggleTurnSelectMode(false);
-        shareOrCopyMarkdown(title, md, share);
-    }
-
-    private String buildConversationMarkdown(String title, List<Models.TimelineItem> items) {
-        StringBuilder sb = new StringBuilder();
-        sb.append("# ").append(title != null ? title : "Conversation").append("\n\n");
-        if (items != null) {
-            for (Models.TimelineItem ti : items) {
-                if ("user".equals(ti.kind)) {
-                    sb.append("## User\n\n").append(ti.text).append("\n\n");
-                } else {
-                    sb.append("## Assistant");
-                    if (ti.model != null && !ti.model.isEmpty()) {
-                        sb.append(" (").append(Models.formatModelHuman(ti.model)).append(")");
-                    }
-                    sb.append("\n\n");
-                    if (ti.text != null && !ti.text.isEmpty()) {
-                        sb.append(ti.text).append("\n\n");
-                    }
-                    if (!ti.filesChanged.isEmpty()) {
-                        sb.append("**Files changed:** ");
-                        for (int i = 0; i < ti.filesChanged.size(); i++) {
-                            if (i > 0) sb.append(", ");
-                            sb.append('`').append(ti.filesChanged.get(i).name).append('`');
-                        }
-                        sb.append("\n\n");
-                    }
-                }
-            }
-        }
-        return sb.toString().trim();
-    }
-
-    private void shareOrCopyMarkdown(String title, String md, boolean share) {
-        if (!share) {
-            UiWidgets.copyText(this, md);
-            return;
-        }
-        Intent sendIntent = new Intent(Intent.ACTION_SEND);
-        sendIntent.setType("text/markdown");
-        sendIntent.putExtra(Intent.EXTRA_SUBJECT, title);
-        sendIntent.putExtra(Intent.EXTRA_TEXT, md);
-        startActivity(Intent.createChooser(sendIntent, "Export Markdown"));
+        MainIoAndExport.shareOrCopyMarkdown(this, title, md, share);
     }
 
     private void updateOfflineReplayBanner() {

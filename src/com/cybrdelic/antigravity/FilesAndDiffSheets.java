@@ -4,11 +4,9 @@ import android.content.Context;
 import android.graphics.Bitmap;
 import android.graphics.Color;
 import android.graphics.Typeface;
-import android.text.Editable;
 import android.text.SpannableStringBuilder;
 import android.text.Spanned;
 import android.text.TextUtils;
-import android.text.TextWatcher;
 import android.text.style.ForegroundColorSpan;
 import android.util.TypedValue;
 import android.view.Gravity;
@@ -311,15 +309,11 @@ final class FilesAndDiffSheets {
             });
         };
 
-        filterEt.addTextChangedListener(new TextWatcher() {
-            private final Runnable deb = () -> { if (reloadRef[0] != null) reloadRef[0].run(); };
-            @Override public void beforeTextChanged(CharSequence s, int start, int count, int after) {}
-            @Override public void onTextChanged(CharSequence s, int start, int before, int count) {}
-            @Override public void afterTextChanged(Editable s) {
-                SheetsController.MAIN_HANDLER.removeCallbacks(deb);
-                SheetsController.MAIN_HANDLER.postDelayed(deb, 220);
-            }
-        });
+        final Runnable deb = () -> { if (reloadRef[0] != null) reloadRef[0].run(); };
+        filterEt.addTextChangedListener(MainIoAndExport.afterTextChanged(s -> {
+            SheetsController.MAIN_HANDLER.removeCallbacks(deb);
+            SheetsController.MAIN_HANDLER.postDelayed(deb, 220);
+        }));
         reloadRef[0].run();
     }
 

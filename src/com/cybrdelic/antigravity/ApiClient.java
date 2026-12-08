@@ -6,7 +6,6 @@ import android.graphics.Bitmap;
 import android.graphics.BitmapFactory;
 import android.net.ConnectivityManager;
 import android.os.SystemClock;
-import android.util.Base64;
 import android.util.LruCache;
 import org.json.JSONArray;
 import org.json.JSONObject;
