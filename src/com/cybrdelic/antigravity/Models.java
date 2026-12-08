@@ -188,7 +188,14 @@ final class Models {
         String path = "";
         String root = "";
         String kind = "file";
+        String mimeType = "";
         long sizeBytes;
+        long mtimeMs;
+        boolean isUpload;
+        boolean isArtifact;
+        boolean canDelete;
+        String urlPath = "";
+        String thumbUrlPath = "";
     }
 
     static final class FilePreview {
@@ -289,11 +296,17 @@ final class Models {
     }
 
     static final class AttachmentDraft {
+        String id = "";
         String name = "";
         String path = "";
         String mimeType = "";
         long sizeBytes;
         String urlPath = "";
+        String thumbUrlPath = "";
+        String localUri = "";
+        String status = "ready"; // uploading, ready, failed
+        int progressPct = 100;
+        String error = "";
         boolean isQuote;
         String quoteText = "";
     }

@@ -20,7 +20,10 @@ import { MessageQueueManager } from "./message-queue.mjs";
 import { executeGitAction, inspectGitRepos } from "./git-workspace.mjs";
 import { buildHandoffPrompt, buildSseHub, cleanTitle, listProviderCommands, parseTaskLogTail } from "./conversation-tools.mjs";
 
+import { createChatFeedCache } from "./chat-feed-cache.mjs";
+
 const execFileAsync = promisify(execFile);
+const readChatFeed = createChatFeedCache();
 const acpManager = new AcpManager();
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const HOME_DIR = os.homedir();
@@ -214,7 +217,7 @@ if (nativeHistoryConfig.claudeEnabled === true) {
 }
 const messageQueue = new MessageQueueManager();
 const queueDrainCooldown = new Map();
-const sseHub = buildSseHub();
+const sseHub = buildSseHub({ heartbeatMs: 12000, coalesceMs: 200 });
 
 function handleBridgeEvent(ev) {
   if (!ev || !ev.type) return;
@@ -257,31 +260,33 @@ async function dispatchMessageToConversation(id, {
   mode = "send",
 } = {}) {
   const promptText = String(prompt || "").trim();
-  const attachmentPaths = extractAttachmentPaths(attachments);
-  if (!promptText && !attachmentPaths.length) {
+  const split = splitAttachmentInputs(attachments);
+  if (!promptText && !split.allPaths.length) {
     throw Object.assign(new Error("prompt is required"), { statusCode: 400 });
   }
   const resolvedEffort = effort || reasoningEffort || "";
 
   if (isNativeCodexId(id)) {
     if (!codexManager.isConfigured()) throw Object.assign(new Error("Codex runtime disabled."), { statusCode: 405 });
+    const fullText = promptText + formatAttachmentsPrompt(split.codexPromptFiles);
     return codexManager.sendMessage(id, {
-      text: promptText,
+      text: fullText,
       model,
       reasoningEffort: resolvedEffort,
       approvalMode,
-      images: attachmentPaths,
+      images: split.codexImages,
       mode: mode || "send",
     });
   }
   if (isNativeClaudeId(id)) {
     if (!claudeManager.isConfigured()) throw Object.assign(new Error("Claude Code runtime disabled."), { statusCode: 405 });
+    const fullText = promptText + formatAttachmentsPrompt(split.claudePromptFiles);
     return claudeManager.sendMessage(id, {
-      text: promptText,
+      text: fullText,
       model,
       reasoningEffort: resolvedEffort,
       approvalMode,
-      images: attachmentPaths,
+      images: split.claudeImages,
     });
   }
   if (id.startsWith("acp:")) {
@@ -550,7 +555,7 @@ const providerModels = createProviderModelService({
   },
 });
 
-async function callConversationService(method, body = {}) {
+async function callConversationService(method, body = {}, signal) {
   if (!lsEnv.lsAddress || !lsEnv.csrfToken) {
     lsEnv = resolveLsEnv();
   }
@@ -567,6 +572,7 @@ async function callConversationService(method, body = {}) {
       "x-antigravity-csrf-token": lsEnv.csrfToken,
     },
     body: JSON.stringify(body),
+    signal,
   });
   const text = await res.text();
   if (!res.ok) {
@@ -1297,6 +1303,56 @@ function cleanMarkdownSnippet(text, maxLen = 180) {
     .replace(/\s+/g, " ")
     .trim()
     .slice(0, maxLen);
+}
+
+const desktopFeedPreviews = new Map();
+let desktopFeedPreviewJob = null;
+const DESKTOP_FEED_TAIL_BYTES = 64 * 1024;
+
+async function refreshDesktopFeedPreview(item) {
+  const id = String(item?.id || "");
+  if (!/^[A-Za-z0-9_-]{8,128}$/.test(id)) return;
+  const signature = String(item?.state?.updateTime || "");
+  const cached = desktopFeedPreviews.get(id);
+  if (cached?.signature === signature && Date.now() - cached.checked < 60000) return;
+  let preview = "";
+  const directory = path.join(BRAIN_ROOT, id, ".system_generated", "logs");
+  for (const filename of ["transcript.jsonl", "transcript_full.jsonl"]) {
+    let file;
+    try {
+      file = await fs.promises.open(path.join(directory, filename), "r");
+      const info = await file.stat();
+      if (!info.isFile() || info.size === 0) continue;
+      const bytes = Buffer.alloc(Math.min(DESKTOP_FEED_TAIL_BYTES, info.size));
+      const start = info.size - bytes.length;
+      const { bytesRead } = await file.read(bytes, 0, bytes.length, start);
+      const lines = bytes.subarray(0, bytesRead).toString("utf8").split(/\r?\n/);
+      for (let i = lines.length - 1; i >= (start > 0 ? 1 : 0); i--) {
+        let row;
+        try { row = JSON.parse(lines[i]); } catch { continue; }
+        if (row?.type !== "PLANNER_RESPONSE" || typeof row.content !== "string") continue;
+        preview = cleanMarkdownSnippet(row.content, 180);
+        if (preview) break;
+      }
+    } catch {
+      // Missing, rotated or temporarily locked transcripts do not affect the feed.
+    } finally {
+      if (file) await file.close().catch(() => {});
+    }
+    if (preview) break;
+  }
+  lruSet(desktopFeedPreviews, id, { signature, checked: Date.now(), preview: preview || cached?.preview || "" }, 160);
+}
+
+function scheduleDesktopFeedPreviews(rows) {
+  if (desktopFeedPreviewJob || !rows.length) return;
+  let next = 0;
+  const bounded = rows.slice(0, 100);
+  const refresh = async () => {
+    while (next < bounded.length) await refreshDesktopFeedPreview(bounded[next++]);
+  };
+  desktopFeedPreviewJob = Promise.allSettled(Array.from({ length: Math.min(4, bounded.length) }, refresh))
+    .finally(() => { desktopFeedPreviewJob = null; });
 }
 
 function parseTranscriptQuick(convId, runState = "RUN_STATE_IDLE") {
@@ -2112,7 +2168,24 @@ function isNativeClaudeId(id) {
   return id.startsWith("provider:native:claude:");
 }
 
-async function getConvWorkspaceInfo(convId) {
+function appendVerifiedCwdRoot(roots, explicitCwd) {
+  const reqCwd = explicitCwd ? path.resolve(explicitCwd) : "";
+  if (!reqCwd || !fs.existsSync(reqCwd) || !fs.statSync(reqCwd).isDirectory()) return roots;
+  if (!isPathAllowedForConv("_workspace", reqCwd, [], [])) return roots;
+  const cmpReq = process.platform === "win32" ? reqCwd.toLowerCase() : reqCwd;
+  const has = roots.some((r) => (process.platform === "win32" ? path.resolve(r).toLowerCase() : path.resolve(r)) === cmpReq);
+  if (!has) roots.push(reqCwd);
+  return roots;
+}
+
+async function getConvWorkspaceInfo(convId, explicitCwd = "") {
+  if (!convId || convId === "_mobile_uploads" || convId === "_workspace") {
+    const roots = appendVerifiedCwdRoot([], explicitCwd);
+    if (!roots.length && fs.existsSync(SCRATCH_ROOT) && fs.statSync(SCRATCH_ROOT).isDirectory()) {
+      roots.push(path.resolve(SCRATCH_ROOT));
+    }
+    return { roots, referencedPaths: [], artifacts: [] };
+  }
   if (isNativeCodexId(convId) && codexManager.isConfigured()) {
     const cwd = await codexManager.getWorkspaceRoot(convId).catch(() => "");
     let refs = [];
@@ -2120,10 +2193,12 @@ async function getConvWorkspaceInfo(convId) {
       const tr = await codexManager.getTranscriptPayload(convId, { limit: 15 });
       refs = tr.referencedPaths || [];
     } catch {}
-    const roots = cwd && fs.existsSync(cwd) ? [cwd] : [];
+    const roots = cwd && fs.existsSync(cwd) ? [path.resolve(cwd)] : [];
     for (const r of inferWorkspaceRoots(convId, refs)) {
-      if (!roots.includes(r)) roots.push(r);
+      const rr = path.resolve(r);
+      if (!roots.includes(rr)) roots.push(rr);
     }
+    appendVerifiedCwdRoot(roots, explicitCwd);
     return { roots, referencedPaths: refs, artifacts: [] };
   }
   if (isNativeClaudeId(convId) && claudeManager.isConfigured()) {
@@ -2133,27 +2208,50 @@ async function getConvWorkspaceInfo(convId) {
       const tr = await claudeManager.getTranscriptPayload(convId, { limit: 40 });
       refs = tr.referencedPaths || [];
     } catch {}
-    const roots = cwd && fs.existsSync(cwd) ? [cwd] : [];
+    const roots = cwd && fs.existsSync(cwd) ? [path.resolve(cwd)] : [];
     for (const r of inferWorkspaceRoots(convId, refs)) {
-      if (!roots.includes(r)) roots.push(r);
+      const rr = path.resolve(r);
+      if (!roots.includes(rr)) roots.push(rr);
     }
+    appendVerifiedCwdRoot(roots, explicitCwd);
     return { roots, referencedPaths: refs, artifacts: [] };
   }
   if (convId.startsWith("acp:")) {
     const sess = acpManager.sessions.get(convId);
-    const roots = sess?.cwd && fs.existsSync(sess.cwd) ? [sess.cwd] : [];
+    const roots = sess?.cwd && fs.existsSync(sess.cwd) ? [path.resolve(sess.cwd)] : [];
+    appendVerifiedCwdRoot(roots, explicitCwd);
     return { roots, referencedPaths: [], artifacts: [] };
   }
   const parsed = parseTranscriptFull(convId, -1, "RUN_STATE_IDLE");
+  const roots = inferWorkspaceRoots(convId, parsed.referencedPaths);
+  appendVerifiedCwdRoot(roots, explicitCwd);
   return {
-    roots: inferWorkspaceRoots(convId, parsed.referencedPaths),
+    roots,
     referencedPaths: parsed.referencedPaths || [],
     artifacts: parsed.artifacts || [],
   };
 }
 
+function getMobileUploadsDirsForConv(convId) {
+  const dirs = [];
+  if (convId && convId !== "_mobile_uploads" && convId !== "_workspace") {
+    dirs.push({
+      dir: path.resolve(path.join(BRAIN_ROOT, safeConvDirName(convId), "scratch", "uploads")),
+      label: "Session Uploads",
+      scopeConvId: convId,
+    });
+  }
+  dirs.push({
+    dir: path.resolve(path.join(BRAIN_ROOT, "_mobile_uploads")),
+    label: "Mobile Uploads",
+    scopeConvId: convId && convId !== "_workspace" ? convId : "_mobile_uploads",
+  });
+  return dirs;
+}
+
 function isPathAllowedForConv(convId, targetPath, allowedConvPaths = [], explicitRoots = []) {
   const norm = path.resolve(targetPath);
+  const cmpNorm = process.platform === "win32" ? norm.toLowerCase() : norm;
   const low = norm.toLowerCase();
   const base = path.basename(low);
   if (BLOCKED_BASENAMES.has(base)) return false;
@@ -2161,80 +2259,182 @@ function isPathAllowedForConv(convId, targetPath, allowedConvPaths = [], explici
     return false;
   }
 
-  const convRoot = path.resolve(path.join(BRAIN_ROOT, safeConvDirName(convId)));
-  const uploadRoot = path.resolve(path.join(BRAIN_ROOT, "_mobile_uploads"));
-  if (norm === convRoot || norm.startsWith(convRoot + path.sep)) return true;
-  if (norm === uploadRoot || norm.startsWith(uploadRoot + path.sep)) return true;
+  const checkPrefix = (rootDir) => {
+    const resRoot = path.resolve(rootDir);
+    const cmpRoot = process.platform === "win32" ? resRoot.toLowerCase() : resRoot;
+    return cmpNorm === cmpRoot || cmpNorm.startsWith(cmpRoot + path.sep);
+  };
+
+  if (convId && convId !== "_workspace" && convId !== "_mobile_uploads") {
+    if (checkPrefix(path.join(BRAIN_ROOT, safeConvDirName(convId)))) return true;
+  }
+  if (checkPrefix(path.join(BRAIN_ROOT, "_mobile_uploads"))) return true;
 
   for (const rp of allowedConvPaths) {
-    if (path.resolve(rp) === norm) return true;
+    const rpRes = path.resolve(rp);
+    const cmpRp = process.platform === "win32" ? rpRes.toLowerCase() : rpRes;
+    if (cmpRp === cmpNorm) return true;
   }
 
   const workspaces = explicitRoots.length ? explicitRoots : inferWorkspaceRoots(convId, allowedConvPaths);
   for (const ws of workspaces) {
-    const wsRes = path.resolve(ws);
-    if (norm === wsRes || norm.startsWith(wsRes + path.sep)) return true;
+    if (checkPrefix(ws)) return true;
   }
+  for (const known of buildWorkspacesDirectory().workspaces) {
+    if (checkPrefix(known.path)) return true;
+  }
+  if (fs.existsSync(SCRATCH_ROOT) && checkPrefix(SCRATCH_ROOT)) return true;
   return false;
 }
 
-async function listWorkspaceFiles(convId, query = "") {
-  const { roots: workspaces, artifacts } = await getConvWorkspaceInfo(convId);
+function buildFileEntry(convId, fullPath, relPath, rootName, st, { isUpload = false, isArtifact = false } = {}) {
+  const ext = path.extname(fullPath).toLowerCase();
+  const isImage = IMAGE_EXTS.has(ext) || ext === ".svg";
+  const isVideo = VIDEO_EXTS.has(ext);
+  const isAudio = AUDIO_EXTS.has(ext);
+  const isPdf = ext === ".pdf";
+  const fKind = isImage ? "image" : (isVideo ? "video" : (isAudio ? "audio" : (isPdf ? "pdf" : "file")));
+  const routeConv = convId || "_mobile_uploads";
+  const encodedConv = encodeURIComponent(routeConv);
+  const encodedPath = encodeURIComponent(fullPath);
+  const urlPath = (isImage || isVideo || isAudio || isPdf)
+    ? `/api/conversations/${encodedConv}/file?path=${encodedPath}&raw=1`
+    : "";
+  const thumbUrlPath = (isVideo || isImage)
+    ? `/api/conversations/${encodedConv}/file?path=${encodedPath}&thumb=1`
+    : "";
+  return {
+    name: path.basename(fullPath),
+    relPath,
+    path: fullPath,
+    root: rootName,
+    kind: fKind,
+    mimeType: MIME_BY_EXT[ext] || "application/octet-stream",
+    sizeBytes: st?.size || 0,
+    mtimeMs: Math.round(st?.mtimeMs || 0),
+    isUpload: Boolean(isUpload),
+    isArtifact: Boolean(isArtifact),
+    canDelete: Boolean(isUpload),
+    urlPath,
+    thumbUrlPath,
+  };
+}
+
+async function listWorkspaceFiles(convId, query = "", opts = {}) {
+  const explicitCwd = String(opts.cwd || "").trim();
+  const subDir = String(opts.dir || "").replace(/\\/g, "/").replace(/^\/+|\/+$/g, "");
+  const scopeFilter = String(opts.scope || "all").toLowerCase();
+  const routeConv = convId || "_mobile_uploads";
+  const { roots: workspaces, artifacts } = await getConvWorkspaceInfo(routeConv, explicitCwd);
   const out = [];
   const seen = new Set();
   const q = query.trim().toLowerCase();
+  const seenKey = (p) => (process.platform === "win32" ? path.resolve(p).toLowerCase() : path.resolve(p));
 
-  for (const a of artifacts) {
-    if (q && !a.name.toLowerCase().includes(q) && !a.title.toLowerCase().includes(q)) continue;
-    seen.add(path.resolve(a.path));
-    out.push({
-      name: a.fileName,
-      relPath: a.name,
-      path: a.path,
-      root: a.location,
-      kind: a.kind,
-      sizeBytes: a.sizeBytes,
-    });
-  }
-
-  const skipDirs = new Set([".git", "node_modules", "build", "dist", ".next", "__pycache__", ".venv", "venv"]);
-  const walk = (rootDir, rootName, curDir, depth) => {
-    if (depth > 4 || out.length >= 160) return;
-    let entries;
-    try { entries = fs.readdirSync(curDir, { withFileTypes: true }); } catch { return; }
+  const pushUploadDir = (dirPath, rootLabel) => {
+    if (!fs.existsSync(dirPath)) return;
+    let entries = [];
+    try { entries = fs.readdirSync(dirPath, { withFileTypes: true }); } catch { return; }
+    entries.sort((a, b) => b.name.localeCompare(a.name));
     for (const e of entries) {
-      if (out.length >= 160) return;
-      if (e.name.startsWith(".") && e.name !== ".agents") continue;
-      if (e.isDirectory()) {
-        if (!skipDirs.has(e.name)) walk(rootDir, rootName, path.join(curDir, e.name), depth + 1);
-      } else if (e.isFile()) {
-        const full = path.resolve(path.join(curDir, e.name));
-        if (seen.has(full)) continue;
-        const ext = path.extname(e.name).toLowerCase();
-        if (!IMAGE_EXTS.has(ext) && !VIDEO_EXTS.has(ext) && !AUDIO_EXTS.has(ext) && !PREVIEWABLE_DOC_EXTS.has(ext) && !TEXT_EXTS.has(ext)) continue;
-        const rel = path.relative(rootDir, full).replace(/\\/g, "/");
-        if (q && !rel.toLowerCase().includes(q) && !e.name.toLowerCase().includes(q)) continue;
-        seen.add(full);
-        try {
-          const st = fs.statSync(full);
-          const fKind = IMAGE_EXTS.has(ext) ? "image" : (VIDEO_EXTS.has(ext) ? "video" : (AUDIO_EXTS.has(ext) ? "audio" : (ext === ".pdf" ? "pdf" : "file")));
-          out.push({
-            name: e.name,
-            relPath: rel,
-            path: full,
-            root: rootName,
-            kind: fKind,
-            sizeBytes: st.size,
-          });
-        } catch {}
-      }
+      if (!e.isFile()) continue;
+      if (BLOCKED_BASENAMES.has(e.name.toLowerCase())) continue;
+      const full = path.resolve(path.join(dirPath, e.name));
+      const key = seenKey(full);
+      if (seen.has(key)) continue;
+      const displayName = e.name.replace(/^\d{10,15}_/, "") || e.name;
+      if (q && !displayName.toLowerCase().includes(q) && !e.name.toLowerCase().includes(q)) continue;
+      seen.add(key);
+      try {
+        const st = fs.statSync(full);
+        const item = buildFileEntry(routeConv, full, displayName, rootLabel, st, { isUpload: true });
+        item.name = displayName;
+        out.push(item);
+      } catch {}
     }
   };
 
-  for (const ws of workspaces) {
-    walk(ws, path.basename(ws), ws, 0);
+  if (scopeFilter === "all" || scopeFilter === "uploads") {
+    for (const u of getMobileUploadsDirsForConv(routeConv)) {
+      pushUploadDir(u.dir, u.label);
+    }
+    for (const a of artifacts) {
+      if (q && !a.name.toLowerCase().includes(q) && !a.title.toLowerCase().includes(q)) continue;
+      const key = seenKey(a.path);
+      if (seen.has(key)) continue;
+      seen.add(key);
+      try {
+        const st = fs.existsSync(a.path) ? fs.statSync(a.path) : { size: a.sizeBytes, mtimeMs: a.updatedMs || 0 };
+        out.push(buildFileEntry(routeConv, path.resolve(a.path), a.name, a.location || "Artifact", st, { isArtifact: true }));
+      } catch {}
+    }
   }
-  return { workspaces, files: out };
+
+  const directories = [];
+  const dirSeen = new Set();
+  const skipDirs = new Set([".git", "node_modules", "build", "dist", ".next", "__pycache__", ".venv", "venv", ".gradle", "target"]);
+  const maxTotal = 350;
+
+  if (scopeFilter !== "uploads") {
+    const walk = (rootDir, rootName, curDir, depth, maxDepth) => {
+      if (depth > maxDepth || out.length >= maxTotal) return;
+      let entries;
+      try { entries = fs.readdirSync(curDir, { withFileTypes: true }); } catch { return; }
+      entries.sort((a, b) => {
+        if (a.isDirectory() !== b.isDirectory()) return a.isDirectory() ? -1 : 1;
+        return a.name.localeCompare(b.name);
+      });
+      for (const e of entries) {
+        if (out.length >= maxTotal) return;
+        if (e.name.startsWith(".") && e.name !== ".agents") continue;
+        const childFull = path.resolve(path.join(curDir, e.name));
+        if (e.isDirectory()) {
+          if (skipDirs.has(e.name)) continue;
+          const relDir = path.relative(rootDir, childFull).replace(/\\/g, "/");
+          if (depth === 0 && !q) {
+            const dKey = rootName + "/" + relDir;
+            if (!dirSeen.has(dKey)) {
+              dirSeen.add(dKey);
+              directories.push({ name: e.name, relPath: relDir, root: rootName, path: childFull });
+            }
+          }
+          if (depth < maxDepth) {
+            walk(rootDir, rootName, childFull, depth + 1, maxDepth);
+          }
+        } else if (e.isFile()) {
+          const key = seenKey(childFull);
+          if (seen.has(key)) continue;
+          const ext = path.extname(e.name).toLowerCase();
+          if (!IMAGE_EXTS.has(ext) && !VIDEO_EXTS.has(ext) && !AUDIO_EXTS.has(ext) && !PREVIEWABLE_DOC_EXTS.has(ext) && !TEXT_EXTS.has(ext)) continue;
+          const rel = path.relative(rootDir, childFull).replace(/\\/g, "/");
+          if (q && !rel.toLowerCase().includes(q) && !e.name.toLowerCase().includes(q)) continue;
+          seen.add(key);
+          try {
+            const st = fs.statSync(childFull);
+            out.push(buildFileEntry(routeConv, childFull, rel, rootName, st));
+          } catch {}
+        }
+      }
+    };
+
+    for (const ws of workspaces) {
+      const wsRes = path.resolve(ws);
+      let startDir = wsRes;
+      if (subDir && !q) {
+        const cand = path.resolve(path.join(wsRes, subDir));
+        const cmpWs = process.platform === "win32" ? wsRes.toLowerCase() : wsRes;
+        const cmpCand = process.platform === "win32" ? cand.toLowerCase() : cand;
+        if ((cmpCand === cmpWs || cmpCand.startsWith(cmpWs + path.sep)) && fs.existsSync(cand) && fs.statSync(cand).isDirectory()) {
+          startDir = cand;
+        } else {
+          continue;
+        }
+      }
+      walk(wsRes, path.basename(wsRes) || wsRes, startDir, 0, q ? 5 : (subDir ? 2 : 3));
+    }
+  }
+
+  return { workspaces, dir: subDir, directories, files: out };
 }
 
 async function inspectGitWorkspace(convId) {
@@ -2418,14 +2618,19 @@ function sendNotModified(res, etag) {
   return res.end();
 }
 
-function readJsonBody(req, maxBytes = 36 * 1024 * 1024) {
+const MAX_UPLOAD_BYTES = 48 * 1024 * 1024;
+const MAX_JSON_BODY_BYTES = 72 * 1024 * 1024;
+const CODEX_IMAGE_EXTS = new Set([".png", ".jpg", ".jpeg", ".webp", ".gif"]);
+const CLAUDE_IMAGE_EXTS = new Set([".png", ".jpg", ".jpeg", ".webp"]);
+
+function readJsonBody(req, maxBytes = MAX_JSON_BODY_BYTES) {
   return new Promise((resolve, reject) => {
     const chunks = [];
     let size = 0;
     req.on("data", (chunk) => {
       size += chunk.length;
       if (size > maxBytes) {
-        reject(new Error("Request body too large"));
+        reject(Object.assign(new Error("Request body too large"), { statusCode: 413 }));
         req.destroy();
         return;
       }
@@ -2435,7 +2640,7 @@ function readJsonBody(req, maxBytes = 36 * 1024 * 1024) {
       const text = Buffer.concat(chunks).toString("utf8").trim();
       if (!text) return resolve({});
       try { resolve(JSON.parse(text)); }
-      catch { reject(new Error("Invalid JSON body")); }
+      catch { reject(Object.assign(new Error("Invalid JSON body"), { statusCode: 400 })); }
     });
     req.on("error", reject);
   });
@@ -2450,28 +2655,148 @@ function isAuthorized(req) {
   return a.length === b.length && crypto.timingSafeEqual(a, b);
 }
 
-function handleUpload(convId, body) {
-  const rawName = path.basename(String(body.filename || "attachment.png")).replace(/[^a-zA-Z0-9._-]/g, "_");
-  const b64 = String(body.base64Data || "").replace(/^data:[^;]+;base64,/, "");
-  if (!b64) throw new Error("base64Data is required");
-  const buf = Buffer.from(b64, "base64");
-  if (buf.length > 24 * 1024 * 1024) throw new Error("File too large (max 24 MB)");
-  const dir = convId
+function sanitizeUploadFilename(name) {
+  const base = path.basename(String(name || "attachment.bin")).replace(/[^a-zA-Z0-9._-]/g, "_");
+  return base || "attachment.bin";
+}
+
+function resolveUploadTargetDir(convId, workspaceDir = "") {
+  const ws = String(workspaceDir || "").trim();
+  if (ws) {
+    const resolvedWs = path.resolve(ws);
+    if (fs.existsSync(resolvedWs) && fs.statSync(resolvedWs).isDirectory()
+        && isPathAllowedForConv(convId || "_workspace", resolvedWs, [], [resolvedWs])) {
+      return path.join(resolvedWs, ".cybr-uploads");
+    }
+  }
+  return convId && convId !== "_mobile_uploads" && convId !== "_workspace"
     ? path.join(BRAIN_ROOT, safeConvDirName(convId), "scratch", "uploads")
     : path.join(BRAIN_ROOT, "_mobile_uploads");
-  fs.mkdirSync(dir, { recursive: true });
-  const finalName = `${Date.now()}_${rawName}`;
-  const fullPath = path.join(dir, finalName);
-  fs.writeFileSync(fullPath, buf);
+}
+
+function buildUploadResponse(convId, rawName, finalName, fullPath, mimeType, sizeBytes) {
   const ext = path.extname(finalName).toLowerCase();
+  const resolvedMime = String(mimeType || MIME_BY_EXT[ext] || "application/octet-stream");
+  const isImage = IMAGE_EXTS.has(ext) || ext === ".svg" || resolvedMime.startsWith("image/");
+  const isVideo = VIDEO_EXTS.has(ext) || resolvedMime.startsWith("video/");
+  const isAudio = AUDIO_EXTS.has(ext) || resolvedMime.startsWith("audio/");
+  const isPdf = ext === ".pdf" || resolvedMime === "application/pdf";
+  const scopeConv = encodeURIComponent(convId || "_mobile_uploads");
+  const encPath = encodeURIComponent(fullPath);
   return {
     name: rawName,
     savedName: finalName,
     path: fullPath,
-    mimeType: String(body.mimeType || MIME_BY_EXT[ext] || "application/octet-stream"),
-    sizeBytes: buf.length,
-    urlPath: `/api/conversations/${encodeURIComponent(convId || "_mobile_uploads")}/file?path=${encodeURIComponent(fullPath)}&raw=1`,
+    mimeType: resolvedMime,
+    sizeBytes,
+    isImage,
+    isVideo,
+    isAudio,
+    isPdf,
+    urlPath: `/api/conversations/${scopeConv}/file?path=${encPath}&raw=1`,
+    thumbUrlPath: (isImage || isVideo) ? `/api/conversations/${scopeConv}/file?path=${encPath}&thumb=1` : "",
   };
+}
+
+function handleUpload(convId, body) {
+  const rawName = sanitizeUploadFilename(body.filename || "attachment.png");
+  const b64 = String(body.base64Data || "").replace(/^data:[^;]+;base64,/, "");
+  if (!b64) throw Object.assign(new Error("base64Data is required"), { statusCode: 400 });
+  const buf = Buffer.from(b64, "base64");
+  if (buf.length > MAX_UPLOAD_BYTES) {
+    throw Object.assign(new Error("File too large (max 48 MB)"), { statusCode: 413 });
+  }
+  const dir = resolveUploadTargetDir(convId, body.workspace || "");
+  fs.mkdirSync(dir, { recursive: true });
+  const finalName = `${Date.now()}_${rawName}`;
+  const fullPath = path.join(dir, finalName);
+  fs.writeFileSync(fullPath, buf);
+  return buildUploadResponse(convId, rawName, finalName, fullPath, body.mimeType, buf.length);
+}
+
+function handleStreamUpload(req, convId, { filename = "upload.bin", mimeType = "", workspace = "" } = {}) {
+  return new Promise((resolve, reject) => {
+    const rawName = sanitizeUploadFilename(filename);
+    const dir = resolveUploadTargetDir(convId, workspace);
+    fs.mkdirSync(dir, { recursive: true });
+    const finalName = `${Date.now()}_${rawName}`;
+    const fullPath = path.join(dir, finalName);
+    const tmpPath = `${fullPath}.part-${crypto.randomBytes(4).toString("hex")}`;
+    const ws = fs.createWriteStream(tmpPath);
+    let sizeBytes = 0;
+    let settled = false;
+
+    const fail = (err) => {
+      if (settled) return;
+      settled = true;
+      try { ws.destroy(); } catch {}
+      try { if (fs.existsSync(tmpPath)) fs.unlinkSync(tmpPath); } catch {}
+      reject(err);
+    };
+
+    req.on("data", (chunk) => {
+      if (settled) return;
+      sizeBytes += chunk.length;
+      if (sizeBytes > MAX_UPLOAD_BYTES) {
+        req.destroy();
+        fail(Object.assign(new Error("File too large (max 48 MB)"), { statusCode: 413 }));
+        return;
+      }
+      if (!ws.write(chunk)) {
+        req.pause();
+        ws.once("drain", () => { if (!settled) req.resume(); });
+      }
+    });
+    req.on("aborted", () => fail(Object.assign(new Error("Upload aborted"), { statusCode: 499 })));
+    req.on("error", fail);
+    ws.on("error", fail);
+    req.on("end", () => {
+      if (settled) return;
+      ws.end(() => {
+        if (settled) return;
+        try {
+          if (sizeBytes === 0) {
+            try { if (fs.existsSync(tmpPath)) fs.unlinkSync(tmpPath); } catch {}
+            return fail(Object.assign(new Error("Empty upload payload"), { statusCode: 400 }));
+          }
+          fs.renameSync(tmpPath, fullPath);
+          settled = true;
+          resolve(buildUploadResponse(convId, rawName, finalName, fullPath, mimeType, sizeBytes));
+        } catch (e) {
+          fail(e);
+        }
+      });
+    });
+  });
+}
+
+function splitAttachmentInputs(attachments) {
+  const allPaths = [];
+  const codexImages = [];
+  const codexPromptFiles = [];
+  const claudeImages = [];
+  const claudePromptFiles = [];
+  if (!Array.isArray(attachments)) {
+    return { allPaths, codexImages, codexPromptFiles, claudeImages, claudePromptFiles };
+  }
+  for (const a of attachments) {
+    const rawPath = typeof a === "string" ? a : a?.path;
+    if (typeof rawPath !== "string" || !rawPath || !fs.existsSync(rawPath)) continue;
+    allPaths.push(rawPath);
+    const ext = path.extname(rawPath).toLowerCase();
+    const item = typeof a === "string" ? { name: path.basename(rawPath), path: rawPath } : a;
+    if (CODEX_IMAGE_EXTS.has(ext)) codexImages.push(rawPath);
+    else codexPromptFiles.push(item);
+
+    let sizeBytes = 0;
+    try { sizeBytes = fs.statSync(rawPath).size; } catch {}
+    if (CLAUDE_IMAGE_EXTS.has(ext) && sizeBytes > 0 && sizeBytes <= 4 * 1024 * 1024) {
+      claudeImages.push(rawPath);
+    } else {
+      claudePromptFiles.push(item);
+    }
+  }
+  return { allPaths, codexImages, codexPromptFiles, claudeImages, claudePromptFiles };
 }
 
 function resolveWorkspaceCwd(body) {
@@ -2550,6 +2875,25 @@ function formatAttachmentsPrompt(attachments) {
   }
   lines.push("(Use read_file on attached paths if you need to inspect images or files.)");
   return "\n\n" + lines.join("\n");
+}
+
+async function processUploadHttp(req, url, convId) {
+  const ctype = String(req.headers["content-type"] || "").toLowerCase();
+  if (ctype.includes("application/json")) {
+    const body = await readJsonBody(req);
+    return handleUpload(convId, body);
+  }
+  const filename = url.searchParams.get("filename")
+    || req.headers["x-filename"]
+    || "upload.bin";
+  const mimeType = url.searchParams.get("mimeType")
+    || req.headers["x-mime-type"]
+    || ctype
+    || "";
+  const workspace = url.searchParams.get("workspace")
+    || req.headers["x-workspace"]
+    || "";
+  return handleStreamUpload(req, convId, { filename, mimeType, workspace });
 }
 
 const server = http.createServer(async (req, res) => {
@@ -2654,80 +2998,68 @@ const server = http.createServer(async (req, res) => {
     if (req.method === "GET" && pathname === "/api/conversations") {
       const includeArchived = url.searchParams.get("includeArchived") === "true";
       const pageSize = Math.min(100, Math.max(1, Number(url.searchParams.get("pageSize") || 40)));
-      let errors = [];
-      let nextCursors = { codex: "", claude: "" };
-      let nativeRows = [];
-
+      const view = includeArchived ? "archive" : "active";
+      const reads = [[
+        "Antigravity", readChatFeed("desktop:" + view + ":" + pageSize,
+          () => callConversationService("ListConversations", { pageSize, includeArchived },
+            AbortSignal.timeout(20000))),
+      ]];
       if (codexManager.isConfigured() || claudeManager.isConfigured()) {
-        const tasks = [];
         if (codexManager.isConfigured()) {
-          tasks.push(
-            (async () => {
-              const active = await codexManager.listThreads({ limit: 35, archived: false });
-              let rows = active.rows;
-              if (includeArchived) {
-                const arch = await codexManager.listThreads({ limit: 25, archived: true }).catch(() => ({ rows: [] }));
-                rows = [...rows, ...arch.rows];
-              }
-              return { provider: "codex", rows, nextCursor: active.nextCursor || "" };
-            })()
-          );
+          reads.push(["Codex", readChatFeed("codex:" + view, async () => {
+            const active = await codexManager.listThreads({ limit: 35, archived: false });
+            const arch = includeArchived
+              ? await codexManager.listThreads({ limit: 25, archived: true }).catch(() => ({ rows: [] }))
+              : { rows: [] };
+            return { rows: [...active.rows, ...arch.rows], nextCursors: { codex: active.nextCursor || "" } };
+          })]);
         }
         if (claudeManager.isConfigured()) {
-          tasks.push(
-            (async () => {
-              const active = await claudeManager.listSessions({ limit: 45, archived: false });
-              let rows = active.rows;
-              if (includeArchived) {
-                const arch = await claudeManager.listSessions({ limit: 25, archived: true }).catch(() => ({ rows: [] }));
-                rows = [...rows, ...arch.rows];
-              }
-              return { provider: "claude", rows, nextCursor: active.nextCursor || "" };
-            })()
-          );
+          reads.push(["Claude Code", readChatFeed("claude:" + view, async () => {
+            const active = await claudeManager.listSessions({ limit: 45, archived: false });
+            const arch = includeArchived
+              ? await claudeManager.listSessions({ limit: 25, archived: true }).catch(() => ({ rows: [] }))
+              : { rows: [] };
+            return { rows: [...active.rows, ...arch.rows], nextCursors: { claude: active.nextCursor || "" } };
+          })]);
         }
-        const legacyTask = providerHistory.list();
-        const settled = await Promise.allSettled([...tasks, legacyTask]);
-        for (let i = 0; i < tasks.length; i++) {
-          const r = settled[i];
-          if (r.status === "fulfilled") {
-            nativeRows.push(...r.value.rows);
-            nextCursors[r.value.provider] = r.value.nextCursor;
-          } else {
-            errors.push(r.reason?.message || "Native provider history unavailable");
-          }
-        }
-        const leg = settled[tasks.length];
-        if (leg.status === "fulfilled") {
-          nativeRows.push(...(leg.value.rows || []));
-          errors.push(...(leg.value.errors || []));
-        }
+        reads.push(["Local history", readChatFeed("legacy", () => providerHistory.list())]);
       } else {
-        const merged = await nativeProviderHistory.mergedFirstPage(providerHistory);
-        nativeRows = merged.rows;
-        errors = merged.errors;
-        nextCursors = merged.nextCursors;
-        if (includeArchived && nativeCodex) {
-          const archivedNative = await nativeProviderHistory.list("codex", { archived: true }).catch(() => null);
-          if (archivedNative) {
-            nativeRows = [...nativeRows, ...archivedNative.rows];
-            nextCursors.codex = archivedNative.nextCursor || "";
-            if (archivedNative.warning) errors = [...errors, archivedNative.warning];
-          }
-        }
+        reads.push(["Local history", readChatFeed("native:" + view, async () => {
+          const merged = await nativeProviderHistory.mergedFirstPage(providerHistory);
+          if (!includeArchived || !nativeCodex) return merged;
+          const archived = await nativeProviderHistory.list("codex", { archived: true }).catch(() => null);
+          if (!archived) return merged;
+          return {
+            rows: [...merged.rows, ...archived.rows],
+            nextCursors: { ...merged.nextCursors, codex: archived.nextCursor || "" },
+            errors: [...merged.errors, ...(archived.warning ? [archived.warning] : [])],
+          };
+        })]);
       }
-
-      errors = [...errors, ...nativeSetupErrors];
-      let data;
-      try { data = await callConversationService("ListConversations", { pageSize, includeArchived }); }
-      catch (err) {
-        if (!nativeRows.length && !errors.length) throw err;
-        errors = [...errors, "Antigravity history unavailable"];
-        data = {};
+      const [desktop, ...providers] = await Promise.all(reads.map(async ([label, read]) => ({ label, ...await read })));
+      const results = [desktop, ...providers];
+      const errors = [...nativeSetupErrors];
+      const nextCursors = { codex: "", claude: "" };
+      const nativeRows = [];
+      for (const result of results) {
+        if (result.delayed) errors.push(result.label + " is still syncing");
+        else if (!result.available && result.label === "Antigravity") errors.push("Antigravity history unavailable");
       }
+      for (const result of providers) {
+        if (!result.available) continue;
+        nativeRows.push(...(result.data.rows || []));
+        errors.push(...(result.data.errors || []));
+        Object.assign(nextCursors, result.data.nextCursors);
+      }
+      const data = desktop.available ? desktop.data : {};
+      const feedStatus = results.some(result => result.delayed) ? "partial" : "ready";
       const convs = Array.isArray(data.conversations) ? data.conversations : [];
+      scheduleDesktopFeedPreviews(convs);
       const enriched = convs.map((c) => {
-        const quick = parseTranscriptQuick(c.id, c.state && c.state.runState);
+        const quick = { ...(quickCache.get(c.id)?.result || {}), ...deriveStatusMetadata(c.state?.runState || "RUN_STATE_IDLE", {}) };
+        const preview = desktopFeedPreviews.get(c.id)?.preview;
+        if (preview) quick.lastReplySnippet = preview;
         const desktopAnn = providerAnnotations.get(c.id) || {};
         if (desktopAnn.model) {
           quick.activeModel = desktopAnn.model;
@@ -2761,6 +3093,7 @@ const server = http.createServer(async (req, res) => {
       });
       const payload = {
         conversations: allConvs,
+        feedStatus,
         providerHistoryErrors: errors,
         providerHistoryNextCursors: nextCursors,
         nextPageToken: data.nextPageToken || "",
@@ -2835,16 +3168,27 @@ const server = http.createServer(async (req, res) => {
       return sendJson(res, 200, summary);
     }
 
-    if (req.method === "POST" && pathname === "/api/uploads") {
-      const body = await readJsonBody(req);
-      return sendJson(res, 200, handleUpload("", body));
+    if (req.method === "POST" && (pathname === "/api/uploads" || pathname === "/api/files/upload")) {
+      try {
+        return sendJson(res, 200, await processUploadHttp(req, url, ""));
+      } catch (err) {
+        return sendJson(res, err?.statusCode || 400, { error: err?.message || "Upload failed" });
+      }
+    }
+
+    if (req.method === "GET" && pathname === "/api/files") {
+      const q = url.searchParams.get("q") || "";
+      const cwd = url.searchParams.get("cwd") || "";
+      const dir = url.searchParams.get("dir") || "";
+      const scope = url.searchParams.get("scope") || "all";
+      return sendJson(res, 200, await listWorkspaceFiles("_workspace", q, { cwd, dir, scope }));
     }
 
     if (req.method === "POST" && pathname === "/api/conversations") {
       const body = await readJsonBody(req);
       const promptText = String(body.prompt || "").trim();
-      const attachmentPaths = extractAttachmentPaths(body.attachments);
-      if (!promptText && !attachmentPaths.length) return sendJson(res, 400, { error: "prompt is required" });
+      const split = splitAttachmentInputs(body.attachments);
+      if (!promptText && !split.allPaths.length) return sendJson(res, 400, { error: "prompt is required" });
 
       const targetProvider = String(body.provider || body.mode || "").toLowerCase().trim();
       const resolvedCwd = resolveWorkspaceCwd(body);
@@ -2856,11 +3200,11 @@ const server = http.createServer(async (req, res) => {
         const created = await codexManager.createSession({
           cwd: resolvedCwd,
           title: body.title,
-          prompt: promptText,
+          prompt: promptText + formatAttachmentsPrompt(split.codexPromptFiles),
           model: body.model || "",
           reasoningEffort: body.effort || body.reasoningEffort || "",
           approvalMode: body.approvalMode || "ask",
-          images: attachmentPaths,
+          images: split.codexImages,
         });
         return sendJson(res, 200, created);
       }
@@ -2872,11 +3216,11 @@ const server = http.createServer(async (req, res) => {
         const created = await claudeManager.createSession({
           cwd: resolvedCwd,
           title: body.title,
-          prompt: promptText,
+          prompt: promptText + formatAttachmentsPrompt(split.claudePromptFiles),
           model: body.model || "",
           reasoningEffort: body.effort || body.reasoningEffort || "",
           approvalMode: body.approvalMode || "ask",
-          images: attachmentPaths,
+          images: split.claudeImages,
         });
         return sendJson(res, 200, created);
       }
@@ -2919,8 +3263,11 @@ const server = http.createServer(async (req, res) => {
     const uploadMatch = pathname.match(/^\/api\/conversations\/([^/]+)\/upload$/);
     if (req.method === "POST" && uploadMatch) {
       const id = decodeURIComponent(uploadMatch[1]);
-      const body = await readJsonBody(req);
-      return sendJson(res, 200, handleUpload(id, body));
+      try {
+        return sendJson(res, 200, await processUploadHttp(req, url, id));
+      } catch (err) {
+        return sendJson(res, err?.statusCode || 400, { error: err?.message || "Upload failed" });
+      }
     }
 
     const transcriptMatch = pathname.match(/^\/api\/conversations\/([^/]+)\/transcript$/);
@@ -3018,9 +3365,10 @@ const server = http.createServer(async (req, res) => {
     }
 
     const fileMatch = pathname.match(/^\/api\/conversations\/([^/]+)\/file$/);
-    if ((req.method === "GET" || req.method === "HEAD") && fileMatch) {
+    if ((req.method === "GET" || req.method === "HEAD" || req.method === "DELETE") && fileMatch) {
       const id = decodeURIComponent(fileMatch[1]);
       const reqPath = url.searchParams.get("path") || "";
+      const explicitCwd = url.searchParams.get("cwd") || "";
       const rawMode = url.searchParams.get("raw") === "1";
       const thumbMode = url.searchParams.get("thumb") === "1";
       if (!reqPath) return sendJson(res, 400, { error: "path query parameter is required" });
@@ -3029,15 +3377,31 @@ const server = http.createServer(async (req, res) => {
       if (!path.isAbsolute(candidate)) {
         candidate = path.join(BRAIN_ROOT, safeConvDirName(id), candidate);
       }
-      const wsInfo = id === "_mobile_uploads"
-        ? { roots: [], referencedPaths: [] }
-        : await getConvWorkspaceInfo(id);
+      const wsInfo = (id === "_mobile_uploads" || id === "_workspace")
+        ? await getConvWorkspaceInfo(id, explicitCwd)
+        : await getConvWorkspaceInfo(id, explicitCwd);
       if (!isPathAllowedForConv(id, candidate, wsInfo.referencedPaths, wsInfo.roots)) {
         return sendJson(res, 403, { error: "Access denied for path outside conversation scope" });
       }
       const resolved = path.resolve(candidate);
       if (!fs.existsSync(resolved) || !fs.statSync(resolved).isFile()) {
         return sendJson(res, 404, { error: "File not found" });
+      }
+      if (req.method === "DELETE") {
+        const cmpRes = process.platform === "win32" ? resolved.toLowerCase() : resolved;
+        const uploadDirs = [
+          ...getMobileUploadsDirsForConv(id).map((u) => u.dir),
+          ...wsInfo.roots.map((r) => path.resolve(path.join(r, ".cybr-uploads"))),
+        ];
+        const canDelete = uploadDirs.some((d) => {
+          const cd = process.platform === "win32" ? path.resolve(d).toLowerCase() : path.resolve(d);
+          return cmpRes.startsWith(cd + path.sep);
+        });
+        if (!canDelete) {
+          return sendJson(res, 403, { error: "Only uploaded files can be deleted from mobile" });
+        }
+        fs.unlinkSync(resolved);
+        return sendJson(res, 200, { ok: true, deleted: resolved });
       }
 
       const st = fs.statSync(resolved);
@@ -3181,7 +3545,10 @@ const server = http.createServer(async (req, res) => {
     if (req.method === "GET" && filesListMatch) {
       const id = decodeURIComponent(filesListMatch[1]);
       const q = url.searchParams.get("q") || "";
-      return sendJson(res, 200, await listWorkspaceFiles(id, q));
+      const cwd = url.searchParams.get("cwd") || "";
+      const dir = url.searchParams.get("dir") || "";
+      const scope = url.searchParams.get("scope") || "all";
+      return sendJson(res, 200, await listWorkspaceFiles(id, q, { cwd, dir, scope }));
     }
 
     const gitMatch = pathname.match(/^\/api\/conversations\/([^/]+)\/git$/);
@@ -3570,18 +3937,18 @@ const server = http.createServer(async (req, res) => {
       const id = decodeURIComponent(followupMatch[1]);
       const body = await readJsonBody(req);
       const promptText = String(body.prompt || "").trim();
-      const attachmentPaths = extractAttachmentPaths(body.attachments);
+      const split = splitAttachmentInputs(body.attachments);
 
       if (isNativeCodexId(id)) {
         if (!codexManager.isConfigured()) return sendJson(res, 405, { error: "Codex runtime disabled." });
         const forked = await codexManager.forkThread(id, { model: body.model || "" });
-        if (promptText || attachmentPaths.length) {
+        if (promptText || split.allPaths.length) {
           await codexManager.sendMessage(forked.conversationId, {
-            text: promptText,
+            text: promptText + formatAttachmentsPrompt(split.codexPromptFiles),
             model: body.model || "",
             reasoningEffort: body.effort || body.reasoningEffort || "",
             approvalMode: body.approvalMode || "",
-            images: attachmentPaths,
+            images: split.codexImages,
           });
         }
         return sendJson(res, 200, forked);
@@ -3590,13 +3957,13 @@ const server = http.createServer(async (req, res) => {
       if (isNativeClaudeId(id)) {
         if (!claudeManager.isConfigured()) return sendJson(res, 405, { error: "Claude Code runtime disabled." });
         const forked = await claudeManager.forkSession(id, { title: body.title || "" });
-        if (promptText || attachmentPaths.length) {
+        if (promptText || split.allPaths.length) {
           await claudeManager.sendMessage(forked.conversationId, {
-            text: promptText,
+            text: promptText + formatAttachmentsPrompt(split.claudePromptFiles),
             model: body.model || "",
             reasoningEffort: body.effort || body.reasoningEffort || "",
             approvalMode: body.approvalMode || "",
-            images: attachmentPaths,
+            images: split.claudeImages,
           });
         }
         return sendJson(res, 200, forked);
@@ -3820,6 +4187,20 @@ const server = http.createServer(async (req, res) => {
   } catch (err) {
     sendJson(res, 500, { error: err && err.message ? err.message : String(err) });
   }
+});
+
+server.keepAliveTimeout = 65_000;
+server.headersTimeout = 70_000;
+server.requestTimeout = 300_000;
+server.on("clientError", (err, socket) => {
+  if (err?.code === "ECONNRESET" || !socket.writable) return;
+  try { socket.end("HTTP/1.1 400 Bad Request\r\nConnection: close\r\n\r\n"); } catch {}
+});
+process.on("unhandledRejection", (reason) => {
+  console.error("[bridge unhandledRejection]", reason && reason.stack ? reason.stack : reason);
+});
+process.on("uncaughtException", (err) => {
+  console.error("[bridge uncaughtException]", err && err.stack ? err.stack : err);
 });
 
 server.listen(config.port, "0.0.0.0", () => {

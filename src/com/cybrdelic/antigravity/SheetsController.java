@@ -152,6 +152,12 @@ final class SheetsController {
         default void onEnterHomeSelectMode(String initialId) {}
         default void onEnterChatTurnSelectMode() {}
         default void onOpenSwitchThreadSheet() {}
+        default void loadFilesListing(String convId, String query, String cwd, String dir, String scope, FilesListingCallback cb) {
+            loadFilesListing(convId, query, cb);
+        }
+        default void onAttachFileEntry(String convId, Models.FileEntry entry) {}
+        default void onUploadFilesRequested(String convId, String workspaceDir, Runnable onComplete) {}
+        default void onDeleteUploadedFile(String convId, String filePath, Runnable onDeleted) {}
     }
 
     interface ThreadPickCallback { void onPick(Models.ConversationItem conv); }
@@ -1193,58 +1199,234 @@ final class SheetsController {
 
     // --------------------------------------------------- FILES & PREVIEW ----
 
-    void showFilesBrowserSheet(final String convId) {
+    void showFilesBrowserSheet(final String rawConvId) {
+        final String convId = (rawConvId != null && !rawConvId.isEmpty()) ? rawConvId : "_workspace";
         final Theme th = host.theme();
-        LinearLayout sheet = openBottomSheet("Files & Artifacts", null);
+        final String[] curScope = {"all"};
+        final String[] curDir = {""};
+        final String[] activeWsRoot = {host.getSelectedWorkspace() != null ? host.getSelectedWorkspace() : ""};
+        final Runnable[] reloadRef = new Runnable[1];
+
+        LinearLayout hdrTrail = new LinearLayout(ctx);
+        hdrTrail.setOrientation(LinearLayout.HORIZONTAL);
+        hdrTrail.setGravity(Gravity.CENTER_VERTICAL);
+        TextView uploadBtn = UiWidgets.text(ctx, "+ Upload", 12f, th.BLUE_TEXT, true);
+        uploadBtn.setPadding(Theme.dp(ctx, 10), Theme.dp(ctx, 5), Theme.dp(ctx, 10), Theme.dp(ctx, 5));
+        uploadBtn.setBackground(Theme.rect(th.BLUE_SUBTLE, Color.TRANSPARENT, 0, Theme.dp(ctx, 8)));
+        Spring.attachPressSpring(uploadBtn, 0.94f);
+        uploadBtn.setOnClickListener(v -> {
+            host.haptics().tick(v);
+            host.onUploadFilesRequested(convId, activeWsRoot[0], () -> {
+                if (isModalAlive() && reloadRef[0] != null) reloadRef[0].run();
+            });
+        });
+        hdrTrail.addView(uploadBtn);
+
+        LinearLayout sheet = openBottomSheet("Files & Uploads", hdrTrail);
+
+        // Clean borderless segmented scope filter: All | Uploads | Workspace
+        LinearLayout seg = new LinearLayout(ctx);
+        seg.setOrientation(LinearLayout.HORIZONTAL);
+        seg.setPadding(Theme.dp(ctx, 3), Theme.dp(ctx, 3), Theme.dp(ctx, 3), Theme.dp(ctx, 3));
+        seg.setBackground(Theme.rect(th.SURFACE, Color.TRANSPARENT, 0, Theme.dp(ctx, 10)));
+        LinearLayout.LayoutParams segLp = new LinearLayout.LayoutParams(
+            ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        segLp.bottomMargin = Theme.dp(ctx, 8);
+        final String[] scopeIds = {"all", "uploads", "workspace"};
+        final String[] scopeLabels = {"All", "Uploads", "Workspace"};
+        final TextView[] scopeTabs = new TextView[3];
+        for (int sIdx = 0; sIdx < 3; sIdx++) {
+            final int i = sIdx;
+            TextView tv = UiWidgets.text(ctx, scopeLabels[i], 12f, i == 0 ? th.INK : th.FAINT, i == 0);
+            tv.setGravity(Gravity.CENTER);
+            tv.setPadding(0, Theme.dp(ctx, 6), 0, Theme.dp(ctx, 6));
+            if (i == 0) tv.setBackground(Theme.rect(th.SURFACE_HOVER, Color.TRANSPARENT, 0, Theme.dp(ctx, 8)));
+            tv.setOnClickListener(v -> {
+                host.haptics().tick(v);
+                curScope[0] = scopeIds[i];
+                if ("uploads".equals(curScope[0])) curDir[0] = "";
+                for (int j = 0; j < 3; j++) {
+                    boolean active = (j == i);
+                    scopeTabs[j].setBackground(active ? Theme.rect(th.SURFACE_HOVER, Color.TRANSPARENT, 0, Theme.dp(ctx, 8)) : null);
+                    scopeTabs[j].setTextColor(active ? th.INK : th.FAINT);
+                }
+                if (reloadRef[0] != null) reloadRef[0].run();
+            });
+            scopeTabs[i] = tv;
+            seg.addView(tv, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+        }
+        sheet.addView(seg, segLp);
 
         final EditText filterEt = settingsInput("", "Filter files by name or path\u2026");
         sheet.addView(filterEt);
 
+        final LinearLayout crumbRow = new LinearLayout(ctx);
+        crumbRow.setOrientation(LinearLayout.HORIZONTAL);
+        crumbRow.setGravity(Gravity.CENTER_VERTICAL);
+        crumbRow.setPadding(0, Theme.dp(ctx, 6), 0, Theme.dp(ctx, 2));
+        crumbRow.setVisibility(View.GONE);
+        sheet.addView(crumbRow);
+
         final TextView wsTv = UiWidgets.text(ctx, "Loading workspaces\u2026", 11.5f, th.FAINT, false);
-        wsTv.setPadding(0, Theme.dp(ctx, 6), 0, Theme.dp(ctx, 6));
+        wsTv.setPadding(0, Theme.dp(ctx, 5), 0, Theme.dp(ctx, 6));
         sheet.addView(wsTv);
 
         ScrollView sv = new ScrollView(ctx);
         sv.setLayoutParams(new LinearLayout.LayoutParams(
-            ViewGroup.LayoutParams.MATCH_PARENT, Theme.dp(ctx, 430)));
+            ViewGroup.LayoutParams.MATCH_PARENT, Theme.dp(ctx, 410)));
         sheet.addView(sv);
 
         final LinearLayout list = new LinearLayout(ctx);
         list.setOrientation(LinearLayout.VERTICAL);
         sv.addView(list);
 
-        final Runnable reload = () -> {
-            String q = filterEt.getText().toString().trim();
-            host.loadFilesListing(convId, q, (listing, error) -> {
+        reloadRef[0] = () -> {
+            final String q = filterEt.getText().toString().trim();
+            final String reqDir = q.isEmpty() ? curDir[0] : "";
+            final String reqScope = curScope[0];
+            host.loadFilesListing(convId, q, activeWsRoot[0], reqDir, reqScope, (listing, error) -> {
                 if (!isModalAlive()) return;
                 float dens = ctx.getResources().getDisplayMetrics().density;
                 FlipAnimator.Snapshot snap = FlipAnimator.capture(list);
                 list.removeAllViews();
+                crumbRow.removeAllViews();
+
                 if (error != null || listing == null) {
                     wsTv.setText("Error loading files");
                     list.addView(UiWidgets.text(ctx, error != null ? error : "Unknown error", 12.5f, th.RED, false));
+                    TextView retryTv = UiWidgets.text(ctx, "Tap to retry", 13f, th.BLUE_TEXT, true);
+                    retryTv.setPadding(0, Theme.dp(ctx, 10), 0, Theme.dp(ctx, 10));
+                    retryTv.setOnClickListener(rv -> {
+                        host.haptics().tick(rv);
+                        if (reloadRef[0] != null) reloadRef[0].run();
+                    });
+                    list.addView(retryTv);
                     FlipAnimator.play(list, snap, FlipAnimator.listConfig(8f, dens));
                     return;
                 }
-                wsTv.setText(listing.workspaces.isEmpty()
-                    ? (listing.files.size() + " files")
-                    : (listing.files.size() + " files \u00b7 " + TextUtils.join(", ", listing.workspaces)));
-                if (listing.files.isEmpty()) {
-                    list.addView(UiWidgets.text(ctx, "No matching files found.", 13f, th.FAINT, false));
+
+                if (activeWsRoot[0].isEmpty() && !listing.workspaces.isEmpty()) {
+                    activeWsRoot[0] = listing.workspaces.get(0);
+                }
+                if (q.isEmpty() && !curDir[0].isEmpty()) {
+                    crumbRow.setVisibility(View.VISIBLE);
+                    TextView rootCrumb = UiWidgets.text(ctx, "Root", 11.5f, th.BLUE_TEXT, true);
+                    rootCrumb.setPadding(Theme.dp(ctx, 4), Theme.dp(ctx, 2), Theme.dp(ctx, 4), Theme.dp(ctx, 2));
+                    rootCrumb.setOnClickListener(v -> {
+                        host.haptics().tick(v);
+                        curDir[0] = "";
+                        reloadRef[0].run();
+                    });
+                    crumbRow.addView(rootCrumb);
+                    String[] parts = curDir[0].split("/");
+                    StringBuilder acc = new StringBuilder();
+                    for (int pIdx = 0; pIdx < parts.length; pIdx++) {
+                        if (parts[pIdx].isEmpty()) continue;
+                        if (acc.length() > 0) acc.append('/');
+                        acc.append(parts[pIdx]);
+                        final String targetRel = acc.toString();
+                        crumbRow.addView(UiWidgets.text(ctx, " / ", 11.5f, th.FAINT, false));
+                        boolean isLast = (pIdx == parts.length - 1);
+                        TextView segTv = UiWidgets.text(ctx, parts[pIdx], 11.5f, isLast ? th.INK : th.BLUE_TEXT, isLast);
+                        segTv.setPadding(Theme.dp(ctx, 3), Theme.dp(ctx, 2), Theme.dp(ctx, 3), Theme.dp(ctx, 2));
+                        if (!isLast) {
+                            segTv.setOnClickListener(v -> {
+                                host.haptics().tick(v);
+                                curDir[0] = targetRel;
+                                reloadRef[0].run();
+                            });
+                        }
+                        crumbRow.addView(segTv);
+                    }
+                } else {
+                    crumbRow.setVisibility(View.GONE);
+                }
+
+                List<String> wsNames = new ArrayList<>();
+                for (String w : listing.workspaces) {
+                    int sep = Math.max(w.lastIndexOf('/'), w.lastIndexOf('\\'));
+                    wsNames.add(sep >= 0 && sep + 1 < w.length() ? w.substring(sep + 1) : w);
+                }
+                String wsDesc = wsNames.isEmpty() ? "" : (" \u00b7 " + TextUtils.join(", ", wsNames));
+                wsTv.setText(listing.files.size() + " files"
+                    + (listing.directories.isEmpty() ? "" : (" \u00b7 " + listing.directories.size() + " folders"))
+                    + wsDesc);
+
+                if (listing.directories.isEmpty() && listing.files.isEmpty()) {
+                    list.addView(UiWidgets.text(ctx, "uploads".equals(reqScope)
+                        ? "No uploaded files yet — tap + Upload above."
+                        : "No matching files found.", 13f, th.FAINT, false));
                     FlipAnimator.play(list, snap, FlipAnimator.listConfig(8f, dens));
                     return;
                 }
+
+                for (final Models.FileEntry dirEntry : listing.directories) {
+                    LinearLayout row = new LinearLayout(ctx);
+                    row.setOrientation(LinearLayout.HORIZONTAL);
+                    row.setGravity(Gravity.CENTER_VERTICAL);
+                    row.setPadding(Theme.dp(ctx, 4), Theme.dp(ctx, 8), Theme.dp(ctx, 4), Theme.dp(ctx, 8));
+                    row.setBackground(Theme.hoverBg(Color.TRANSPARENT, th.SURFACE_HOVER, Theme.dp(ctx, 8)));
+                    row.setClickable(true);
+                    Spring.attachPressSpring(row, 0.985f);
+                    FlipAnimator.tag(row, "dir:" + dirEntry.relPath);
+
+                    ImageView fIc = new ImageView(ctx);
+                    fIc.setImageDrawable(new AgIcons("folder", th.BLUE_TEXT).size(Theme.dp(ctx, 18)));
+                    row.addView(fIc, new LinearLayout.LayoutParams(Theme.dp(ctx, 24), Theme.dp(ctx, 24)));
+
+                    LinearLayout col = new LinearLayout(ctx);
+                    col.setOrientation(LinearLayout.VERTICAL);
+                    LinearLayout.LayoutParams cLp = new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f);
+                    cLp.leftMargin = Theme.dp(ctx, 10);
+                    col.setLayoutParams(cLp);
+                    TextView dTv = UiWidgets.text(ctx, dirEntry.name + "/", 13.5f, th.INK, true);
+                    dTv.setSingleLine(true);
+                    col.addView(dTv);
+                    TextView rTv = UiWidgets.text(ctx, dirEntry.root + " folder", 11f, th.FAINT, false);
+                    col.addView(rTv);
+                    row.addView(col);
+
+                    row.setOnClickListener(v -> {
+                        host.haptics().tick(v);
+                        curDir[0] = dirEntry.relPath;
+                        reloadRef[0].run();
+                    });
+                    list.addView(row);
+                }
+
                 for (final Models.FileEntry fe : listing.files) {
                     LinearLayout row = new LinearLayout(ctx);
                     row.setOrientation(LinearLayout.HORIZONTAL);
                     row.setGravity(Gravity.CENTER_VERTICAL);
-                    row.setPadding(Theme.dp(ctx, 4), Theme.dp(ctx, 9), Theme.dp(ctx, 4), Theme.dp(ctx, 9));
+                    row.setPadding(Theme.dp(ctx, 4), Theme.dp(ctx, 8), Theme.dp(ctx, 4), Theme.dp(ctx, 8));
                     row.setBackground(Theme.hoverBg(Color.TRANSPARENT, th.SURFACE_HOVER, Theme.dp(ctx, 8)));
                     row.setClickable(true);
                     Spring.attachPressSpring(row, 0.985f);
                     FlipAnimator.tag(row, "file:" + fe.path);
 
-                    row.addView(UiWidgets.fileExtensionBadge(ctx, fe.name, th));
+                    if (!fe.thumbUrlPath.isEmpty()) {
+                        final ImageView thumbIv = new ImageView(ctx);
+                        thumbIv.setScaleType(ImageView.ScaleType.CENTER_CROP);
+                        thumbIv.setClipToOutline(true);
+                        thumbIv.setBackground(Theme.rect(th.SURFACE_ALT, Color.TRANSPARENT, 0, Theme.dp(ctx, 7)));
+                        thumbIv.setImageDrawable(new AgIcons("image".equals(fe.kind) ? "image" : "file", th.FAINT).size(Theme.dp(ctx, 16)));
+                        row.addView(thumbIv, new LinearLayout.LayoutParams(Theme.dp(ctx, 34), Theme.dp(ctx, 34)));
+                        final String tUrl = fe.thumbUrlPath;
+                        SHEET_THUMB_EXEC.execute(() -> {
+                            try {
+                                Bitmap bmp = host.api().fetchBitmap(tUrl, 128);
+                                if (bmp != null) {
+                                    MAIN_HANDLER.post(() -> {
+                                        if (isModalAlive() && thumbIv.isAttachedToWindow()) {
+                                            thumbIv.setImageBitmap(bmp);
+                                        }
+                                    });
+                                }
+                            } catch (Exception ignored) {}
+                        });
+                    } else {
+                        row.addView(UiWidgets.fileExtensionBadge(ctx, fe.name, th));
+                    }
 
                     LinearLayout col = new LinearLayout(ctx);
                     col.setOrientation(LinearLayout.VERTICAL);
@@ -1255,19 +1437,29 @@ final class SheetsController {
                     nTv.setSingleLine(true);
                     nTv.setEllipsize(TextUtils.TruncateAt.MIDDLE);
                     col.addView(nTv);
-                    TextView pTv = UiWidgets.text(ctx, fe.root + " \u00b7 " + fe.relPath, 11f, th.FAINT, false);
+                    String prefixTag = fe.isUpload ? "Upload" : (fe.isArtifact ? "Artifact" : fe.root);
+                    String detail = fe.isUpload ? (prefixTag + " \u00b7 " + Models.formatBytesCompact(fe.sizeBytes))
+                        : (prefixTag + " \u00b7 " + fe.relPath + " \u00b7 " + Models.formatBytesCompact(fe.sizeBytes));
+                    TextView pTv = UiWidgets.text(ctx, detail, 11f, fe.isUpload ? th.BLUE_TEXT : th.FAINT, false);
                     pTv.setSingleLine(true);
                     pTv.setEllipsize(TextUtils.TruncateAt.START);
                     col.addView(pTv);
                     row.addView(col);
 
-                    TextView szTv = UiWidgets.text(ctx, Models.formatBytesCompact(fe.sizeBytes), 11f, th.MUTED, false);
-                    szTv.setPadding(Theme.dp(ctx, 6), 0, Theme.dp(ctx, 4), 0);
-                    row.addView(szTv);
+                    row.addView(UiWidgets.framelessIconBtn(ctx, th, "attach", th.MUTED, 15, 30, av -> {
+                        host.haptics().confirm(av);
+                        closeModal();
+                        host.onAttachFileEntry(convId, fe);
+                    }));
 
                     row.setOnClickListener(v -> {
                         host.haptics().tick(v);
                         showFilePreviewSheet(convId, fe.path, fe.relPath);
+                    });
+                    row.setOnLongClickListener(v -> {
+                        host.haptics().tick(v);
+                        showFileItemActionsSheet(convId, fe, reloadRef[0]);
+                        return true;
                     });
                     list.addView(row);
                 }
@@ -1276,7 +1468,7 @@ final class SheetsController {
         };
 
         filterEt.addTextChangedListener(new TextWatcher() {
-            private final Runnable deb = reload;
+            private final Runnable deb = () -> { if (reloadRef[0] != null) reloadRef[0].run(); };
             @Override public void beforeTextChanged(CharSequence s, int start, int count, int after) {}
             @Override public void onTextChanged(CharSequence s, int start, int before, int count) {}
             @Override public void afterTextChanged(Editable s) {
@@ -1284,7 +1476,61 @@ final class SheetsController {
                 MAIN_HANDLER.postDelayed(deb, 220);
             }
         });
-        reload.run();
+        reloadRef[0].run();
+    }
+
+    private void showFileItemActionsSheet(final String convId, final Models.FileEntry fe, final Runnable onReload) {
+        final Theme th = host.theme();
+        LinearLayout sheet = openBottomSheet(fe.name, null);
+        TextView pathTv = UiWidgets.text(ctx, fe.path, 11f, th.FAINT, false);
+        pathTv.setPadding(0, 0, 0, Theme.dp(ctx, 10));
+        sheet.addView(pathTv);
+
+        sheet.addView(actionItemRow("Preview File", "Open reader / media viewer", th.INK, v -> {
+            closeModal();
+            showFilePreviewSheet(convId, fe.path, fe.relPath);
+        }));
+        sheet.addView(actionItemRow("Attach to Composer", "Include as file attachment in your next prompt", th.BLUE_TEXT, v -> {
+            closeModal();
+            host.onAttachFileEntry(convId, fe);
+        }));
+        sheet.addView(actionItemRow("Quote @path", "Insert inline file reference", th.INK, v -> {
+            closeModal();
+            host.onQuoteIntoComposer("File: " + fe.name, fe.path);
+        }));
+        sheet.addView(actionItemRow("Copy Full Path", fe.path, th.INK, v -> {
+            UiWidgets.copyText(ctx, fe.path);
+            closeModal();
+        }));
+        if (fe.canDelete) {
+            sheet.addView(actionItemRow("Delete Upload", "Remove from bridge uploads folder", th.RED, v -> {
+                host.onDeleteUploadedFile(convId, fe.path, () -> {
+                    showFilesBrowserSheet(convId);
+                });
+            }));
+        }
+    }
+
+    private View actionItemRow(String title, String sub, int color, View.OnClickListener onClick) {
+        Theme th = host.theme();
+        LinearLayout row = new LinearLayout(ctx);
+        row.setOrientation(LinearLayout.VERTICAL);
+        row.setPadding(Theme.dp(ctx, 6), Theme.dp(ctx, 11), Theme.dp(ctx, 6), Theme.dp(ctx, 11));
+        row.setBackground(Theme.hoverBg(Color.TRANSPARENT, th.SURFACE_HOVER, Theme.dp(ctx, 8)));
+        row.setClickable(true);
+        Spring.attachPressSpring(row, 0.985f);
+        row.addView(UiWidgets.text(ctx, title, 14f, color, true));
+        if (sub != null && !sub.isEmpty()) {
+            TextView sTv = UiWidgets.text(ctx, sub, 11.5f, th.FAINT, false);
+            sTv.setSingleLine(true);
+            sTv.setEllipsize(TextUtils.TruncateAt.MIDDLE);
+            row.addView(sTv);
+        }
+        row.setOnClickListener(v -> {
+            host.haptics().tick(v);
+            onClick.onClick(v);
+        });
+        return row;
     }
 
     void showFilePreviewSheet(final String convId, final String path, final String title) {
@@ -1299,6 +1545,13 @@ final class SheetsController {
             if (error != null || fp == null) {
                 loadingTv.setText("Failed to open file: " + (error != null ? error : "unknown"));
                 loadingTv.setTextColor(th.RED);
+                TextView retryTv = UiWidgets.text(ctx, "Tap to retry", 13f, th.BLUE_TEXT, true);
+                retryTv.setPadding(0, Theme.dp(ctx, 10), 0, Theme.dp(ctx, 10));
+                retryTv.setOnClickListener(rv -> {
+                    host.haptics().tick(rv);
+                    showFilePreviewSheet(convId, path, title);
+                });
+                sheet.addView(retryTv);
                 return;
             }
             if (fp.isImage || fp.isVideo || fp.isAudio) {
@@ -1323,6 +1576,18 @@ final class SheetsController {
             LinearLayout trail = new LinearLayout(ctx);
             trail.setOrientation(LinearLayout.HORIZONTAL);
             trail.setGravity(Gravity.CENTER_VERTICAL);
+            trail.addView(UiWidgets.framelessIconBtn(ctx, th, "attach", th.BLUE_TEXT, 16, 30, av -> {
+                host.haptics().confirm(av);
+                Models.FileEntry entry = new Models.FileEntry();
+                entry.name = fp.name;
+                entry.relPath = displayTitle;
+                entry.path = fp.path;
+                entry.mimeType = fp.mimeType;
+                entry.sizeBytes = fp.sizeBytes;
+                entry.urlPath = fp.urlPath;
+                closeModal();
+                host.onAttachFileEntry(convId, entry);
+            }));
             final String lowerName = fp.name.toLowerCase(Locale.US);
             final boolean isMd = lowerName.endsWith(".md") || lowerName.endsWith(".txt");
             final boolean isHtml = lowerName.endsWith(".html") || lowerName.endsWith(".htm");

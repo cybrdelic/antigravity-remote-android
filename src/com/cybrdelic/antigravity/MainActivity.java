@@ -2,11 +2,14 @@ package com.cybrdelic.antigravity;
 
 import android.animation.ValueAnimator;
 import android.app.Activity;
+import android.content.ClipData;
 import android.content.Intent;
 import android.content.SharedPreferences;
 import android.content.pm.PackageManager;
+import android.content.res.AssetFileDescriptor;
 import android.database.Cursor;
 import android.graphics.Bitmap;
+import android.graphics.BitmapFactory;
 import android.graphics.Canvas;
 import android.graphics.Color;
 import android.graphics.Insets;
@@ -14,6 +17,10 @@ import android.graphics.RenderEffect;
 import android.graphics.Shader;
 import android.graphics.Typeface;
 import android.graphics.drawable.ColorDrawable;
+import android.net.ConnectivityManager;
+import android.net.Network;
+import android.net.NetworkCapabilities;
+import android.net.NetworkRequest;
 import android.net.Uri;
 import android.os.Build;
 import android.os.Bundle;
@@ -64,13 +71,15 @@ import java.util.List;
 import java.util.Locale;
 import java.util.Map;
 import java.util.Set;
+import java.util.UUID;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
+import java.util.concurrent.atomic.AtomicBoolean;
 
 public class MainActivity extends Activity implements SheetsController.Host {
     private static final int REQ_VOICE = 4091;
     private static final int REQ_ATTACH_FILE = 4092;
-    private static final int MAX_UPLOAD_BYTES = 24 * 1024 * 1024;
+    private static final int MAX_UPLOAD_BYTES = 48 * 1024 * 1024;
 
     private Theme theme;
     private SharedPreferences prefs;
@@ -170,6 +179,18 @@ public class MainActivity extends Activity implements SheetsController.Host {
     private final Set<String> expandedExploreGroups = new LinkedHashSet<>();
     private final Map<String, String> draftTexts = new LinkedHashMap<>();
     private final List<Models.AttachmentDraft> draftAttachments = new ArrayList<>();
+    private final Map<String, Bitmap> attachThumbs = new HashMap<>();
+    private final AtomicBoolean listFetchInFlight = new AtomicBoolean(false);
+    private volatile boolean listFetchQueued = false;
+    private final AtomicBoolean transcriptFetchInFlight = new AtomicBoolean(false);
+    private volatile String transcriptFetchQueuedId = null;
+    private volatile boolean transcriptScrollQueued = false;
+    private ConnectivityManager.NetworkCallback connectivityCallback;
+    private final Runnable networkRecoveryDebounce = this::onNetworkRecoveryTriggered;
+    private String pendingUploadConvId = null;
+    private String pendingUploadWorkspace = "";
+    private Runnable pendingUploadCallback = null;
+    private Runnable pendingAutoSend = null;
     private List<Models.FileEntry> cachedWorkspaceFiles = new ArrayList<>();
     private String cachedFilesConvId = "";
     private long lastFilesFetchMs = 0L;
@@ -393,11 +414,92 @@ public class MainActivity extends Activity implements SheetsController.Host {
         setupEdgeToEdge();
         fetchConversations(true);
         buildPendingIntentCheck(getIntent());
+        registerConnectivityMonitor();
         if (BridgeMonitorService.isEnabled(this)) {
             BridgeMonitorService.syncServiceState(this, true);
         }
         netExec.execute(() -> {
             try { api.getProviderModels(false); } catch (Exception ignored) {}
+        });
+    }
+
+    private void registerConnectivityMonitor() {
+        try {
+            ConnectivityManager cm = getSystemService(ConnectivityManager.class);
+            if (cm == null) return;
+            connectivityCallback = new ConnectivityManager.NetworkCallback() {
+                @Override
+                public void onAvailable(Network network) {
+                    scheduleConnectivityRecovery();
+                }
+
+                @Override
+                public void onLost(Network network) {
+                    scheduleConnectivityRecovery();
+                }
+
+                @Override
+                public void onCapabilitiesChanged(Network network, NetworkCapabilities caps) {
+                    if (caps != null && caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)) {
+                        api.onConnectivityChanged();
+                    }
+                }
+            };
+            cm.registerDefaultNetworkCallback(connectivityCallback);
+        } catch (Throwable ignored) {}
+    }
+
+    private void scheduleConnectivityRecovery() {
+        main.removeCallbacks(networkRecoveryDebounce);
+        main.postDelayed(networkRecoveryDebounce, 350L);
+    }
+
+    private void onNetworkRecoveryTriggered() {
+        if (destroyed) return;
+        api.onConnectivityChanged();
+        if (!resumed) return;
+        stopSseStream();
+        startSseStream();
+        main.removeCallbacks(pollRunnable);
+        fetchConversations(false);
+        if (inChatScreen && openConvId != null) {
+            fetchTranscript(openConvId, false);
+        }
+        main.postDelayed(pollRunnable, 2200L);
+    }
+
+    private void reconnectBridgeNow(final boolean showToast) {
+        if (destroyed) return;
+        api.onConnectivityChanged();
+        if (homeConnDot != null && homeConnLabel != null) {
+            homeConnDot.setBackground(Theme.circle(theme.AMBER, Color.TRANSPARENT, 0));
+            homeConnLabel.setText("Reconnecting\u2026");
+            homeConnLabel.setTextColor(theme.FAINT);
+        }
+        netExec.execute(() -> {
+            final Models.HealthInfo info = api.checkHealth();
+            main.post(() -> {
+                if (destroyed) return;
+                if (info.ok) {
+                    listError = "";
+                    stopSseStream();
+                    startSseStream();
+                    fetchConversations(false);
+                    if (inChatScreen && openConvId != null) {
+                        fetchTranscript(openConvId, false);
+                    }
+                    if (showToast) {
+                        haptics.connected(rootFrame);
+                        toast("Connected via " + info.endpointLabel + " (" + info.latencyMs + "ms)");
+                    }
+                } else {
+                    if (showToast) {
+                        toast("Bridge unreachable: " + info.error);
+                    }
+                }
+                updateHomeConnState();
+                renderHomeList();
+            });
         });
     }
 
@@ -428,10 +530,19 @@ public class MainActivity extends Activity implements SheetsController.Host {
     protected void onResume() {
         super.onResume();
         resumed = true;
+        api.onConnectivityChanged();
         if (giBackdrop != null) giBackdrop.setPaused(false);
         startSseStream();
         main.removeCallbacks(pollRunnable);
-        main.postDelayed(pollRunnable, 1200L);
+        if ("Offline".equals(api.getActiveLabel()) || !listError.isEmpty()) {
+            reconnectBridgeNow(false);
+        } else {
+            fetchConversations(false);
+            if (inChatScreen && openConvId != null) {
+                fetchTranscript(openConvId, false);
+            }
+        }
+        main.postDelayed(pollRunnable, 1600L);
     }
 
     @Override
@@ -454,6 +565,13 @@ public class MainActivity extends Activity implements SheetsController.Host {
     @Override
     protected void onDestroy() {
         destroyed = true;
+        if (connectivityCallback != null) {
+            try {
+                ConnectivityManager cm = getSystemService(ConnectivityManager.class);
+                if (cm != null) cm.unregisterNetworkCallback(connectivityCallback);
+            } catch (Throwable ignored) {}
+            connectivityCallback = null;
+        }
         stopSseStream();
         main.removeCallbacksAndMessages(null);
         if (mediaViewer != null) mediaViewer.release();
@@ -479,10 +597,33 @@ public class MainActivity extends Activity implements SheetsController.Host {
                     activeEt.setSelection(next.length());
                 }
             }
-        } else if (requestCode == REQ_ATTACH_FILE && resultCode == RESULT_OK && data != null) {
-            Uri uri = data.getData();
-            if (uri != null) {
-                handlePickedAttachmentUri(uri);
+        } else if (requestCode == REQ_ATTACH_FILE) {
+            final String targetConv = pendingUploadConvId;
+            final String targetWs = pendingUploadWorkspace;
+            final Runnable doneCb = pendingUploadCallback;
+            pendingUploadConvId = null;
+            pendingUploadWorkspace = "";
+            pendingUploadCallback = null;
+            if (resultCode != RESULT_OK || data == null) return;
+            List<Uri> uris = new ArrayList<>();
+            ClipData clip = data.getClipData();
+            if (clip != null && clip.getItemCount() > 0) {
+                for (int i = 0; i < clip.getItemCount(); i++) {
+                    Uri u = clip.getItemAt(i).getUri();
+                    if (u != null) uris.add(u);
+                }
+            } else if (data.getData() != null) {
+                uris.add(data.getData());
+            }
+            if (uris.isEmpty()) return;
+            final boolean intoComposer = (doneCb == null);
+            final java.util.concurrent.atomic.AtomicInteger remaining = new java.util.concurrent.atomic.AtomicInteger(uris.size());
+            for (Uri u : uris) {
+                handlePickedAttachmentUri(u, targetConv, targetWs, intoComposer, () -> {
+                    if (doneCb != null && remaining.decrementAndGet() <= 0) {
+                        doneCb.run();
+                    }
+                });
             }
         }
     }
@@ -873,6 +1014,10 @@ public class MainActivity extends Activity implements SheetsController.Host {
         homeConnLabel.setClickable(true);
         homeConnLabel.setOnClickListener(v -> {
             haptics.tick(v);
+            if ("Offline".equals(api.getActiveLabel()) || !listError.isEmpty()) {
+                reconnectBridgeNow(true);
+                return;
+            }
             List<Models.ConversationItem> runningNow = new ArrayList<>();
             for (Models.ConversationItem c : conversations) {
                 if (!c.archived && c.isRunning()) runningNow.add(c);
@@ -1204,10 +1349,16 @@ public class MainActivity extends Activity implements SheetsController.Host {
         homeQuickWrap.addView(quickCard, new FrameLayout.LayoutParams(
             ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
 
-        quickCard.addView(UiWidgets.framelessIconBtn(this, theme, "attach", theme.MUTED, 17, 32, v -> {
+        View homeAttachBtn = UiWidgets.framelessIconBtn(this, theme, "attach", theme.MUTED, 17, 32, v -> {
             haptics.tick(v);
             launchFilePicker();
-        }));
+        });
+        homeAttachBtn.setOnLongClickListener(v -> {
+            haptics.tick(v);
+            sheets.showFilesBrowserSheet("_workspace");
+            return true;
+        });
+        quickCard.addView(homeAttachBtn);
 
         homeInput = new EditText(this);
         homeInput.setHint("Start a new chat\u2026");
@@ -2332,10 +2483,16 @@ public class MainActivity extends Activity implements SheetsController.Host {
             }
         }));
 
-        toolbar.addView(UiWidgets.framelessIconBtn(this, theme, "attach", theme.MUTED, 16, 30, v -> {
+        View chatAttachBtn = UiWidgets.framelessIconBtn(this, theme, "attach", theme.MUTED, 16, 30, v -> {
             haptics.tick(v);
             launchFilePicker();
-        }));
+        });
+        chatAttachBtn.setOnLongClickListener(v -> {
+            haptics.tick(v);
+            sheets.showFilesBrowserSheet(openConvId != null ? openConvId : "_workspace");
+            return true;
+        });
+        toolbar.addView(chatAttachBtn);
 
         // Explicit Composer Target Pill ("New chat" / "Reply here" / "Follow-up")
         composerTargetChip = UiWidgets.text(this, "", 11.5f, theme.BLUE_TEXT, true);
@@ -2676,6 +2833,35 @@ public class MainActivity extends Activity implements SheetsController.Host {
         updateHomeSendVisual();
     }
 
+    private void updateDraftProgressVisuals(String draftId) {
+        updateProgressInCol(attachStripCol, draftId);
+        updateProgressInCol(homeAttachStripCol, draftId);
+    }
+
+    private void updateProgressInCol(LinearLayout col, String draftId) {
+        if (col == null || draftId == null) return;
+        for (int i = 0; i < col.getChildCount(); i++) {
+            View child = col.getChildAt(i);
+            Object tag = child.getTag();
+            if (draftId.equals(tag) && i < draftAttachments.size()) {
+                Models.AttachmentDraft d = draftAttachments.get(i);
+                TextView sub = child.findViewWithTag("sub");
+                View barFill = child.findViewWithTag("bar");
+                if (sub != null && "uploading".equals(d.status)) {
+                    sub.setText(d.progressPct > 0 ? ("Uploading " + d.progressPct + "%") : "Uploading\u2026");
+                }
+                if (barFill != null && barFill.getParent() instanceof View) {
+                    int maxW = ((View) barFill.getParent()).getWidth();
+                    if (maxW > 0) {
+                        ViewGroup.LayoutParams lp = barFill.getLayoutParams();
+                        lp.width = Math.max(dp(4), Math.round(maxW * Math.min(100, Math.max(4, d.progressPct)) / 100f));
+                        barFill.setLayoutParams(lp);
+                    }
+                }
+            }
+        }
+    }
+
     private void populateAttachmentStrip(HorizontalScrollView scroll, LinearLayout col, ViewGroup parentScreen) {
         if (scroll == null || col == null) return;
         float dens = getResources().getDisplayMetrics().density;
@@ -2697,48 +2883,112 @@ public class MainActivity extends Activity implements SheetsController.Host {
         Map<String, Integer> seenCounts = new LinkedHashMap<>();
         for (int i = 0; i < draftAttachments.size(); i++) {
             final int idx = i;
-            Models.AttachmentDraft d = draftAttachments.get(i);
-            String baseKey = d.name + ":" + (d.isQuote ? d.quoteText.hashCode() : d.mimeType.hashCode());
+            final Models.AttachmentDraft d = draftAttachments.get(i);
+            String baseKey = (!d.id.isEmpty() ? d.id : d.name) + ":" + (d.isQuote ? d.quoteText.hashCode() : d.mimeType.hashCode());
             int occ = seenCounts.containsKey(baseKey) ? seenCounts.get(baseKey) + 1 : 0;
             seenCounts.put(baseKey, occ);
+
+            boolean uploading = "uploading".equals(d.status);
+            boolean failed = "failed".equals(d.status);
+            int bgCol = failed ? Theme.withAlpha(theme.RED, 28) : theme.SURFACE_ALT;
+            int bdCol = failed ? Theme.withAlpha(theme.RED, 110) : Color.TRANSPARENT;
+
+            LinearLayout chipWrap = new LinearLayout(this);
+            chipWrap.setOrientation(LinearLayout.VERTICAL);
+            chipWrap.setBackground(Theme.rect(bgCol, bdCol, failed ? Math.max(1, dp(1)) : 0, dp(10)));
+            chipWrap.setTag(d.id);
+            LinearLayout.LayoutParams cLp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+            cLp.rightMargin = dp(7);
+            chipWrap.setLayoutParams(cLp);
+            FlipAnimator.tag(chipWrap, "att:" + baseKey + ":" + occ);
+            Spring.attachPressSpring(chipWrap, 0.96f);
 
             LinearLayout chip = new LinearLayout(this);
             chip.setOrientation(LinearLayout.HORIZONTAL);
             chip.setGravity(Gravity.CENTER_VERTICAL);
-            chip.setPadding(dp(8), dp(5), dp(6), dp(5));
-            chip.setBackground(Theme.rect(theme.SURFACE, theme.BORDER, Math.max(1, dp(1)), dp(8)));
-            LinearLayout.LayoutParams cLp = new LinearLayout.LayoutParams(
+            chip.setPadding(dp(7), dp(5), dp(6), dp(5));
+            chipWrap.addView(chip);
+
+            Bitmap thumb = !d.id.isEmpty() ? attachThumbs.get(d.id) : null;
+            if (thumb != null && !thumb.isRecycled()) {
+                ImageView iv = new ImageView(this);
+                iv.setScaleType(ImageView.ScaleType.CENTER_CROP);
+                iv.setImageBitmap(thumb);
+                iv.setClipToOutline(true);
+                iv.setBackground(Theme.rect(theme.SURFACE, Color.TRANSPARENT, 0, dp(6)));
+                chip.addView(iv, new LinearLayout.LayoutParams(dp(26), dp(26)));
+            } else {
+                String ic = d.isQuote ? "quote" : (failed ? "alert" : (d.mimeType.startsWith("image/") ? "image" : "attach"));
+                ImageView iv = new ImageView(this);
+                iv.setImageDrawable(new AgIcons(ic, failed ? theme.RED : theme.BLUE_TEXT).size(dp(14)));
+                LinearLayout.LayoutParams iLp = new LinearLayout.LayoutParams(dp(14), dp(14));
+                iLp.leftMargin = dp(2);
+                chip.addView(iv, iLp);
+            }
+
+            LinearLayout metaCol = new LinearLayout(this);
+            metaCol.setOrientation(LinearLayout.VERTICAL);
+            LinearLayout.LayoutParams mLp = new LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
-            cLp.rightMargin = dp(6);
-            chip.setLayoutParams(cLp);
-            FlipAnimator.tag(chip, "att:" + baseKey + ":" + occ);
-            Spring.attachPressSpring(chip, 0.95f);
+            mLp.leftMargin = dp(6);
+            mLp.rightMargin = dp(4);
+            chip.addView(metaCol, mLp);
 
-            String ic = d.isQuote ? "quote" : (d.mimeType.startsWith("image/") ? "image" : "attach");
-            ImageView iv = new ImageView(this);
-            iv.setImageDrawable(new AgIcons(ic, theme.BLUE_TEXT).size(dp(13)));
-            chip.addView(iv, new LinearLayout.LayoutParams(dp(13), dp(13)));
-
-            TextView tv = UiWidgets.text(this, d.name, 11.5f, theme.INK, false);
+            TextView tv = UiWidgets.text(this, d.name, 11.5f, theme.INK, true);
             tv.setSingleLine(true);
-            tv.setMaxWidth(dp(160));
+            tv.setMaxWidth(dp(145));
             tv.setEllipsize(TextUtils.TruncateAt.MIDDLE);
-            LinearLayout.LayoutParams tLp = new LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
-            tLp.leftMargin = dp(5);
-            tLp.rightMargin = dp(4);
-            chip.addView(tv, tLp);
+            metaCol.addView(tv);
+
+            String subText = d.isQuote ? "Quoted snippet"
+                : (uploading ? (d.progressPct > 0 ? ("Uploading " + d.progressPct + "%") : "Uploading\u2026")
+                : (failed ? "Failed \u00b7 Tap to retry"
+                : (d.sizeBytes > 0 ? Models.formatBytesCompact(d.sizeBytes) : "Attached")));
+            TextView subTv = UiWidgets.text(this, subText, 9.5f,
+                failed ? theme.RED : (uploading ? theme.BLUE_TEXT : theme.FAINT), failed || uploading);
+            subTv.setTag("sub");
+            subTv.setSingleLine(true);
+            metaCol.addView(subTv);
+
+            chipWrap.setOnClickListener(v -> {
+                haptics.tick(v);
+                if (failed) {
+                    retryAttachmentDraft(d);
+                } else if (!uploading && !d.isQuote && !d.path.isEmpty()) {
+                    String previewConv = (openConvId != null && !openConvId.isEmpty()) ? openConvId : "_mobile_uploads";
+                    sheets.showFilePreviewSheet(previewConv, d.path, d.name);
+                }
+            });
 
             ImageView rm = new ImageView(this);
             rm.setImageDrawable(new AgIcons("close", theme.FAINT).size(dp(12)));
-            rm.setPadding(dp(3), dp(2), dp(3), dp(2));
+            rm.setPadding(dp(4), dp(4), dp(4), dp(4));
             rm.setOnClickListener(v -> {
                 haptics.tick(v);
-                draftAttachments.remove(idx);
-                renderAttachmentStrip();
+                if (idx >= 0 && idx < draftAttachments.size()) {
+                    Models.AttachmentDraft removed = draftAttachments.remove(idx);
+                    if (!removed.id.isEmpty()) attachThumbs.remove(removed.id);
+                    renderAttachmentStrip();
+                }
             });
             chip.addView(rm);
-            col.addView(chip);
+
+            if (uploading) {
+                FrameLayout barTrack = new FrameLayout(this);
+                barTrack.setBackgroundColor(Theme.withAlpha(theme.BLUE, 35));
+                LinearLayout.LayoutParams btLp = new LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT, dp(2));
+                chipWrap.addView(barTrack, btLp);
+
+                View barFill = new View(this);
+                barFill.setTag("bar");
+                barFill.setBackgroundColor(theme.BLUE);
+                barTrack.addView(barFill, new FrameLayout.LayoutParams(
+                    Math.max(dp(12), dp((int) (1.2f * Math.max(10, d.progressPct)))),
+                    ViewGroup.LayoutParams.MATCH_PARENT));
+            }
+            col.addView(chipWrap);
         }
         if (parentSnap != null) {
             FlipAnimator.play(parentScreen, parentSnap, FlipAnimator.layoutConfig(8f, dens));
@@ -4025,18 +4275,65 @@ public class MainActivity extends Activity implements SheetsController.Host {
     }
 
     private void launchFilePicker() {
+        launchFilePickerForTarget(null, "", null);
+    }
+
+    private void launchFilePickerForTarget(String convId, String workspaceDir, Runnable onComplete) {
         try {
+            pendingUploadConvId = convId;
+            pendingUploadWorkspace = workspaceDir != null ? workspaceDir : "";
+            pendingUploadCallback = onComplete;
             Intent i = new Intent(Intent.ACTION_OPEN_DOCUMENT);
             i.addCategory(Intent.CATEGORY_OPENABLE);
             i.setType("*/*");
-            i.putExtra(Intent.EXTRA_MIME_TYPES, new String[]{"image/*", "video/*", "audio/*", "application/pdf", "text/*"});
+            i.putExtra(Intent.EXTRA_ALLOW_MULTIPLE, true);
             startActivityForResult(i, REQ_ATTACH_FILE);
         } catch (Exception e) {
+            pendingUploadCallback = null;
             toast("Cannot open file picker");
         }
     }
 
+    private long queryUriSize(Uri uri) {
+        try (Cursor cur = getContentResolver().query(uri, new String[]{OpenableColumns.SIZE}, null, null, null)) {
+            if (cur != null && cur.moveToFirst()) {
+                int idx = cur.getColumnIndex(OpenableColumns.SIZE);
+                if (idx >= 0 && !cur.isNull(idx)) return cur.getLong(idx);
+            }
+        } catch (Exception ignored) {}
+        try (AssetFileDescriptor afd = getContentResolver().openAssetFileDescriptor(uri, "r")) {
+            if (afd != null && afd.getLength() >= 0) return afd.getLength();
+        } catch (Exception ignored) {}
+        return -1L;
+    }
+
+    private Bitmap decodeLocalThumb(Uri uri) {
+        try {
+            BitmapFactory.Options bounds = new BitmapFactory.Options();
+            bounds.inJustDecodeBounds = true;
+            try (InputStream is = getContentResolver().openInputStream(uri)) {
+                if (is != null) BitmapFactory.decodeStream(is, null, bounds);
+            }
+            if (bounds.outWidth <= 0 || bounds.outHeight <= 0) return null;
+            int sample = 1;
+            while ((bounds.outWidth / sample) > 160 || (bounds.outHeight / sample) > 160) sample *= 2;
+            BitmapFactory.Options opts = new BitmapFactory.Options();
+            opts.inSampleSize = sample;
+            try (InputStream is = getContentResolver().openInputStream(uri)) {
+                return is != null ? BitmapFactory.decodeStream(is, null, opts) : null;
+            }
+        } catch (Exception ignored) {
+            return null;
+        }
+    }
+
     private void handlePickedAttachmentUri(final Uri uri) {
+        handlePickedAttachmentUri(uri, null, "", true, null);
+    }
+
+    private void handlePickedAttachmentUri(final Uri uri, final String targetConvOverride,
+                                           final String workspaceOverride, final boolean intoComposer,
+                                           final Runnable onDone) {
         String name = "attachment.bin";
         try (Cursor cur = getContentResolver().query(uri, null, null, null, null)) {
             if (cur != null && cur.moveToFirst()) {
@@ -4047,40 +4344,143 @@ public class MainActivity extends Activity implements SheetsController.Host {
                 }
             }
         } catch (Exception ignored) {}
+        final long knownSize = queryUriSize(uri);
+        if (knownSize > MAX_UPLOAD_BYTES) {
+            toast(name + " exceeds 48 MB upload limit");
+            if (onDone != null) main.post(onDone);
+            return;
+        }
         final String fileName = name;
-        final String mime = getContentResolver().getType(uri) != null
-            ? getContentResolver().getType(uri) : "application/octet-stream";
+        String detMime = getContentResolver().getType(uri);
+        final String mime = (detMime != null && !detMime.isEmpty()) ? detMime : "application/octet-stream";
+        final String convForUpload = (targetConvOverride != null)
+            ? targetConvOverride
+            : ((inChatScreen && openConvId != null && !"new".equals(composerTarget)) ? openConvId : null);
+
+        final Models.AttachmentDraft draft = new Models.AttachmentDraft();
+        draft.id = UUID.randomUUID().toString();
+        draft.name = fileName;
+        draft.mimeType = mime;
+        draft.sizeBytes = Math.max(0L, knownSize);
+        draft.localUri = uri.toString();
+        draft.status = "uploading";
+        draft.progressPct = 4;
+
+        if (intoComposer) {
+            draftAttachments.add(draft);
+            if (!inChatScreen && homeScreen != null && homeInput != null) {
+                homeInput.requestFocus();
+            }
+            renderAttachmentStrip();
+        } else {
+            toast("Uploading " + fileName + "\u2026");
+        }
+
+        if (mime.startsWith("image/")) {
+            netExec.execute(() -> {
+                Bitmap thumb = decodeLocalThumb(uri);
+                if (thumb != null) {
+                    main.post(() -> {
+                        if (!destroyed && draftAttachments.contains(draft)) {
+                            attachThumbs.put(draft.id, thumb);
+                            renderAttachmentStrip();
+                        }
+                    });
+                }
+            });
+        }
+
+        uploadDraftWorker(draft, uri, convForUpload, workspaceOverride, intoComposer, onDone);
+    }
+
+    private void retryAttachmentDraft(final Models.AttachmentDraft draft) {
+        if (draft == null || draft.localUri == null || draft.localUri.isEmpty()) return;
+        draft.status = "uploading";
+        draft.progressPct = 4;
+        draft.error = "";
+        renderAttachmentStrip();
         final String convForUpload = (inChatScreen && openConvId != null && !"new".equals(composerTarget))
             ? openConvId : null;
+        uploadDraftWorker(draft, Uri.parse(draft.localUri), convForUpload, "", true, null);
+    }
 
-        toast("Uploading " + fileName + "\u2026");
+    private void uploadDraftWorker(final Models.AttachmentDraft draft, final Uri uri, final String convForUpload,
+                                   final String workspaceOverride, final boolean intoComposer, final Runnable onDone) {
+        final long knownSize = draft.sizeBytes > 0 ? draft.sizeBytes : queryUriSize(uri);
         netExec.execute(() -> {
-            try (InputStream is = getContentResolver().openInputStream(uri);
-                 ByteArrayOutputStream bos = new ByteArrayOutputStream()) {
-                if (is == null) throw new Exception("Cannot read file");
-                byte[] buf = new byte[16384];
-                int n;
-                int total = 0;
-                while ((n = is.read(buf)) != -1) {
-                    total += n;
-                    if (total > MAX_UPLOAD_BYTES) throw new Exception("File exceeds 24 MB limit");
-                    bos.write(buf, 0, n);
-                }
-                final Models.AttachmentDraft draft = api.uploadAttachment(convForUpload, fileName, mime, bos.toByteArray());
+            try {
+                final Models.AttachmentDraft uploaded = api.uploadAttachmentStream(
+                    convForUpload,
+                    draft.name,
+                    draft.mimeType,
+                    workspaceOverride,
+                    knownSize,
+                    () -> getContentResolver().openInputStream(uri),
+                    (sent, total) -> {
+                        int pct = total > 0 ? (int) Math.min(99L, (sent * 100L) / total) : 50;
+                        main.post(() -> {
+                            if (destroyed || !intoComposer) return;
+                            draft.progressPct = Math.max(5, pct);
+                            updateDraftProgressVisuals(draft.id);
+                        });
+                    }
+                );
                 main.post(() -> {
                     if (destroyed) return;
-                    draftAttachments.add(draft);
-                    if (!inChatScreen && homeScreen != null && homeInput != null) {
-                        homeInput.requestFocus();
+                    draft.name = uploaded.name;
+                    draft.path = uploaded.path;
+                    draft.mimeType = uploaded.mimeType;
+                    draft.sizeBytes = uploaded.sizeBytes;
+                    draft.urlPath = uploaded.urlPath;
+                    draft.thumbUrlPath = uploaded.thumbUrlPath;
+                    draft.status = "ready";
+                    draft.progressPct = 100;
+                    draft.error = "";
+                    if (intoComposer) {
+                        renderAttachmentStrip();
+                        maybeFlushPendingAutoSend();
+                    } else {
+                        toast("Uploaded " + uploaded.name);
                     }
-                    renderAttachmentStrip();
                     haptics.confirm(rootFrame);
-                    toast("Attached " + draft.name);
+                    if (onDone != null) onDone.run();
                 });
             } catch (Exception e) {
-                main.post(() -> toast("Upload failed: " + e.getMessage()));
+                main.post(() -> {
+                    if (destroyed) return;
+                    draft.status = "failed";
+                    draft.error = e.getMessage() != null ? e.getMessage() : "Upload failed";
+                    if (intoComposer) {
+                        pendingAutoSend = null;
+                        renderAttachmentStrip();
+                    }
+                    toast("Upload failed: " + draft.name);
+                    if (onDone != null) onDone.run();
+                });
             }
         });
+    }
+
+    private boolean hasUploadingAttachments() {
+        for (Models.AttachmentDraft d : draftAttachments) {
+            if ("uploading".equals(d.status)) return true;
+        }
+        return false;
+    }
+
+    private boolean hasFailedAttachments() {
+        for (Models.AttachmentDraft d : draftAttachments) {
+            if ("failed".equals(d.status)) return true;
+        }
+        return false;
+    }
+
+    private void maybeFlushPendingAutoSend() {
+        if (pendingAutoSend != null && !hasUploadingAttachments()) {
+            Runnable r = pendingAutoSend;
+            pendingAutoSend = null;
+            if (!hasFailedAttachments()) r.run();
+        }
     }
 
     // --------------------------------------------------------- NETWORK CALLS ----
@@ -4114,6 +4514,16 @@ public class MainActivity extends Activity implements SheetsController.Host {
             sheets.showBtwSheet(null, q);
             return;
         }
+        if (hasFailedAttachments()) {
+            haptics.dismiss(homeSendBtn);
+            toast("Tap failed upload to retry or remove it");
+            return;
+        }
+        if (hasUploadingAttachments()) {
+            pendingAutoSend = this::submitHomeQuickComposer;
+            toast("Waiting for upload to finish\u2026");
+            return;
+        }
         final String prompt = composeFinalPrompt(raw.isEmpty() ? "Inspect attached file(s)." : raw, draftAttachments);
         final List<Models.AttachmentDraft> atts = new ArrayList<>(draftAttachments);
         final String prov = selectedProvider;
@@ -4136,6 +4546,7 @@ public class MainActivity extends Activity implements SheetsController.Host {
                     sendingPrompt = false;
                     homeInput.setText("");
                     draftAttachments.clear();
+                    attachThumbs.clear();
                     renderAttachmentStrip();
                     updateHomeSendVisual();
                     haptics.connected(rootFrame);
@@ -4184,8 +4595,7 @@ public class MainActivity extends Activity implements SheetsController.Host {
             chatInput.setText("");
             if (autocompleteBox != null) autocompleteBox.setVisibility(View.GONE);
             hideKeyboard(chatInput);
-            if (openConvId != null) sheets.showFilesBrowserSheet(openConvId);
-            else toast("Open a conversation first");
+            sheets.showFilesBrowserSheet(openConvId != null ? openConvId : "_workspace");
             return;
         }
         if (raw.equals("/model")) {
@@ -4265,6 +4675,16 @@ public class MainActivity extends Activity implements SheetsController.Host {
             explicitSteer = true;
         }
 
+        if (hasFailedAttachments()) {
+            haptics.dismiss(composerSendBtn);
+            toast("Tap failed upload to retry or remove it");
+            return;
+        }
+        if (hasUploadingAttachments()) {
+            pendingAutoSend = this::submitComposer;
+            toast("Waiting for upload to finish\u2026");
+            return;
+        }
         final String prompt = composeFinalPrompt(cleanRaw.isEmpty() ? "Inspect attached file(s)." : cleanRaw, draftAttachments);
         final List<Models.AttachmentDraft> atts = new ArrayList<>(draftAttachments);
         haptics.confirm(composerSendBtn);
@@ -4309,6 +4729,7 @@ public class MainActivity extends Activity implements SheetsController.Host {
                     draftTexts.remove(currentDraftKey());
                     if (chatInput != null) chatInput.setText("");
                     draftAttachments.clear();
+                    attachThumbs.clear();
                     renderAttachmentStrip();
                     updateComposerSendVisual();
                     haptics.connected(rootFrame);
@@ -4401,6 +4822,10 @@ public class MainActivity extends Activity implements SheetsController.Host {
     }
 
     private void fetchConversations(boolean forceToastIgnored) {
+        if (!listFetchInFlight.compareAndSet(false, true)) {
+            listFetchQueued = true;
+            return;
+        }
         loadingList = true;
         transcriptExec.execute(() -> {
             try {
@@ -4414,6 +4839,7 @@ public class MainActivity extends Activity implements SheetsController.Host {
                 final List<Models.ConversationItem> arch = "archived".equals(listFilter)
                     ? api.listConversations(true) : archivedConversations;
                 main.post(() -> {
+                    listFetchInFlight.set(false);
                     if (destroyed) return;
                     hasCompletedAnyFetch = true;
                     loadingList = false;
@@ -4446,15 +4872,24 @@ public class MainActivity extends Activity implements SheetsController.Host {
                     updateFilterStrip();
                     renderHomeList();
                     schedulePrewarmTopChats();
+                    if (listFetchQueued) {
+                        listFetchQueued = false;
+                        fetchConversations(false);
+                    }
                 });
             } catch (Exception e) {
                 main.post(() -> {
+                    listFetchInFlight.set(false);
                     if (destroyed) return;
                     hasCompletedAnyFetch = true;
                     loadingList = false;
                     listError = e.getMessage() != null ? e.getMessage() : "Connection failed";
                     updateHomeConnState();
                     renderHomeList();
+                    if (listFetchQueued) {
+                        listFetchQueued = false;
+                        fetchConversations(false);
+                    }
                 });
             }
         });
@@ -4484,11 +4919,25 @@ public class MainActivity extends Activity implements SheetsController.Host {
 
     private void fetchTranscript(final String convId, final boolean scrollOnInitial) {
         final long reqGen = openConvGen;
+        if (!transcriptFetchInFlight.compareAndSet(false, true)) {
+            transcriptFetchQueuedId = convId;
+            if (scrollOnInitial) transcriptScrollQueued = true;
+            return;
+        }
         transcriptExec.execute(() -> {
             try {
                 final Models.TranscriptPayload payload = api.getTranscript(convId, -1);
                 main.post(() -> {
-                    if (destroyed || reqGen != openConvGen || !convId.equals(openConvId)) return;
+                    transcriptFetchInFlight.set(false);
+                    if (destroyed || reqGen != openConvGen || !convId.equals(openConvId)) {
+                        String qId = transcriptFetchQueuedId;
+                        boolean qScroll = transcriptScrollQueued;
+                        transcriptFetchQueuedId = null;
+                        transcriptScrollQueued = false;
+                        if (qId != null && qId.equals(openConvId)) fetchTranscript(qId, qScroll);
+                        return;
+                    }
+                    listError = "";
                     final boolean sameCachedObj = (payload == activeTranscript);
                     if (!sameCachedObj && !olderPrefixItems.isEmpty()) {
                         List<Models.TimelineItem> combined = new ArrayList<>(olderPrefixItems.size() + payload.items.size());
@@ -4528,14 +4977,34 @@ public class MainActivity extends Activity implements SheetsController.Host {
                         refreshLiveStatusUi(payload.conversation, payload);
                         renderBottomLiveAndQueue(payload.conversation, payload);
                     }
+                    String qId = transcriptFetchQueuedId;
+                    boolean qScroll = transcriptScrollQueued;
+                    transcriptFetchQueuedId = null;
+                    transcriptScrollQueued = false;
+                    if (qId != null && qId.equals(openConvId)) {
+                        fetchTranscript(qId, qScroll);
+                    }
                 });
             } catch (Exception e) {
                 main.post(() -> {
-                    if (destroyed || reqGen != openConvGen || !convId.equals(openConvId)) return;
+                    transcriptFetchInFlight.set(false);
+                    if (destroyed || reqGen != openConvGen || !convId.equals(openConvId)) {
+                        transcriptFetchQueuedId = null;
+                        transcriptScrollQueued = false;
+                        return;
+                    }
+                    updateHomeConnState();
                     if (scrollOnInitial && chatStreamCol != null) {
                         chatStreamCol.removeAllViews();
                         chatStreamCol.addView(UiWidgets.text(MainActivity.this,
                             "Failed to load conversation: " + e.getMessage(), 13.5f, theme.RED, false));
+                    }
+                    String qId = transcriptFetchQueuedId;
+                    boolean qScroll = transcriptScrollQueued;
+                    transcriptFetchQueuedId = null;
+                    transcriptScrollQueued = false;
+                    if (qId != null && qId.equals(openConvId)) {
+                        fetchTranscript(qId, qScroll);
                     }
                 });
             }
@@ -5409,12 +5878,86 @@ public class MainActivity extends Activity implements SheetsController.Host {
 
     @Override
     public void loadFilesListing(final String convId, final String query, final SheetsController.FilesListingCallback cb) {
+        loadFilesListing(convId, query, "", "", "all", cb);
+    }
+
+    @Override
+    public void loadFilesListing(final String convId, final String query, final String cwd,
+                                 final String dir, final String scope, final SheetsController.FilesListingCallback cb) {
         netExec.execute(() -> {
             try {
-                final ApiClient.FilesListing listing = api.listFiles(convId, query);
+                final String effCwd = (cwd != null && !cwd.isEmpty()) ? cwd : selectedWorkspace;
+                final ApiClient.FilesListing listing = api.listFiles(convId, query, effCwd, dir, scope);
                 main.post(() -> { if (!destroyed) cb.onLoaded(listing, null); });
             } catch (Exception e) {
                 main.post(() -> { if (!destroyed) cb.onLoaded(null, e.getMessage()); });
+            }
+        });
+    }
+
+    @Override
+    public void onAttachFileEntry(String convId, Models.FileEntry fe) {
+        if (fe == null || fe.path == null || fe.path.isEmpty()) return;
+        for (Models.AttachmentDraft ex : draftAttachments) {
+            if (!ex.isQuote && fe.path.equals(ex.path)) {
+                toast("Already attached");
+                return;
+            }
+        }
+        Models.AttachmentDraft d = new Models.AttachmentDraft();
+        d.id = UUID.randomUUID().toString();
+        d.name = fe.name != null && !fe.name.isEmpty() ? fe.name : fe.relPath;
+        d.path = fe.path;
+        d.mimeType = fe.mimeType != null ? fe.mimeType : "";
+        d.sizeBytes = fe.sizeBytes;
+        d.urlPath = fe.urlPath != null ? fe.urlPath : "";
+        d.thumbUrlPath = fe.thumbUrlPath != null ? fe.thumbUrlPath : "";
+        d.status = "ready";
+        d.progressPct = 100;
+        d.isQuote = false;
+        draftAttachments.add(d);
+        if (inChatScreen && openConvId != null && "new".equals(composerTarget)) {
+            setComposerTarget("reply");
+        }
+        renderAttachmentStrip();
+        haptics.confirm(rootFrame);
+        toast("Attached " + d.name);
+        if ("image".equals(fe.kind) && !d.thumbUrlPath.isEmpty()) {
+            final String draftId = d.id;
+            netExec.execute(() -> {
+                try {
+                    Bitmap bmp = api.fetchBitmap(d.thumbUrlPath, 128);
+                    if (bmp != null) {
+                        main.post(() -> {
+                            if (!destroyed && draftAttachments.contains(d)) {
+                                attachThumbs.put(draftId, bmp);
+                                renderAttachmentStrip();
+                            }
+                        });
+                    }
+                } catch (Exception ignored) {}
+            });
+        }
+    }
+
+    @Override
+    public void onUploadFilesRequested(String convId, String workspaceDir, Runnable onComplete) {
+        launchFilePickerForTarget(convId, workspaceDir, onComplete);
+    }
+
+    @Override
+    public void onDeleteUploadedFile(final String convId, final String filePath, final Runnable onDeleted) {
+        netExec.execute(() -> {
+            try {
+                api.deleteUploadedFile(convId, filePath);
+                main.post(() -> {
+                    if (destroyed) return;
+                    haptics.tick(rootFrame);
+                    toast("Deleted uploaded file");
+                    if (onDeleted != null) onDeleted.run();
+                });
+            } catch (Exception e) {
+                main.post(() -> toast("Delete failed: " + e.getMessage()));
             }
         });
     }
@@ -5643,7 +6186,12 @@ public class MainActivity extends Activity implements SheetsController.Host {
         toast(v ? "Background monitor enabled" : "Background monitor disabled");
     }
 
+    private final Runnable sseReconnectRunnable = () -> {
+        if (!destroyed && resumed) startSseStream();
+    };
+
     private void startSseStream() {
+        main.removeCallbacks(sseReconnectRunnable);
         stopSseStream();
         if (destroyed || !resumed) return;
         final String filterConv = inChatScreen && openConvId != null ? openConvId : "";
@@ -5653,6 +6201,12 @@ public class MainActivity extends Activity implements SheetsController.Host {
                 if (destroyed || !resumed) return;
                 main.post(() -> {
                     if (destroyed || !resumed) return;
+                    if (!listError.isEmpty()) {
+                        listError = "";
+                        updateHomeConnState();
+                    } else if ("connected".equals(eventType)) {
+                        updateHomeConnState();
+                    }
                     flushPendingOfflineDrafts();
                     String evConv = data != null ? data.optString("convId", "") : "";
                     if ("commands_changed".equals(eventType) && openConvId != null
@@ -5676,9 +6230,8 @@ public class MainActivity extends Activity implements SheetsController.Host {
             @Override
             public void onDisconnected(Exception error) {
                 if (destroyed || !resumed) return;
-                main.postDelayed(() -> {
-                    if (!destroyed && resumed) startSseStream();
-                }, 4000L);
+                main.removeCallbacks(sseReconnectRunnable);
+                main.postDelayed(sseReconnectRunnable, 4000L);
             }
         });
     }

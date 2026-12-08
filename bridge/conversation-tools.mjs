@@ -110,7 +110,7 @@ export function parseTaskLogTail(convDir, taskId, { offset = -1, maxBytes = 6553
 /**
  * Lightweight SSE hub with per-convId filtering, periodic heartbeats, and burst coalescing.
  */
-export function buildSseHub({ heartbeatMs = 20000, coalesceMs = 200 } = {}) {
+export function buildSseHub({ heartbeatMs = 12000, coalesceMs = 200 } = {}) {
   const clients = new Set();
   const pendingEmit = new Map();
 
@@ -119,6 +119,15 @@ export function buildSseHub({ heartbeatMs = 20000, coalesceMs = 200 } = {}) {
   }
 
   function addClient(req, res, convIdFilter = "") {
+    if (req?.socket && typeof req.socket.setKeepAlive === "function") {
+      try { req.socket.setKeepAlive(true, 10000); } catch {}
+    }
+    if (req?.socket && typeof req.socket.setNoDelay === "function") {
+      try { req.socket.setNoDelay(true); } catch {}
+    }
+    if (typeof res.setTimeout === "function") {
+      try { res.setTimeout(0); } catch {}
+    }
     res.writeHead(200, {
       "Content-Type": "text/event-stream; charset=utf-8",
       "Cache-Control": "no-store, no-transform",
