@@ -822,24 +822,52 @@ final class ApiClient {
         return out;
     }
 
-    void resolvePermission(String convId, String requestId, String optionId, boolean cancelled) throws Exception {
-        resolvePermission(convId, requestId, optionId, cancelled, null);
+    Models.PermissionResult resolvePermission(String convId, String requestId, String optionId, boolean cancelled) throws Exception {
+        return resolvePermission(convId, requestId, optionId, cancelled, null, false, "");
     }
 
-    void resolvePermission(String convId, String requestId, String optionId, boolean cancelled, Map<String, String> answers) throws Exception {
+    Models.PermissionResult resolvePermission(String convId, String requestId, String optionId, boolean cancelled, Map<String, List<String>> answers) throws Exception {
+        return resolvePermission(convId, requestId, optionId, cancelled, answers, false, "");
+    }
+
+    Models.PermissionResult resolvePermission(String convId, String requestId, String optionId, boolean cancelled,
+                                              Map<String, List<String>> answers, boolean fallbackToMessage, String formattedAnswer) throws Exception {
         JSONObject body = new JSONObject();
-        body.put("requestId", requestId);
+        if (requestId != null && !requestId.isEmpty()) body.put("requestId", requestId);
         if (optionId != null && !optionId.isEmpty()) body.put("optionId", optionId);
         body.put("cancelled", cancelled);
+        if (fallbackToMessage) body.put("fallbackToMessage", true);
+        if (formattedAnswer != null && !formattedAnswer.isEmpty()) body.put("formattedAnswer", formattedAnswer);
         if (answers != null && !answers.isEmpty()) {
             JSONObject aObj = new JSONObject();
-            for (Map.Entry<String, String> e : answers.entrySet()) {
-                aObj.put(e.getKey(), e.getValue());
+            for (Map.Entry<String, List<String>> e : answers.entrySet()) {
+                List<String> vals = e.getValue();
+                if (vals == null || vals.isEmpty()) continue;
+                if (vals.size() == 1) {
+                    aObj.put(e.getKey(), vals.get(0));
+                } else {
+                    JSONArray arr = new JSONArray();
+                    for (String v : vals) arr.put(v);
+                    aObj.put(e.getKey(), arr);
+                }
             }
             body.put("answers", aObj);
         }
         String path = "/api/conversations/" + URLEncoder.encode(convId, "UTF-8") + "/permission";
-        requestApi(path, "POST", body, 15000);
+        JSONObject res = requestApi(path, "POST", body, 25000);
+        transcriptEtags.remove(convId);
+        synchronized (transcriptCache) {
+            transcriptCache.evictAll();
+        }
+        listEtags.clear();
+        Models.PermissionResult pr = new Models.PermissionResult();
+        if (res != null) {
+            pr.ok = res.optBoolean("ok", true);
+            pr.resolvedPopup = res.optBoolean("resolvedPopup", true);
+            pr.queuedMessage = res.optBoolean("queuedMessage", false);
+            pr.notice = res.optString("notice", "");
+        }
+        return pr;
     }
 
     Models.ConversationItem sendFollowup(String convId, String prompt, String model) throws Exception {

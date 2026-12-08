@@ -10,7 +10,7 @@ import { promisify } from "node:util";
 import { claudeModels, createProviderModelService } from "../provider-models.mjs";
 import { antigravityUsage, claudeUsage, readUsageCapture, writeUsageCapture } from "../provider-usage.mjs";
 import { CodexManager, codexConvId, isValidCodexModelId, sanitizeCodexModel } from "../codex-manager.mjs";
-import { isValidClaudeCodeModelId, sanitizeClaudeCodeModel } from "../claude-manager.mjs";
+import { ClaudeManager, claudeConvId, isValidClaudeCodeModelId, sanitizeClaudeCodeModel } from "../claude-manager.mjs";
 import { aggregateAllProvidersUsage, parseClaudeSessionEvents, parseCodexSessionEvents } from "../usage-aggregator.mjs";
 import { ClaudeImagePool, claudeRichItems, detectClaudeExternalActivity, safeMarkdown } from "../claude-rich-history.mjs";
 import { ProviderAnnotations } from "../provider-annotations.mjs";
@@ -637,4 +637,69 @@ test("detectClaudeExternalActivity preserves long-running open tool renders beyo
   ];
   const staleThinking = detectClaudeExternalActivity(idleNoToolEntries, twoMinAgo, now);
   assert.equal(staleThinking.working, false);
+});
+
+test("CodexManager and ClaudeManager handle question permissions, arrays, events, and 409/404 errors", async () => {
+  const dir = await fs.mkdtemp(path.join(os.tmpdir(), "cybr-qperm-"));
+  try {
+    const sent = [];
+    const codex = new CodexManager({ exe: process.execPath });
+    codex.sendRaw = (msg) => sent.push(msg);
+    const rawC = "thr_q_test";
+    const convC = codexConvId(rawC);
+    const liveC = codex.ensureLiveSession(rawC);
+    liveC.running = true;
+    codex.handleServerRequest({
+      id: 77,
+      method: "item/tool/requestUserInput",
+      params: {
+        threadId: rawC,
+        turnId: "t1",
+        itemId: "i1",
+        questions: [{
+          id: "targets",
+          header: "Targets",
+          question: "Select targets",
+          isMultiSelect: true,
+          isOther: true,
+          options: [{ label: "Android", description: "Mobile APK" }, { label: "Bridge", description: "Node daemon" }],
+        }],
+      },
+    });
+    assert.equal(liveC.pendingPermissions.get("77").questions[0].isMultiSelect, true);
+    const cMeta = codex.serializeConversation({ id: rawC, title: "Q test", status: { type: "active", activeFlags: [] } });
+    assert.equal(cMeta.telemetry.derivedState, "waiting_question");
+    const cOut = codex.resolvePermission(convC, "77", { answers: { targets: ["Android", "Bridge"] } });
+    assert.equal(cOut.ok, true);
+    assert.equal(cOut.resolvedPopup, true);
+    assert.deepEqual(sent[0].result, { answers: { targets: { answers: ["Android", "Bridge"] } } });
+    assert.throws(() => codex.resolvePermission(convC, "77", {}), (err) => err.statusCode === 409);
+    assert.throws(() => codex.resolvePermission("provider:native:codex:missing", "77", {}), (err) => err.statusCode === 404);
+
+    const claudeEvents = [];
+    const claude = new ClaudeManager({ executable: process.execPath, onEvent: (e) => claudeEvents.push(e) });
+    const rawCl = "cl_q_test";
+    const convCl = claudeConvId(rawCl);
+    const liveCl = claude.ensureLiveSession(rawCl);
+    const decisionPromise = new Promise((resolve) => {
+      liveCl.pendingPermissions.set("tu_1", {
+        requestId: "tu_1",
+        kind: "question",
+        toolName: "AskUserQuestion",
+        input: { questions: [{ question: "Mode?", header: "Mode", multiSelect: false, options: [{ label: "Fast", description: "Quick" }] }] },
+        toolUseID: "tu_1",
+        resolve,
+      });
+    });
+    const clOut = claude.resolvePermission(convCl, "tu_1", { answers: { "Mode?": ["Fast"] } });
+    assert.equal(clOut.ok, true);
+    assert.equal(clOut.resolvedPopup, true);
+    const decision = await decisionPromise;
+    assert.equal(decision.behavior, "allow");
+    assert.deepEqual(decision.updatedInput.answers, { "Mode?": "Fast" });
+    assert.ok(claudeEvents.some((e) => e.type === "transcript_dirty" && e.convId === convCl));
+    assert.throws(() => claude.resolvePermission(convCl, "tu_1", {}), (err) => err.statusCode === 409);
+  } finally {
+    await fs.rm(dir, { recursive: true, force: true });
+  }
 });

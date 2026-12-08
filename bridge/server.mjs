@@ -23,6 +23,7 @@ import { createChatFeedCache } from "./chat-feed-cache.mjs";
 import { createLocalGeminiFeed } from "./local-antigravity-feed.mjs";
 import { createFeedCoordinator, enrichDesktopConversations } from "./feed-progress.mjs";
 import {
+  buildCascadeAskQuestionPayload,
   buildGeminiModelCandidates,
   buildModelPlaceholderMap,
   isLsConnectionError,
@@ -248,7 +249,115 @@ async function dispatchMessageToConversation(id, {
   }
   const fullPrompt = "[MOBILE_USER] " + promptText + formatAttachmentsPrompt(attachments);
   const result = await runAgentApi(["send-message", id, fullPrompt]);
+  invalidateIdleGemCache(id);
+  transcriptCache.delete(id);
+  quickCache.delete(id);
+  desktopFeedPreviews.delete(id);
   return { ok: true, conversationId: id, result };
+}
+
+function formatQuestionReplyText(answers, formattedAnswer = "") {
+  const explicit = String(formattedAnswer || "").trim();
+  if (explicit) return explicit;
+  if (!answers || typeof answers !== "object") return "";
+  const entries = Object.entries(answers);
+  const lines = [];
+  for (const [k, v] of entries) {
+    const val = Array.isArray(v)
+      ? v.map((x) => String(x ?? "").trim()).filter(Boolean).join(", ")
+      : String(v ?? "").trim();
+    if (!val) continue;
+    lines.push(entries.length > 1 ? `${k}: ${val}` : val);
+  }
+  return lines.join("\n").trim();
+}
+
+async function resolveGeminiPermission(id, body = {}) {
+  const {
+    requestId = "",
+    cancelled = false,
+    answers = null,
+    fallbackToMessage = false,
+    formattedAnswer = "",
+  } = body || {};
+  const replyText = formatQuestionReplyText(answers, formattedAnswer);
+
+  let trajectoryId = "";
+  let waitingStep = null;
+  let stepIndex = null;
+  const reqIdxMatch = String(requestId || "").match(/^(?:askq:)?(\d+)$/);
+  if (reqIdxMatch) stepIndex = Number(reqIdxMatch[1]);
+
+  try {
+    const [trajRes, stepsRes] = await Promise.all([
+      postLsRpc("exa.language_server_pb.LanguageServerService/GetAllCascadeTrajectories", {}, { timeoutMs: 3500 }).catch(() => ({})),
+      postLsRpc("exa.language_server_pb.LanguageServerService/GetCascadeTrajectorySteps", { cascadeId: id }, { timeoutMs: 3500 }).catch(() => ({})),
+    ]);
+    const summary = trajRes?.trajectorySummaries?.[id] || null;
+    trajectoryId = String(summary?.trajectoryId || "");
+    const steps = Array.isArray(stepsRes?.steps) ? stepsRes.steps : [];
+    const waitingFromSummary = Array.isArray(summary?.waitingSteps) ? summary.waitingSteps.map((w) => w?.step).filter(Boolean) : [];
+    const candidates = [...waitingFromSummary, ...steps].filter(
+      (s) => s && (s.type === "CORTEX_STEP_TYPE_ASK_QUESTION" || s.requestedInteraction?.askQuestion || s.askQuestion),
+    );
+    waitingStep = candidates.find((s) => s.status === "CORTEX_STEP_STATUS_WAITING") || candidates[candidates.length - 1] || null;
+    if (waitingStep?.metadata?.sourceTrajectoryStepInfo) {
+      const info = waitingStep.metadata.sourceTrajectoryStepInfo;
+      trajectoryId = String(info.trajectoryId || trajectoryId);
+      if (Number.isFinite(Number(info.stepIndex))) stepIndex = Number(info.stepIndex);
+    }
+    if (waitingStep && stepIndex === null && steps.includes(waitingStep)) {
+      stepIndex = steps.indexOf(waitingStep);
+    }
+  } catch {}
+
+  if (waitingStep && Number.isFinite(stepIndex)) {
+    const reqBody = buildCascadeAskQuestionPayload({
+      cascadeId: id,
+      step: waitingStep,
+      trajectoryId,
+      stepIndex,
+      answers,
+      cancelled,
+    });
+    try {
+      await postLsRpc("exa.language_server_pb.LanguageServerService/HandleCascadeUserInteraction", reqBody, { timeoutMs: 5000 });
+      transcriptCache.delete(id);
+      quickCache.delete(id);
+      desktopFeedPreviews.delete(id);
+      return { ok: true, resolvedPopup: true };
+    } catch (lsErr) {
+      const msg = String(lsErr?.message || "LS interaction failed");
+      const canFallback = !cancelled && Boolean(fallbackToMessage) && Boolean(replyText);
+      if (!canFallback) {
+        throw Object.assign(
+          new Error(lsErr?.status === 403
+            ? "Desktop question popup must be answered on laptop (bridge LS token lacks UI permission)."
+            : msg),
+          { statusCode: lsErr?.status || 502 },
+        );
+      }
+      await runAgentApi(["send-message", id, `[MOBILE_USER] ${replyText}`]);
+      transcriptCache.delete(id);
+      quickCache.delete(id);
+      desktopFeedPreviews.delete(id);
+      return {
+        ok: true,
+        resolvedPopup: false,
+        queuedMessage: true,
+        notice: "Sent reply to chat, but desktop popup still requires clicking on laptop.",
+      };
+    }
+  }
+
+  if (!cancelled && fallbackToMessage && replyText) {
+    await runAgentApi(["send-message", id, `[MOBILE_USER] ${replyText}`]);
+    transcriptCache.delete(id);
+    quickCache.delete(id);
+    desktopFeedPreviews.delete(id);
+    return { ok: true, resolvedPopup: false, queuedMessage: true, notice: "Sent reply in conversation." };
+  }
+  throw Object.assign(new Error("No active question or approval request waiting in this conversation."), { statusCode: 409 });
 }
 
 async function isConversationReadyForQueue(id) {
@@ -1665,11 +1774,21 @@ const server = http.createServer(async (req, res) => {
       const id = decodeURIComponent(permMatch[1]);
       const body = await readJsonBody(req);
       const kind = getProviderKind(id);
-      const mgr = kind === "codex" ? (ensureConfiguredManager("codex"), codexManager)
-        : (kind === "claude" ? (ensureConfiguredManager("claude"), claudeManager) : acpManager);
-      const out = mgr.resolvePermission(id, body.requestId, body);
-      feedCoordinator.notifyListChanged(id, { extraEvents: ["transcript_dirty"] });
-      return sendJson(res, 200, out);
+      try {
+        let out;
+        if (kind === "gemini") {
+          out = await resolveGeminiPermission(id, body);
+        } else {
+          const mgr = kind === "codex" ? (ensureConfiguredManager("codex"), codexManager)
+            : (kind === "claude" ? (ensureConfiguredManager("claude"), claudeManager) : acpManager);
+          out = await mgr.resolvePermission(id, body.requestId, body);
+        }
+        invalidateIdleGemCache(id);
+        feedCoordinator.notifyListChanged(id, { extraEvents: ["transcript_dirty"] });
+        return sendJson(res, 200, out);
+      } catch (err) {
+        return sendJson(res, err?.statusCode || 500, { error: err?.message || "Failed to submit response" });
+      }
     }
 
     const btwMatch = pathname.match(/^\/api\/conversations\/([^/]+)\/btw$/);

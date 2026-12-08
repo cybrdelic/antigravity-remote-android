@@ -952,6 +952,7 @@ export class CodexManager {
           id: String(q.id || ""),
           header: String(q.header || ""),
           question: String(q.question || ""),
+          isMultiSelect: Boolean(q.isMultiSelect ?? q.multiSelect),
           isOther: Boolean(q.isOther),
           isSecret: Boolean(q.isSecret),
           options: Array.isArray(q.options)
@@ -1172,6 +1173,9 @@ export class CodexManager {
     const statusType = thread.status?.type || "";
     const flags = Array.isArray(thread.status?.activeFlags) ? thread.status.activeFlags : [];
     const hasPendingPerm = live ? live.pendingPermissions.size > 0 : false;
+    const hasPendingQuestion = live
+      ? Array.from(live.pendingPermissions.values()).some((p) => p.kind === "question")
+      : false;
     const ext = !live?.running ? this.externalStateByRawId.get(rawId) : null;
     const extWindowMs = ext?.openCallCount > 0 ? 900_000 : 45_000;
     const extFresh = Boolean(ext?.working && !live?.stoppedMidTurn && (Date.now() - (ext.checkedAt || 0)) < extWindowMs);
@@ -1184,12 +1188,12 @@ export class CodexManager {
     let derivedState = "idle";
     let statusLabel = "Ready";
     let statusDetail = "";
-    if (hasPendingPerm || flags.includes("waitingOnApproval")) {
-      derivedState = "waiting_permission";
-      statusLabel = "Approval needed";
-    } else if (flags.includes("waitingOnUserInput")) {
+    if (hasPendingQuestion || flags.includes("waitingOnUserInput")) {
       derivedState = "waiting_question";
       statusLabel = "Input requested";
+    } else if (hasPendingPerm || flags.includes("waitingOnApproval")) {
+      derivedState = "waiting_permission";
+      statusLabel = "Approval needed";
     } else if (isRunning) {
       derivedState = "running";
       statusLabel = "Working";
@@ -1339,7 +1343,7 @@ export class CodexManager {
     const liveExisting = this.liveByRawId.get(rawId);
     const metaExisting = this.metaByRawId.get(rawId);
     const tCacheKey = `${rawId}:${lim}:${cursor}`;
-    if (!liveExisting?.running && metaExisting?.path) {
+    if (!liveExisting?.running && !(liveExisting?.pendingPermissions?.size > 0) && metaExisting?.path) {
       const hit = this.transcriptCache.get(tCacheKey);
       if (hit && !hit.isWorking && hit.path === metaExisting.path) {
         try {
@@ -1566,7 +1570,7 @@ export class CodexManager {
       hasMoreOlder: Boolean(turnsResp?.nextCursor),
     };
     const cachePath = thread.path || metaExisting?.path || "";
-    if (!live?.running && !payloadOut.isWorking && cachePath) {
+    if (!live?.running && !(live?.pendingPermissions?.size > 0) && !payloadOut.isWorking && cachePath) {
       try {
         const st = fs.statSync(cachePath);
         if (this.transcriptCache.size >= 32) {
@@ -1748,12 +1752,17 @@ export class CodexManager {
   }
 
   resolvePermission(convId, requestId, { optionId = "", cancelled = false, answers = null } = {}) {
-    const rawId = this.rawByConvId.get(convId);
-    if (!rawId) throw new Error("Codex conversation not found");
+    let rawId = this.rawByConvId.get(convId) || (this.liveByRawId.has(convId) ? convId : "");
+    if (!rawId) {
+      for (const candidate of this.liveByRawId.values()) {
+        if (candidate?.convId === convId) { rawId = candidate.rawId; break; }
+      }
+    }
+    if (!rawId) throw Object.assign(new Error("Codex conversation not found"), { statusCode: 404 });
     const live = this.liveByRawId.get(rawId);
-    if (!live) throw new Error("Codex session has no active requests");
+    if (!live) throw Object.assign(new Error("Codex session has no active requests"), { statusCode: 409 });
     const rec = live.pendingPermissions.get(String(requestId));
-    if (!rec) throw new Error("Approval/input request already resolved or expired");
+    if (!rec) throw Object.assign(new Error("Approval/input request already resolved or expired"), { statusCode: 409 });
     live.pendingPermissions.delete(String(requestId));
     this.invalidateTranscript(rawId);
 
@@ -1762,7 +1771,7 @@ export class CodexManager {
       if (!cancelled && answers && typeof answers === "object") {
         for (const [qId, val] of Object.entries(answers)) {
           const list = Array.isArray(val) ? val.map(String) : [String(val ?? "")];
-          formatted[qId] = { answers: list.filter(Boolean) };
+          formatted[qId] = { answers: list.map((s) => s.trim()).filter(Boolean) };
         }
       }
       this.sendRaw({
@@ -1773,7 +1782,7 @@ export class CodexManager {
       live.currentFocus = cancelled ? "Input cancelled" : "Resuming after input…";
       live.updateTime = new Date().toISOString();
       this.#emitProgressEvents(live, true);
-      return { ok: true };
+      return { ok: true, resolvedPopup: true };
     }
 
     const decision = cancelled ? "decline" : (optionId || "accept");
@@ -1785,7 +1794,7 @@ export class CodexManager {
     live.currentFocus = cancelled ? "Permission denied" : "Resuming after approval…";
     live.updateTime = new Date().toISOString();
     this.#emitProgressEvents(live, true);
-    return { ok: true };
+    return { ok: true, resolvedPopup: true };
   }
 
   async renameThread(convId, name) {

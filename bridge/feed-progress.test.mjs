@@ -9,6 +9,7 @@ import { PassThrough } from "node:stream";
 import { createChatFeedCache } from "./chat-feed-cache.mjs";
 import { createFeedCoordinator, detectRunningDesktopBackgroundTasks, enrichDesktopConversations, getActiveTaskLogMtimeMs } from "./feed-progress.mjs";
 import {
+  buildCascadeAskQuestionPayload,
   buildGeminiModelCandidates,
   buildModelPlaceholderMap,
   normalizeDesktopConversation,
@@ -16,6 +17,7 @@ import {
   readLiveLsEnv,
   resolveAgentApiCommand,
 } from "./gemini-helpers.mjs";
+import { createDesktopTranscriptTools } from "./desktop-transcript.mjs";
 import { CodexManager, codexConvId, detectCodexExternalActivityFromFile } from "./codex-manager.mjs";
 import { ClaudeManager, claudeConvId } from "./claude-manager.mjs";
 
@@ -611,6 +613,100 @@ test("gemini-helpers resolve direct exe, reload updated ls-env, map placeholders
     });
     assert.equal(secondRead.rows.length, 4);
     assert.deepEqual(fullCalls[1], [3]);
+  } finally {
+    await fsp.rm(dir, { recursive: true, force: true });
+  }
+});
+
+test("buildCascadeAskQuestionPayload and desktop transcript preserve ask_question even when preceded by text", async () => {
+  const step = {
+    type: "CORTEX_STEP_TYPE_ASK_QUESTION",
+    status: "CORTEX_STEP_STATUS_WAITING",
+    metadata: {
+      sourceTrajectoryStepInfo: {
+        trajectoryId: "traj-1",
+        stepIndex: 33,
+      },
+    },
+    requestedInteraction: {
+      askQuestion: {
+        questions: [
+          {
+            question: "Which firearm archetype?",
+            isMultiSelect: false,
+            options: [
+              { id: "1", text: "(Recommended) Semi-auto tactical shotgun" },
+              { id: "2", text: "Precision chassis rifle" },
+            ],
+          },
+          {
+            question: "Extra notes?",
+            isMultiSelect: false,
+            options: [],
+          },
+        ],
+      },
+    },
+  };
+  const payload = buildCascadeAskQuestionPayload({
+    cascadeId: "be46c271",
+    step,
+    answers: {
+      "Which firearm archetype?": "Semi-auto tactical shotgun",
+      "Extra notes?": "FDE finish",
+    },
+    cancelled: false,
+  });
+  assert.equal(payload.cascadeId, "be46c271");
+  assert.equal(payload.interaction.trajectoryId, "traj-1");
+  assert.equal(payload.interaction.stepIndex, 33);
+  assert.equal(payload.interaction.askQuestion.cancelled, false);
+  assert.deepEqual(payload.interaction.askQuestion.responses[0].selectedOptionIds, ["1"]);
+  assert.equal(payload.interaction.askQuestion.responses[0].writeInResponse, "");
+  assert.equal(payload.interaction.askQuestion.responses[1].writeInResponse, "FDE finish");
+  assert.equal(payload.interaction.askQuestion.responses[1].skipped, false);
+
+  const dir = await fsp.mkdtemp(path.join(os.tmpdir(), "cybr-desk-q-"));
+  try {
+    const convDir = path.join(dir, "qconv");
+    const logsDir = path.join(convDir, ".system_generated", "logs");
+    await fsp.mkdir(logsDir, { recursive: true });
+    await fsp.writeFile(
+      path.join(logsDir, "transcript.jsonl"),
+      [
+        JSON.stringify({ step_index: 0, type: "USER_INPUT", content: "<USER_REQUEST>\nHelp\n</USER_REQUEST>" }),
+        JSON.stringify({
+          step_index: 1,
+          type: "PLANNER_RESPONSE",
+          content: "Here are a few options before we proceed:",
+          tool_calls: [{
+            name: "ask_question",
+            args: {
+              questions: [{
+                question: "Pick one?",
+                is_multi_select: false,
+                options: ["(Recommended) Shotgun", "Rifle"],
+              }],
+            },
+          }],
+        }),
+      ].join("\n") + "\n",
+      "utf8",
+    );
+    const tools = createDesktopTranscriptTools({
+      brainRoot: dir,
+      artifactCache: new Map(),
+      quickCache: new Map(),
+      transcriptCache: new Map(),
+      logParseCache: new Map(),
+    });
+    const quick = tools.parseTranscriptQuick("qconv", "RUN_STATE_RUNNING");
+    assert.equal(quick.derivedState, "waiting_input");
+    const full = tools.parseTranscriptFull("qconv", -1, "RUN_STATE_RUNNING");
+    assert.equal(full.derivedState, "waiting_input");
+    assert.equal(full.items.at(-1).text, "Here are a few options before we proceed:");
+    assert.equal(full.items.at(-1).activity.steps[0].kind, "question");
+    assert.equal(full.items.at(-1).activity.steps[0].status, "WAITING");
   } finally {
     await fsp.rm(dir, { recursive: true, force: true });
   }

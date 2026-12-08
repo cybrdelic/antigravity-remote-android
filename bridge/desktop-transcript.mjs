@@ -815,6 +815,7 @@ export function createDesktopTranscriptTools({
             }
           }
           let hasRealTool = false;
+          let hasQuestionTool = false;
           if (Array.isArray(row.tool_calls)) {
             for (const tc of row.tool_calls) {
               if (!tc || !tc.name) continue;
@@ -834,6 +835,8 @@ export function createDesktopTranscriptTools({
               lastToolDetail = formatToolPresentGerund(tc.name, tc.args);
               if (tc.name === "ask_question") {
                 lastHadQuestion = true;
+                lastQuestionAnswered = false;
+                hasQuestionTool = true;
                 const parsedQs = tc.args ? unquoteArg(tc.args.questions) : null;
                 if (Array.isArray(parsedQs) && parsedQs[0]?.question) questionSummary = String(parsedQs[0].question).slice(0, 88);
               }
@@ -851,10 +854,11 @@ export function createDesktopTranscriptTools({
           if (hasContent || contentTruncated) {
             pendingToolActivity = hasErrorOrCancel = false;
             stopReason = "";
-            hasCompletedTurn = true;
+            hasCompletedTurn = !hasQuestionTool;
             if (hasContent) result.lastReplySnippet = cleanMarkdownSnippet(row.content, 180);
           } else if (hasRealTool || hasThinking) {
             pendingToolActivity = true;
+            if (hasQuestionTool) hasCompletedTurn = false;
           }
         }
       }
@@ -1121,7 +1125,8 @@ export function createDesktopTranscriptTools({
             }
           }
           const activeBgTask = Boolean(taskId && i >= rows.length - 18 && !taskDoneMap.has(taskId) && isTaskLogRecentlyActive(convDir, taskId));
-          const turnClosed = !activeBgTask && (!isRunning || Boolean(contentText) || i < rows.length - 4);
+          const isQuestionCall = tc.name === "ask_question";
+          const turnClosed = !activeBgTask && (!isRunning || (!isQuestionCall && Boolean(contentText)) || i < rows.length - 4);
           lastToolDetail = formatToolPresentGerund(tc.name, tc.args);
           const toolItem = classifyToolCall(convId, tc.name, tc.args, resRow, turnClosed);
           if (taskId && (toolItem.status === "RUNNING" || toolItem.status === "DAEMON")) {
@@ -1209,7 +1214,6 @@ export function createDesktopTranscriptTools({
     for (let idx = items.length - 1; idx >= 0; idx--) {
       if (items[idx].kind === "user") break;
       if (items[idx].kind === "assistant") {
-        if (items[idx].text && items[idx].text.trim()) break;
         const steps = items[idx].activity?.steps || [];
         for (let s = steps.length - 1; s >= 0; s--) {
           if (steps[s].kind === "question") {
@@ -1220,7 +1224,7 @@ export function createDesktopTranscriptTools({
             break;
           }
         }
-        break;
+        if (pendingQuestion || (items[idx].text && items[idx].text.trim())) break;
       }
     }
 

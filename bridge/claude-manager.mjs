@@ -831,6 +831,7 @@ export class ClaudeManager {
             id: String(q.question || ""),
             header: String(q.header || ""),
             question: String(q.question || ""),
+            isMultiSelect: Boolean(q.multiSelect),
             multiSelect: Boolean(q.multiSelect),
             isOther: true,
             options: Array.isArray(q.options)
@@ -887,6 +888,7 @@ export class ClaudeManager {
         kind: isQuestion ? "question" : "approval",
         title: isQuestion ? (qs[0]?.header || "Question from Claude") : `Approve ${toolName}`,
       });
+      this.#emitProgressEvents(live, true);
     });
   }
 
@@ -1169,12 +1171,17 @@ export class ClaudeManager {
   }
 
   resolvePermission(convId, requestId, { optionId = "", cancelled = false, answers = null } = {}) {
-    const rawId = this.rawByConvId.get(convId);
-    if (!rawId) throw new Error("Claude conversation not found");
+    let rawId = this.rawByConvId.get(convId) || (this.liveByRawId.has(convId) ? convId : "");
+    if (!rawId) {
+      for (const candidate of this.liveByRawId.values()) {
+        if (candidate?.convId === convId) { rawId = candidate.rawId; break; }
+      }
+    }
+    if (!rawId) throw Object.assign(new Error("Claude conversation not found"), { statusCode: 404 });
     const live = this.liveByRawId.get(rawId);
-    if (!live) throw new Error("Claude session is not active");
+    if (!live) throw Object.assign(new Error("Claude session is not active"), { statusCode: 409 });
     const rec = live.pendingPermissions.get(String(requestId));
-    if (!rec) throw new Error("Permission/question already resolved or expired");
+    if (!rec) throw Object.assign(new Error("Permission/question already resolved or expired"), { statusCode: 409 });
     live.pendingPermissions.delete(String(requestId));
 
     if (rec.kind === "question") {
@@ -1184,7 +1191,8 @@ export class ClaudeManager {
         const formatted = {};
         if (answers && typeof answers === "object") {
           for (const [k, v] of Object.entries(answers)) {
-            formatted[k] = Array.isArray(v) ? v.join(", ") : String(v ?? "");
+            const val = Array.isArray(v) ? v.map((x) => String(x ?? "").trim()).filter(Boolean).join(", ") : String(v ?? "").trim();
+            if (val) formatted[k] = val;
           }
         }
         rec.resolve({
@@ -1196,7 +1204,7 @@ export class ClaudeManager {
       live.currentFocus = cancelled ? "Question dismissed" : "Resuming with answer…";
       live.updateTime = new Date().toISOString();
       this.#emitProgressEvents(live, true);
-      return { ok: true };
+      return { ok: true, resolvedPopup: true };
     }
 
     if (cancelled || optionId === "deny" || optionId === "reject_once") {
@@ -1212,7 +1220,7 @@ export class ClaudeManager {
     }
     live.updateTime = new Date().toISOString();
     this.#emitProgressEvents(live, true);
-    return { ok: true };
+    return { ok: true, resolvedPopup: true };
   }
 
   async renameSession(convId, title) {

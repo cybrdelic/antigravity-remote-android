@@ -314,9 +314,9 @@ export class AcpManager {
 
   resolvePermission(convId, requestId, { optionId, cancelled }) {
     const sess = this.sessions.get(convId);
-    if (!sess) throw new Error("ACP session not found");
+    if (!sess) throw Object.assign(new Error("ACP session not found"), { statusCode: 404 });
     const rec = sess.pendingPermissions.get(String(requestId));
-    if (!rec) throw new Error("Permission request already resolved or expired");
+    if (!rec) throw Object.assign(new Error("Permission request already resolved or expired"), { statusCode: 409 });
     sess.pendingPermissions.delete(String(requestId));
 
     const outcome = cancelled || !optionId
@@ -330,7 +330,7 @@ export class AcpManager {
     });
     sess.currentFocus = cancelled ? "Permission denied" : "Resuming after approval…";
     sess.updateTime = new Date().toISOString();
-    return { ok: true };
+    return { ok: true, resolvedPopup: true };
   }
 
   ensureLiveAssistantTurn(sess) {

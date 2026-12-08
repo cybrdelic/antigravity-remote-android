@@ -14,6 +14,7 @@ import android.graphics.Typeface;
 import android.view.animation.LinearInterpolator;
 import android.os.Handler;
 import android.os.Looper;
+import android.text.InputType;
 import android.text.SpannableStringBuilder;
 import android.text.Spanned;
 import android.text.TextUtils;
@@ -25,6 +26,8 @@ import android.util.TypedValue;
 import android.view.Gravity;
 import android.view.View;
 import android.view.ViewGroup;
+import android.view.inputmethod.EditorInfo;
+import android.view.inputmethod.InputMethodManager;
 import android.widget.EditText;
 import android.widget.FrameLayout;
 import android.widget.HorizontalScrollView;
@@ -64,12 +67,17 @@ final class UiWidgets {
         default void onRequestChangesPlan(Models.ArtifactMeta artifact) {}
     }
 
+    interface ActionCallback {
+        void onComplete(boolean success, String message);
+    }
+
     interface QuestionSubmitListener {
-        void onSubmitAnswer(String formattedAnswer);
+        void onSubmitAnswer(String formattedAnswer, Map<String, List<String>> answers, ActionCallback callback);
     }
 
     interface PermissionActionListener {
-        void onResolvePermission(String requestId, String optionId, boolean cancelled, Map<String, String> answers);
+        void onResolvePermission(String requestId, String optionId, boolean cancelled,
+                                 Map<String, List<String>> answers, ActionCallback callback);
     }
 
     interface QuoteClickListener {
@@ -551,6 +559,185 @@ final class UiWidgets {
         return card;
     }
 
+    private static final class QuestionFormBinding {
+        final List<Set<String>> selections = new ArrayList<>();
+        final List<EditText> otherInputs = new ArrayList<>();
+    }
+
+    private static void hideSoftKeyboardFrom(Context ctx, View focusAnchor) {
+        if (ctx == null || focusAnchor == null) return;
+        try {
+            focusAnchor.clearFocus();
+            InputMethodManager imm = (InputMethodManager) ctx.getSystemService(Context.INPUT_METHOD_SERVICE);
+            if (imm != null && focusAnchor.getWindowToken() != null) {
+                imm.hideSoftInputFromWindow(focusAnchor.getWindowToken(), 0);
+            }
+        } catch (Exception ignored) {}
+    }
+
+    private static QuestionFormBinding populateQuestionForm(final Context ctx, final Theme theme,
+                                                             LinearLayout container,
+                                                             final List<Models.QuestionSpec> questions,
+                                                             String cardTitle, final Haptics haptics) {
+        QuestionFormBinding binding = new QuestionFormBinding();
+        String normCardTitle = cardTitle != null ? cardTitle.trim() : "";
+
+        for (int qIdx = 0; qIdx < questions.size(); qIdx++) {
+            final Models.QuestionSpec q = questions.get(qIdx);
+            final Set<String> chosen = new LinkedHashSet<>();
+            binding.selections.add(chosen);
+
+            String qDisplay = (q.header != null && !q.header.isEmpty() && !q.header.equalsIgnoreCase(normCardTitle))
+                ? (q.header + ": " + q.question)
+                : q.question;
+            boolean skipDupQuestion = questions.size() == 1
+                && qDisplay != null && qDisplay.trim().equalsIgnoreCase(normCardTitle);
+            if (!skipDupQuestion && qDisplay != null && !qDisplay.trim().isEmpty()) {
+                TextView qTv = boldText(ctx, qDisplay, 13.5f, theme.INK);
+                LinearLayout.LayoutParams qtLp = new LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+                qtLp.topMargin = Theme.dp(ctx, qIdx == 0 ? 8 : 12);
+                qtLp.bottomMargin = Theme.dp(ctx, 6);
+                container.addView(qTv, qtLp);
+            } else if (qIdx == 0) {
+                View spacer = new View(ctx);
+                container.addView(spacer, new LinearLayout.LayoutParams(1, Theme.dp(ctx, 8)));
+            }
+
+            final List<LinearLayout> optionRows = new ArrayList<>();
+            final List<ImageView> optionIcons = new ArrayList<>();
+            for (int oIdx = 0; oIdx < q.options.size(); oIdx++) {
+                final String opt = q.options.get(oIdx);
+                final String optDesc = oIdx < q.optionDescriptions.size() ? q.optionDescriptions.get(oIdx) : "";
+                final LinearLayout optRow = new LinearLayout(ctx);
+                optRow.setOrientation(LinearLayout.HORIZONTAL);
+                optRow.setGravity(Gravity.CENTER_VERTICAL);
+                optRow.setPadding(Theme.dp(ctx, 10), Theme.dp(ctx, 8), Theme.dp(ctx, 10), Theme.dp(ctx, 8));
+                optRow.setBackground(Theme.rect(theme.BG, theme.BORDER,
+                    Math.max(1, Theme.dp(ctx, 1f)), Theme.dp(ctx, 9)));
+                LinearLayout.LayoutParams orLp = new LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+                orLp.bottomMargin = Theme.dp(ctx, 5);
+                optRow.setLayoutParams(orLp);
+
+                final ImageView ic = new ImageView(ctx);
+                ic.setImageDrawable(new AgIcons("circle_outline", theme.FAINT).size(Theme.dp(ctx, 15)));
+                optRow.addView(ic, new LinearLayout.LayoutParams(Theme.dp(ctx, 15), Theme.dp(ctx, 15)));
+
+                String label = opt;
+                boolean isRec = label.startsWith("(Recommended)");
+                if (isRec) label = label.substring("(Recommended)".length()).trim();
+
+                LinearLayout labelCol = new LinearLayout(ctx);
+                labelCol.setOrientation(LinearLayout.VERTICAL);
+                LinearLayout.LayoutParams lcLp = new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f);
+                lcLp.leftMargin = Theme.dp(ctx, 8);
+                labelCol.addView(text(ctx, label, 13f, theme.INK, !optDesc.isEmpty()));
+                if (!optDesc.isEmpty()) {
+                    TextView dTv = text(ctx, optDesc, 11.5f, theme.MUTED, false);
+                    LinearLayout.LayoutParams dLp = new LinearLayout.LayoutParams(
+                        ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+                    dLp.topMargin = Theme.dp(ctx, 2);
+                    labelCol.addView(dTv, dLp);
+                }
+                optRow.addView(labelCol, lcLp);
+
+                if (isRec) {
+                    TextView rec = boldText(ctx, "Recommended", 10.5f, theme.BLUE_TEXT);
+                    rec.setPadding(Theme.dp(ctx, 6), Theme.dp(ctx, 2), Theme.dp(ctx, 6), Theme.dp(ctx, 2));
+                    rec.setBackground(Theme.rect(theme.BLUE_SUBTLE, Color.TRANSPARENT, 0, Theme.dp(ctx, 5)));
+                    LinearLayout.LayoutParams rLp = new LinearLayout.LayoutParams(
+                        ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+                    rLp.leftMargin = Theme.dp(ctx, 6);
+                    optRow.addView(rec, rLp);
+                }
+
+                optionRows.add(optRow);
+                optionIcons.add(ic);
+                optRow.setClickable(true);
+                Spring.attachPressSpring(optRow, 0.975f);
+                final int rowIdx = oIdx;
+                optRow.setOnClickListener(v -> {
+                    if (haptics != null) haptics.tick(v);
+                    if (!q.isMultiSelect) {
+                        if (chosen.contains(opt) && chosen.size() == 1) {
+                            chosen.clear();
+                        } else {
+                            chosen.clear();
+                            chosen.add(opt);
+                        }
+                    } else {
+                        if (chosen.contains(opt)) chosen.remove(opt);
+                        else chosen.add(opt);
+                    }
+                    for (int k = 0; k < optionRows.size(); k++) {
+                        boolean sel = chosen.contains(q.options.get(k));
+                        optionRows.get(k).setBackground(Theme.rect(
+                            sel ? theme.BLUE_SUBTLE : theme.BG,
+                            sel ? theme.BLUE : theme.BORDER,
+                            Math.max(1, Theme.dp(ctx, 1f)),
+                            Theme.dp(ctx, 9)));
+                        String icName = sel ? "check_circle" : "circle_outline";
+                        optionIcons.get(k).setImageDrawable(new AgIcons(icName, sel ? theme.BLUE_TEXT : theme.FAINT)
+                            .size(Theme.dp(ctx, 15)));
+                        if (k == rowIdx) {
+                            Spring.pop(optionRows.get(k), 0.975f);
+                            Spring.pop(optionIcons.get(k), 0.72f);
+                        }
+                    }
+                });
+                container.addView(optRow);
+            }
+
+            if (q.isOther || q.options.isEmpty()) {
+                EditText otherEt = new EditText(ctx);
+                otherEt.setHint(q.options.isEmpty() ? "Type your answer\u2026" : "Or type another answer\u2026");
+                otherEt.setHintTextColor(theme.FAINT);
+                otherEt.setTextColor(theme.INK);
+                otherEt.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12.5f);
+                otherEt.setPadding(Theme.dp(ctx, 10), Theme.dp(ctx, 8), Theme.dp(ctx, 10), Theme.dp(ctx, 8));
+                otherEt.setBackground(Theme.rect(theme.BG, theme.BORDER, Math.max(1, Theme.dp(ctx, 1f)), Theme.dp(ctx, 8)));
+                otherEt.setSingleLine(true);
+                otherEt.setImeOptions(EditorInfo.IME_ACTION_DONE);
+                if (q.isSecret) {
+                    otherEt.setInputType(InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_VARIATION_PASSWORD);
+                }
+                LinearLayout.LayoutParams oeLp = new LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+                oeLp.topMargin = Theme.dp(ctx, q.options.isEmpty() ? 2 : 3);
+                container.addView(otherEt, oeLp);
+                binding.otherInputs.add(otherEt);
+            } else {
+                binding.otherInputs.add(null);
+            }
+        }
+        return binding;
+    }
+
+    private static Map<String, List<String>> collectQuestionAnswersMap(List<Models.QuestionSpec> questions,
+                                                                       QuestionFormBinding binding,
+                                                                       StringBuilder formattedOut) {
+        Map<String, List<String>> ansMap = new LinkedHashMap<>();
+        for (int qIdx = 0; qIdx < questions.size(); qIdx++) {
+            Models.QuestionSpec q = questions.get(qIdx);
+            List<String> parts = new ArrayList<>(binding.selections.get(qIdx));
+            EditText otherEt = binding.otherInputs.get(qIdx);
+            String custom = otherEt != null ? otherEt.getText().toString().trim() : "";
+            if (!custom.isEmpty()) parts.add(custom);
+            if (parts.isEmpty()) continue;
+            String key = (q.id != null && !q.id.isEmpty()) ? q.id : q.question;
+            ansMap.put(key, parts);
+            if (formattedOut != null) {
+                if (formattedOut.length() > 0) formattedOut.append('\n');
+                if (questions.size() > 1 && q.question != null && !q.question.isEmpty()) {
+                    formattedOut.append(q.question).append(": ");
+                }
+                formattedOut.append(TextUtils.join(", ", parts));
+            }
+        }
+        return ansMap;
+    }
+
     static View buildQuestionCard(Context ctx, Theme theme, List<Models.QuestionSpec> questions,
                                   QuestionSubmitListener listener, Haptics haptics) {
         if (questions == null || questions.isEmpty()) return null;
@@ -572,102 +759,7 @@ final class UiWidgets {
         hdr.addView(ht, hLp);
         card.addView(hdr);
 
-        final List<Set<String>> selections = new ArrayList<>();
-        final List<EditText> otherInputs = new ArrayList<>();
-
-        for (int qIdx = 0; qIdx < questions.size(); qIdx++) {
-            final Models.QuestionSpec q = questions.get(qIdx);
-            final Set<String> chosen = new LinkedHashSet<>();
-            selections.add(chosen);
-
-            TextView qTv = boldText(ctx, q.question, 13.5f, theme.INK);
-            LinearLayout.LayoutParams qtLp = new LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
-            qtLp.topMargin = Theme.dp(ctx, 10);
-            qtLp.bottomMargin = Theme.dp(ctx, 6);
-            card.addView(qTv, qtLp);
-
-            final List<LinearLayout> optionRows = new ArrayList<>();
-            final List<ImageView> optionIcons = new ArrayList<>();
-            for (int oIdx = 0; oIdx < q.options.size(); oIdx++) {
-                final String opt = q.options.get(oIdx);
-                final LinearLayout optRow = new LinearLayout(ctx);
-                optRow.setOrientation(LinearLayout.HORIZONTAL);
-                optRow.setGravity(Gravity.CENTER_VERTICAL);
-                optRow.setPadding(Theme.dp(ctx, 10), Theme.dp(ctx, 8), Theme.dp(ctx, 10), Theme.dp(ctx, 8));
-                optRow.setBackground(Theme.rect(theme.BG, theme.BORDER,
-                    Math.max(1, Theme.dp(ctx, 1f)), Theme.dp(ctx, 9)));
-                LinearLayout.LayoutParams orLp = new LinearLayout.LayoutParams(
-                    ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
-                orLp.bottomMargin = Theme.dp(ctx, 5);
-                optRow.setLayoutParams(orLp);
-
-                final ImageView ic = new ImageView(ctx);
-                ic.setImageDrawable(new AgIcons("circle_outline", theme.FAINT).size(Theme.dp(ctx, 15)));
-                optRow.addView(ic, new LinearLayout.LayoutParams(Theme.dp(ctx, 15), Theme.dp(ctx, 15)));
-
-                String label = opt;
-                boolean isRec = label.startsWith("(Recommended)");
-                if (isRec) label = label.substring("(Recommended)".length()).trim();
-                TextView oTv = text(ctx, label, 13f, theme.INK, false);
-                LinearLayout.LayoutParams otLp = new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f);
-                otLp.leftMargin = Theme.dp(ctx, 8);
-                optRow.addView(oTv, otLp);
-
-                if (isRec) {
-                    TextView rec = boldText(ctx, "Recommended", 10.5f, theme.BLUE_TEXT);
-                    rec.setPadding(Theme.dp(ctx, 6), Theme.dp(ctx, 2), Theme.dp(ctx, 6), Theme.dp(ctx, 2));
-                    rec.setBackground(Theme.rect(theme.BLUE_SUBTLE, Color.TRANSPARENT, 0, Theme.dp(ctx, 5)));
-                    optRow.addView(rec);
-                }
-
-                optionRows.add(optRow);
-                optionIcons.add(ic);
-                optRow.setClickable(true);
-                Spring.attachPressSpring(optRow, 0.975f);
-                final int rowIdx = oIdx;
-                optRow.setOnClickListener(v -> {
-                    if (haptics != null) haptics.tick(v);
-                    if (!q.isMultiSelect) {
-                        chosen.clear();
-                        chosen.add(opt);
-                    } else {
-                        if (chosen.contains(opt)) chosen.remove(opt);
-                        else chosen.add(opt);
-                    }
-                    for (int k = 0; k < optionRows.size(); k++) {
-                        boolean sel = chosen.contains(q.options.get(k));
-                        optionRows.get(k).setBackground(Theme.rect(
-                            sel ? theme.BLUE_SUBTLE : theme.BG,
-                            sel ? theme.BLUE : theme.BORDER,
-                            Math.max(1, Theme.dp(ctx, 1f)),
-                            Theme.dp(ctx, 9)));
-                        String icName = sel ? "check_circle" : "circle_outline";
-                        optionIcons.get(k).setImageDrawable(new AgIcons(icName, sel ? theme.BLUE_TEXT : theme.FAINT)
-                            .size(Theme.dp(ctx, 15)));
-                        if (k == rowIdx) {
-                            Spring.pop(optionRows.get(k), 0.975f);
-                            Spring.pop(optionIcons.get(k), 0.72f);
-                        }
-                    }
-                });
-                card.addView(optRow);
-            }
-
-            EditText otherEt = new EditText(ctx);
-            otherEt.setHint("Or type another answer\u2026");
-            otherEt.setHintTextColor(theme.FAINT);
-            otherEt.setTextColor(theme.INK);
-            otherEt.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12.5f);
-            otherEt.setPadding(Theme.dp(ctx, 10), Theme.dp(ctx, 7), Theme.dp(ctx, 10), Theme.dp(ctx, 7));
-            otherEt.setBackground(Theme.rect(theme.BG, theme.BORDER, Math.max(1, Theme.dp(ctx, 1f)), Theme.dp(ctx, 8)));
-            otherEt.setSingleLine(true);
-            LinearLayout.LayoutParams oeLp = new LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
-            oeLp.topMargin = Theme.dp(ctx, 2);
-            card.addView(otherEt, oeLp);
-            otherInputs.add(otherEt);
-        }
+        final QuestionFormBinding form = populateQuestionForm(ctx, theme, card, questions, "", haptics);
 
         LinearLayout footer = new LinearLayout(ctx);
         footer.setOrientation(LinearLayout.HORIZONTAL);
@@ -676,12 +768,13 @@ final class UiWidgets {
             ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
         fLp.topMargin = Theme.dp(ctx, 10);
 
-        TextView hintNote = text(ctx, "Queues reply in conversation; if a desktop popup is open, click it there too.",
-            10.5f, theme.FAINT, false);
+        final String defaultNote = "Select an option or type a reply, then submit.";
+        final TextView hintNote = text(ctx, defaultNote, 10.5f, theme.FAINT, false);
         LinearLayout.LayoutParams hnLp = new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f);
         hnLp.rightMargin = Theme.dp(ctx, 10);
         footer.addView(hintNote, hnLp);
 
+        final boolean[] inFlight = { false };
         final boolean[] submitted = { false };
         final TextView sendBtn = boldText(ctx, "Send Answer", 13f, theme.ON_BLUE);
         sendBtn.setPadding(Theme.dp(ctx, 16), Theme.dp(ctx, 8), Theme.dp(ctx, 16), Theme.dp(ctx, 8));
@@ -689,30 +782,43 @@ final class UiWidgets {
         sendBtn.setClickable(true);
         Spring.attachPressSpring(sendBtn, 0.95f);
         sendBtn.setOnClickListener(v -> {
-            if (submitted[0]) return;
+            if (inFlight[0] || submitted[0]) return;
             StringBuilder out = new StringBuilder();
-            for (int qIdx = 0; qIdx < questions.size(); qIdx++) {
-                Models.QuestionSpec q = questions.get(qIdx);
-                Set<String> chosen = selections.get(qIdx);
-                String custom = otherInputs.get(qIdx).getText().toString().trim();
-                List<String> ans = new ArrayList<>(chosen);
-                if (!custom.isEmpty()) ans.add(custom);
-                if (ans.isEmpty()) continue;
-                if (out.length() > 0) out.append('\n');
-                if (questions.size() > 1) {
-                    out.append(q.question).append(": ");
-                }
-                out.append(TextUtils.join(", ", ans));
-            }
-            if (out.length() == 0) {
+            Map<String, List<String>> ansMap = collectQuestionAnswersMap(questions, form, out);
+            if (ansMap.isEmpty() || out.length() == 0) {
                 Toast.makeText(ctx, "Select an option or enter an answer", Toast.LENGTH_SHORT).show();
                 return;
             }
-            submitted[0] = true;
-            sendBtn.setText("Queued \u2713");
+            hideSoftKeyboardFrom(ctx, card);
+            inFlight[0] = true;
+            sendBtn.setText("Sending\u2026");
             sendBtn.setAlpha(0.72f);
+            hintNote.setText("Submitting answer\u2026");
+            hintNote.setTextColor(theme.MUTED);
             if (haptics != null) haptics.confirm(v);
-            if (listener != null) listener.onSubmitAnswer(out.toString());
+            if (listener != null) {
+                listener.onSubmitAnswer(out.toString(), ansMap, (success, msg) -> {
+                    inFlight[0] = false;
+                    if (success) {
+                        submitted[0] = true;
+                        sendBtn.setText("Submitted \u2713");
+                        sendBtn.setAlpha(0.72f);
+                        if (msg != null && !msg.isEmpty()) {
+                            hintNote.setText(msg);
+                            hintNote.setTextColor(theme.AMBER);
+                        } else {
+                            hintNote.setText("Answer delivered.");
+                            hintNote.setTextColor(theme.GREEN);
+                        }
+                    } else {
+                        submitted[0] = false;
+                        sendBtn.setText("Send Answer");
+                        sendBtn.setAlpha(1f);
+                        hintNote.setText((msg != null && !msg.isEmpty()) ? msg : "Submit failed \u2014 tap Send Answer to retry.");
+                        hintNote.setTextColor(theme.RED);
+                    }
+                });
+            }
         });
         footer.addView(sendBtn);
         card.addView(footer, fLp);
@@ -808,77 +914,14 @@ final class UiWidgets {
         }
 
         if (isQuestion && !perm.questions.isEmpty()) {
-            final List<Set<String>> selections = new ArrayList<>();
-            final List<EditText> otherInputs = new ArrayList<>();
-            for (int qIdx = 0; qIdx < perm.questions.size(); qIdx++) {
-                final Models.QuestionSpec q = perm.questions.get(qIdx);
-                final Set<String> chosen = new LinkedHashSet<>();
-                selections.add(chosen);
+            final QuestionFormBinding form = populateQuestionForm(ctx, theme, card, perm.questions, perm.title, haptics);
 
-                TextView qTv = text(ctx, (q.header.isEmpty() ? "" : (q.header + ": ")) + q.question, 13f, theme.INK, false);
-                qTv.setPadding(0, Theme.dp(ctx, qIdx == 0 ? 6 : 10), 0, Theme.dp(ctx, 6));
-                card.addView(qTv);
-
-                final List<LinearLayout> optRows = new ArrayList<>();
-                final List<ImageView> optIcons = new ArrayList<>();
-                for (int oIdx = 0; oIdx < q.options.size(); oIdx++) {
-                    final String opt = q.options.get(oIdx);
-                    final LinearLayout optRow = new LinearLayout(ctx);
-                    optRow.setOrientation(LinearLayout.HORIZONTAL);
-                    optRow.setGravity(Gravity.CENTER_VERTICAL);
-                    optRow.setPadding(Theme.dp(ctx, 10), Theme.dp(ctx, 7), Theme.dp(ctx, 10), Theme.dp(ctx, 7));
-                    optRow.setBackground(Theme.rect(theme.BG, theme.BORDER, Math.max(1, Theme.dp(ctx, 1f)), Theme.dp(ctx, 9)));
-                    LinearLayout.LayoutParams orLp = new LinearLayout.LayoutParams(
-                        ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
-                    orLp.bottomMargin = Theme.dp(ctx, 5);
-                    optRow.setLayoutParams(orLp);
-
-                    final ImageView ic = new ImageView(ctx);
-                    ic.setImageDrawable(new AgIcons("circle_outline", theme.FAINT).size(Theme.dp(ctx, 14)));
-                    optRow.addView(ic, new LinearLayout.LayoutParams(Theme.dp(ctx, 14), Theme.dp(ctx, 14)));
-                    TextView oTv = text(ctx, opt, 12.5f, theme.INK, false);
-                    LinearLayout.LayoutParams otLp = new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f);
-                    otLp.leftMargin = Theme.dp(ctx, 8);
-                    optRow.addView(oTv, otLp);
-
-                    optRows.add(optRow);
-                    optIcons.add(ic);
-                    optRow.setClickable(true);
-                    Spring.attachPressSpring(optRow, 0.975f);
-                    optRow.setOnClickListener(v -> {
-                        if (haptics != null) haptics.tick(v);
-                        if (!q.isMultiSelect) {
-                            chosen.clear();
-                            chosen.add(opt);
-                        } else {
-                            if (chosen.contains(opt)) chosen.remove(opt);
-                            else chosen.add(opt);
-                        }
-                        for (int k = 0; k < optRows.size(); k++) {
-                            boolean sel = chosen.contains(q.options.get(k));
-                            optRows.get(k).setBackground(Theme.rect(
-                                sel ? theme.BLUE_SUBTLE : theme.BG,
-                                sel ? theme.BLUE : theme.BORDER,
-                                Math.max(1, Theme.dp(ctx, 1f)), Theme.dp(ctx, 9)));
-                            optIcons.get(k).setImageDrawable(new AgIcons(
-                                sel ? "check_circle" : "circle_outline",
-                                sel ? theme.BLUE_TEXT : theme.FAINT).size(Theme.dp(ctx, 14)));
-                        }
-                    });
-                    card.addView(optRow);
-                }
-
-                EditText otherEt = new EditText(ctx);
-                otherEt.setHint("Or type an answer\u2026");
-                otherEt.setHintTextColor(theme.FAINT);
-                otherEt.setTextColor(theme.INK);
-                otherEt.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12.5f);
-                otherEt.setPadding(Theme.dp(ctx, 10), Theme.dp(ctx, 7), Theme.dp(ctx, 10), Theme.dp(ctx, 7));
-                otherEt.setBackground(Theme.rect(theme.BG, theme.BORDER, Math.max(1, Theme.dp(ctx, 1f)), Theme.dp(ctx, 8)));
-                otherEt.setSingleLine(true);
-                card.addView(otherEt);
-                otherInputs.add(otherEt);
-            }
+            final TextView statusTv = text(ctx, "", 11f, theme.MUTED, false);
+            statusTv.setVisibility(View.GONE);
+            LinearLayout.LayoutParams stLp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+            stLp.topMargin = Theme.dp(ctx, 6);
+            card.addView(statusTv, stLp);
 
             LinearLayout qBtnRow = new LinearLayout(ctx);
             qBtnRow.setOrientation(LinearLayout.HORIZONTAL);
@@ -886,8 +929,9 @@ final class UiWidgets {
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
             qbrLp.topMargin = Theme.dp(ctx, 10);
 
-            final boolean[] acted = { false };
-            TextView dismissBtn = boldText(ctx, "Dismiss", 12.5f, theme.RED);
+            final boolean[] inFlight = { false };
+            final boolean[] completed = { false };
+            final TextView dismissBtn = boldText(ctx, "Dismiss", 12.5f, theme.RED);
             dismissBtn.setGravity(Gravity.CENTER);
             dismissBtn.setPadding(Theme.dp(ctx, 12), Theme.dp(ctx, 8), Theme.dp(ctx, 12), Theme.dp(ctx, 8));
             dismissBtn.setBackground(Theme.rect(theme.RED_BG, Color.TRANSPARENT, 0, Theme.dp(ctx, 8)));
@@ -895,42 +939,77 @@ final class UiWidgets {
             Spring.attachPressSpring(dismissBtn, 0.95f);
             LinearLayout.LayoutParams dbLp = new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 0.4f);
             dbLp.rightMargin = Theme.dp(ctx, 8);
-            dismissBtn.setOnClickListener(v -> {
-                if (acted[0]) return;
-                acted[0] = true;
-                dismissBtn.setAlpha(0.6f);
-                if (haptics != null) haptics.dismiss(v);
-                if (listener != null) listener.onResolvePermission(perm.requestId, "decline", true, null);
-            });
-            qBtnRow.addView(dismissBtn, dbLp);
 
-            TextView submitBtn = boldText(ctx, "Submit Answer", 12.5f, theme.ON_BLUE);
+            final TextView submitBtn = boldText(ctx, "Submit Answer", 12.5f, theme.ON_BLUE);
             submitBtn.setGravity(Gravity.CENTER);
             submitBtn.setPadding(Theme.dp(ctx, 12), Theme.dp(ctx, 8), Theme.dp(ctx, 12), Theme.dp(ctx, 8));
             submitBtn.setBackground(Theme.rect(theme.BLUE, Color.TRANSPARENT, 0, Theme.dp(ctx, 8)));
             submitBtn.setClickable(true);
             Spring.attachPressSpring(submitBtn, 0.95f);
-            submitBtn.setOnClickListener(v -> {
-                if (acted[0]) return;
-                Map<String, String> ansMap = new LinkedHashMap<>();
-                for (int qIdx = 0; qIdx < perm.questions.size(); qIdx++) {
-                    Models.QuestionSpec q = perm.questions.get(qIdx);
-                    List<String> parts = new ArrayList<>(selections.get(qIdx));
-                    String custom = otherInputs.get(qIdx).getText().toString().trim();
-                    if (!custom.isEmpty()) parts.add(custom);
-                    if (!parts.isEmpty()) {
-                        ansMap.put(!q.id.isEmpty() ? q.id : q.question, TextUtils.join(", ", parts));
-                    }
+
+            dismissBtn.setOnClickListener(v -> {
+                if (inFlight[0] || completed[0]) return;
+                hideSoftKeyboardFrom(ctx, card);
+                inFlight[0] = true;
+                dismissBtn.setText("Dismissing\u2026");
+                dismissBtn.setAlpha(0.65f);
+                submitBtn.setAlpha(0.55f);
+                statusTv.setVisibility(View.GONE);
+                if (haptics != null) haptics.dismiss(v);
+                if (listener != null) {
+                    listener.onResolvePermission(perm.requestId, "decline", true, null, (success, msg) -> {
+                        inFlight[0] = false;
+                        if (success) {
+                            completed[0] = true;
+                            dismissBtn.setText("Dismissed");
+                        } else {
+                            dismissBtn.setText("Dismiss");
+                            dismissBtn.setAlpha(1f);
+                            submitBtn.setAlpha(1f);
+                            statusTv.setText((msg != null && !msg.isEmpty()) ? msg : "Dismiss failed \u2014 tap to retry.");
+                            statusTv.setTextColor(theme.RED);
+                            statusTv.setVisibility(View.VISIBLE);
+                        }
+                    });
                 }
+            });
+            qBtnRow.addView(dismissBtn, dbLp);
+
+            submitBtn.setOnClickListener(v -> {
+                if (inFlight[0] || completed[0]) return;
+                Map<String, List<String>> ansMap = collectQuestionAnswersMap(perm.questions, form, null);
                 if (ansMap.isEmpty()) {
                     Toast.makeText(ctx, "Select an option or type a response", Toast.LENGTH_SHORT).show();
                     return;
                 }
-                acted[0] = true;
-                submitBtn.setText("Submitted \u2713");
-                submitBtn.setAlpha(0.7f);
+                hideSoftKeyboardFrom(ctx, card);
+                inFlight[0] = true;
+                submitBtn.setText("Sending\u2026");
+                submitBtn.setAlpha(0.72f);
+                dismissBtn.setAlpha(0.55f);
+                statusTv.setVisibility(View.GONE);
                 if (haptics != null) haptics.confirm(v);
-                if (listener != null) listener.onResolvePermission(perm.requestId, "accept", false, ansMap);
+                if (listener != null) {
+                    listener.onResolvePermission(perm.requestId, "accept", false, ansMap, (success, msg) -> {
+                        inFlight[0] = false;
+                        if (success) {
+                            completed[0] = true;
+                            submitBtn.setText("Submitted \u2713");
+                            if (msg != null && !msg.isEmpty()) {
+                                statusTv.setText(msg);
+                                statusTv.setTextColor(theme.AMBER);
+                                statusTv.setVisibility(View.VISIBLE);
+                            }
+                        } else {
+                            submitBtn.setText("Submit Answer");
+                            submitBtn.setAlpha(1f);
+                            dismissBtn.setAlpha(1f);
+                            statusTv.setText((msg != null && !msg.isEmpty()) ? msg : "Submit failed \u2014 tap Submit Answer to retry.");
+                            statusTv.setTextColor(theme.RED);
+                            statusTv.setVisibility(View.VISIBLE);
+                        }
+                    });
+                }
             });
             qBtnRow.addView(submitBtn, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 0.6f));
             card.addView(qBtnRow, qbrLp);
@@ -943,14 +1022,23 @@ final class UiWidgets {
             return card;
         }
 
+        final TextView permStatusTv = text(ctx, "", 11f, theme.RED, false);
+        permStatusTv.setVisibility(View.GONE);
+        LinearLayout.LayoutParams psLp = new LinearLayout.LayoutParams(
+            ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        psLp.topMargin = Theme.dp(ctx, 6);
+        card.addView(permStatusTv, psLp);
+
         LinearLayout btnRow = new LinearLayout(ctx);
         btnRow.setOrientation(LinearLayout.HORIZONTAL);
         LinearLayout.LayoutParams brLp = new LinearLayout.LayoutParams(
             ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
         brLp.topMargin = Theme.dp(ctx, 10);
 
-        final boolean[] acted = { false };
+        final boolean[] inFlight = { false };
+        final boolean[] completed = { false };
         final List<TextView> btns = new ArrayList<>();
+        final List<String> origLabels = new ArrayList<>();
         for (int i = 0; i < perm.options.size(); i++) {
             final Models.PermissionOption opt = perm.options.get(i);
             String kLower = opt.kind != null ? opt.kind.toLowerCase(Locale.US) : "";
@@ -970,18 +1058,33 @@ final class UiWidgets {
             LinearLayout.LayoutParams bLp = new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f);
             if (i > 0) bLp.leftMargin = Theme.dp(ctx, 7);
             btn.setLayoutParams(bLp);
+            origLabels.add(opt.name);
             btn.setOnClickListener(v -> {
-                if (acted[0]) return;
-                acted[0] = true;
+                if (inFlight[0] || completed[0]) return;
+                inFlight[0] = true;
                 for (TextView b : btns) b.setAlpha(0.55f);
                 btn.setAlpha(0.85f);
-                btn.setText(opt.name + " \u2713");
+                btn.setText("Sending\u2026");
+                permStatusTv.setVisibility(View.GONE);
                 if (haptics != null) {
                     if (isReject) haptics.dismiss(v);
                     else haptics.confirm(v);
                 }
                 if (listener != null) {
-                    listener.onResolvePermission(perm.requestId, opt.optionId, isReject, null);
+                    listener.onResolvePermission(perm.requestId, opt.optionId, isReject, null, (success, msg) -> {
+                        inFlight[0] = false;
+                        if (success) {
+                            completed[0] = true;
+                            btn.setText(opt.name + " \u2713");
+                        } else {
+                            for (int k = 0; k < btns.size(); k++) {
+                                btns.get(k).setAlpha(1f);
+                                btns.get(k).setText(origLabels.get(k));
+                            }
+                            permStatusTv.setText((msg != null && !msg.isEmpty()) ? msg : "Request failed \u2014 tap to retry.");
+                            permStatusTv.setVisibility(View.VISIBLE);
+                        }
+                    });
                 }
             });
             btns.add(btn);

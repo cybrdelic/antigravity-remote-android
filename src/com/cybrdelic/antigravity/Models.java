@@ -91,7 +91,10 @@ final class Models {
         String header = "";
         String question = "";
         boolean isMultiSelect;
+        boolean isOther = true;
+        boolean isSecret;
         final List<String> options = new ArrayList<>();
+        final List<String> optionDescriptions = new ArrayList<>();
     }
 
     static final class ToolCallItem {
@@ -384,6 +387,13 @@ final class Models {
         String description = "";
         final List<PermissionOption> options = new ArrayList<>();
         final List<QuestionSpec> questions = new ArrayList<>();
+    }
+
+    static final class PermissionResult {
+        boolean ok = true;
+        boolean resolvedPopup = true;
+        boolean queuedMessage = false;
+        String notice = "";
     }
 
     static final class ProviderModelSpec {
@@ -1029,16 +1039,26 @@ final class Models {
             qSpec.question = qo.optString("question", "");
             if (qSpec.id.isEmpty()) qSpec.id = qSpec.question;
             qSpec.isMultiSelect = qo.optBoolean("isMultiSelect", qo.optBoolean("multiSelect", false));
+            qSpec.isOther = qo.optBoolean("isOther", true);
+            qSpec.isSecret = qo.optBoolean("isSecret", false);
             JSONArray opts = qo.optJSONArray("options");
             if (opts != null) {
                 for (int oi = 0; oi < opts.length(); oi++) {
                     Object rawOpt = opts.opt(oi);
                     if (rawOpt instanceof JSONObject) {
-                        String lbl = ((JSONObject) rawOpt).optString("label", "");
-                        if (!lbl.isEmpty()) qSpec.options.add(lbl);
+                        JSONObject optObj = (JSONObject) rawOpt;
+                        String lbl = optObj.optString("label", optObj.optString("text", ""));
+                        String desc = optObj.optString("description", "");
+                        if (!lbl.isEmpty()) {
+                            qSpec.options.add(lbl);
+                            qSpec.optionDescriptions.add(desc);
+                        }
                     } else {
                         String opt = opts.optString(oi, "");
-                        if (!opt.isEmpty()) qSpec.options.add(opt);
+                        if (!opt.isEmpty()) {
+                            qSpec.options.add(opt);
+                            qSpec.optionDescriptions.add("");
+                        }
                     }
                 }
             }

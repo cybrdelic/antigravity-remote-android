@@ -8,11 +8,17 @@ import java.io.OutputStream;
 import java.net.InetAddress;
 import java.net.InetSocketAddress;
 import java.nio.charset.StandardCharsets;
+import java.util.Arrays;
+import java.util.Collections;
+import java.util.LinkedHashMap;
+import java.util.List;
+import java.util.Map;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.atomic.AtomicReference;
+import org.json.JSONArray;
 import org.json.JSONObject;
 
 final class ApiClientUploadAndSseTest {
@@ -27,6 +33,7 @@ final class ApiClientUploadAndSseTest {
         deadLan.stop(0);
 
         AtomicInteger uploadedBytes = new AtomicInteger();
+        AtomicReference<String> lastPermBody = new AtomicReference<>("");
         HttpServer ts = HttpServer.create(new InetSocketAddress(InetAddress.getByName("127.0.0.1"), 0), 0);
         ts.createContext("/", ex -> {
             String p = ex.getRequestURI().getPath();
@@ -34,6 +41,15 @@ final class ApiClientUploadAndSseTest {
                 byte[] data = ex.getRequestBody().readAllBytes();
                 uploadedBytes.set(data.length);
                 byte[] resp = ("{\"name\":\"sample.png\",\"path\":\"C:/u/sample.png\",\"mimeType\":\"image/png\",\"sizeBytes\":" + data.length + ",\"urlPath\":\"/raw\",\"thumbUrlPath\":\"/thumb\"}").getBytes(StandardCharsets.UTF_8);
+                ex.sendResponseHeaders(200, resp.length);
+                try (OutputStream os = ex.getResponseBody()) { os.write(resp); }
+                ex.close();
+                return;
+            }
+            if ("/api/conversations/c1/permission".equals(p)) {
+                byte[] data = ex.getRequestBody().readAllBytes();
+                lastPermBody.set(new String(data, StandardCharsets.UTF_8));
+                byte[] resp = "{\"ok\":true,\"resolvedPopup\":false,\"queuedMessage\":true,\"notice\":\"Sent reply to chat\"}".getBytes(StandardCharsets.UTF_8);
                 ex.sendResponseHeaders(200, resp.length);
                 try (OutputStream os = ex.getResponseBody()) { os.write(resp); }
                 ex.close();
@@ -94,7 +110,25 @@ final class ApiClientUploadAndSseTest {
             });
             check(latch.await(4, TimeUnit.SECONDS) && "c1".equals(evConv.get()), "SSE failed over and delivered event");
             sub.close();
-            System.out.println("ApiClientUploadAndSseTest PASS: streaming upload failover, progress, files dir parsing & SSE failover");
+
+            Map<String, List<String>> ans = new LinkedHashMap<>();
+            ans.put("q1", Collections.singletonList("Opt A"));
+            ans.put("q2", Arrays.asList("Opt B", "Custom"));
+            Models.PermissionResult pr = api.resolvePermission("c1", "askq:33", "accept", false, ans, true, "Opt A");
+            check(pr.ok && !pr.resolvedPopup && pr.queuedMessage && "Sent reply to chat".equals(pr.notice), "parsed PermissionResult");
+            JSONObject sentPerm = new JSONObject(lastPermBody.get());
+            check(sentPerm.optBoolean("fallbackToMessage") && "Opt A".equals(sentPerm.optString("formattedAnswer")), "sent fallback metadata");
+            JSONObject sentAns = sentPerm.optJSONObject("answers");
+            check(sentAns != null && "Opt A".equals(sentAns.optString("q1", "")), "single answer encoded as string");
+            JSONArray q2Arr = sentAns.optJSONArray("q2");
+            check(q2Arr != null && q2Arr.length() == 2 && "Custom".equals(q2Arr.optString(1, "")), "multi answer encoded as JSONArray");
+
+            JSONObject txJson = new JSONObject("{\"pendingPermissions\":[{\"requestId\":\"r1\",\"kind\":\"question\",\"questions\":[{\"id\":\"k1\",\"question\":\"Which?\",\"isMultiSelect\":true,\"isOther\":false,\"options\":[{\"label\":\"Yes\",\"description\":\"Do it\"}]}]}]}");
+            Models.TranscriptPayload tp = Models.parseTranscript(txJson);
+            Models.QuestionSpec qs = tp.pendingPermissions.get(0).questions.get(0);
+            check("k1".equals(qs.id) && qs.isMultiSelect && !qs.isOther && "Do it".equals(qs.optionDescriptions.get(0)), "parsed rich QuestionSpec options & flags");
+
+            System.out.println("ApiClientUploadAndSseTest PASS: streaming upload failover, progress, files dir parsing, question resolution & SSE failover");
         } finally {
             ts.stop(0);
         }

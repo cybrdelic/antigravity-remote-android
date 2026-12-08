@@ -3725,15 +3725,9 @@ public class MainActivity extends Activity implements SheetsController.Host {
             return;
         }
 
-        // Remove leading/trailing overlays temporarily so turn indices 0..items.size()-1 align cleanly
+        // Remove non-interactive trailing banners temporarily; keep unchanged interactive cards attached to preserve focus/IME
         if (loadEarlierView != null && loadEarlierView.getParent() == chatStreamCol) {
             chatStreamCol.removeView(loadEarlierView);
-        }
-        if (cachedQuestionView != null && cachedQuestionView.getParent() == chatStreamCol) {
-            chatStreamCol.removeView(cachedQuestionView);
-        }
-        if (cachedPermView != null && cachedPermView.getParent() == chatStreamCol) {
-            chatStreamCol.removeView(cachedPermView);
         }
         if (stoppedBannerView != null && stoppedBannerView.getParent() == chatStreamCol) {
             chatStreamCol.removeView(stoppedBannerView);
@@ -3755,7 +3749,14 @@ public class MainActivity extends Activity implements SheetsController.Host {
             loadEarlierView = null;
         }
         if (renderedTurnViews.isEmpty() && chatStreamCol.getChildCount() > (loadEarlierView != null ? 1 : 0)) {
+            if (cachedQuestionView != null && cachedQuestionView.getParent() == chatStreamCol) {
+                chatStreamCol.removeView(cachedQuestionView);
+            }
+            if (cachedPermView != null && cachedPermView.getParent() == chatStreamCol) {
+                chatStreamCol.removeView(cachedPermView);
+            }
             chatStreamCol.removeAllViews();
+            if (loadEarlierView != null) chatStreamCol.addView(loadEarlierView, 0);
         }
 
         final TurnRenderEnv env = createTurnRenderEnv(convId, conv, payload);
@@ -3812,23 +3813,36 @@ public class MainActivity extends Activity implements SheetsController.Host {
             } else {
                 renderedTurnViews.add(turnBox);
                 renderedTurnSigs.add(tSig);
-                chatStreamCol.addView(turnBox);
+                int qChildIdx = cachedQuestionView != null ? chatStreamCol.indexOfChild(cachedQuestionView) : -1;
+                int pChildIdx = cachedPermView != null ? chatStreamCol.indexOfChild(cachedPermView) : -1;
+                int insertIdx = -1;
+                if (qChildIdx >= 0) insertIdx = qChildIdx;
+                if (pChildIdx >= 0 && (insertIdx < 0 || pChildIdx < insertIdx)) insertIdx = pChildIdx;
+                if (insertIdx >= 0) {
+                    chatStreamCol.addView(turnBox, insertIdx);
+                } else {
+                    chatStreamCol.addView(turnBox);
+                }
                 if (!scrollOnInitial) Spring.pop(turnBox, 0.985f);
             }
         }
 
-        // Interactive ask_question card on unanswered waiting_input turn
+        boolean overlayNewlyCreated = false;
+        boolean hasPermCards = payload.pendingPermissions != null && !payload.pendingPermissions.isEmpty();
+
+        // Interactive ask_question card on unanswered waiting_input turn (when not already covered by pendingPermissions)
         List<Models.QuestionSpec> pendingQs = null;
         int qStepIndex = -1;
-        if (lastAssistantIdx >= 0) {
+        if (!hasPermCards && lastAssistantIdx >= 0) {
             Models.TimelineItem lastTurn = payload.items.get(lastAssistantIdx);
             qStepIndex = lastTurn.stepIndex;
-            if (lastTurn.activity != null && (lastTurn.text == null || lastTurn.text.trim().isEmpty())) {
+            if (lastTurn.activity != null) {
                 for (int s = lastTurn.activity.steps.size() - 1; s >= 0; s--) {
                     Models.ToolCallItem tc = lastTurn.activity.steps.get(s);
-                    if ("question".equals(tc.kind) && !tc.questions.isEmpty()
-                            && ("waiting_input".equals(payload.derivedState) || !"DONE".equalsIgnoreCase(tc.status))) {
-                        pendingQs = tc.questions;
+                    if ("question".equals(tc.kind) && !tc.questions.isEmpty()) {
+                        if ("waiting_input".equals(payload.derivedState) || !"DONE".equalsIgnoreCase(tc.status)) {
+                            pendingQs = tc.questions;
+                        }
                         break;
                     }
                 }
@@ -3836,44 +3850,49 @@ public class MainActivity extends Activity implements SheetsController.Host {
         }
         if (pendingQs != null && !pendingQs.isEmpty()) {
             String qSig = convId + ":" + qStepIndex + ":" + pendingQs.get(0).question + ":" + pendingQs.get(0).options.size();
+            final int qIdxForSubmit = qStepIndex;
             if (!qSig.equals(lastQuestionSig) || cachedQuestionView == null) {
+                if (cachedQuestionView != null && cachedQuestionView.getParent() == chatStreamCol) {
+                    chatStreamCol.removeView(cachedQuestionView);
+                }
                 lastQuestionSig = qSig;
                 cachedQuestionView = UiWidgets.buildQuestionCard(this, theme, pendingQs,
-                    answer -> sendDirectInCurrentChat(convId, answer), haptics);
+                    (formattedAnswer, answersMap, cb) -> submitQuestionCardAnswer(convId, qIdxForSubmit, formattedAnswer, answersMap, cb),
+                    haptics);
+                overlayNewlyCreated = true;
             }
-            if (cachedQuestionView != null) {
+            if (cachedQuestionView != null && cachedQuestionView.getParent() != chatStreamCol) {
                 chatStreamCol.addView(cachedQuestionView);
             }
         } else {
+            if (cachedQuestionView != null && cachedQuestionView.getParent() == chatStreamCol) {
+                chatStreamCol.removeView(cachedQuestionView);
+            }
             lastQuestionSig = "";
             cachedQuestionView = null;
         }
 
         // Interactive Approval / User Input card (ACP, Codex, Claude Code)
-        if (payload.pendingPermissions != null && !payload.pendingPermissions.isEmpty()) {
+        if (hasPermCards) {
             Models.PermissionRequestItem perm = payload.pendingPermissions.get(0);
             String pSig = convId + ":" + perm.requestId + ":" + perm.kind + ":" + perm.title + ":" + perm.options.size() + ":" + perm.questions.size();
             if (!pSig.equals(lastPermSig) || cachedPermView == null) {
+                if (cachedPermView != null && cachedPermView.getParent() == chatStreamCol) {
+                    chatStreamCol.removeView(cachedPermView);
+                }
                 lastPermSig = pSig;
-                cachedPermView = UiWidgets.buildPermissionCard(this, theme, perm, (reqId, optId, cancelled, answers) -> {
-                    netExec.execute(() -> {
-                        try {
-                            api.resolvePermission(convId, reqId, optId, cancelled, answers);
-                            main.post(() -> {
-                                if (!destroyed && convId.equals(openConvId)) {
-                                    fetchTranscript(convId, false);
-                                }
-                            });
-                        } catch (Exception e) {
-                            main.post(() -> toast("Response failed: " + e.getMessage()));
-                        }
-                    });
-                }, haptics);
+                cachedPermView = UiWidgets.buildPermissionCard(this, theme, perm,
+                    (reqId, optId, cancelled, answers, cb) -> resolvePermissionCardAction(convId, reqId, optId, cancelled, answers, cb),
+                    haptics);
+                overlayNewlyCreated = true;
             }
-            if (cachedPermView != null) {
+            if (cachedPermView != null && cachedPermView.getParent() != chatStreamCol) {
                 chatStreamCol.addView(cachedPermView);
             }
         } else {
+            if (cachedPermView != null && cachedPermView.getParent() == chatStreamCol) {
+                chatStreamCol.removeView(cachedPermView);
+            }
             lastPermSig = "";
             cachedPermView = null;
         }
@@ -3908,7 +3927,7 @@ public class MainActivity extends Activity implements SheetsController.Host {
             stoppedBannerView = null;
         }
 
-        if (scrollOnInitial || wasNearBottom) {
+        if (scrollOnInitial || wasNearBottom || overlayNewlyCreated) {
             final boolean smooth = !scrollOnInitial;
             chatScroll.post(() -> {
                 if (chatScroll == null) return;
@@ -4958,6 +4977,78 @@ public class MainActivity extends Activity implements SheetsController.Host {
             } catch (Exception e) {
                 main.post(() -> handleComposerSendFailure(
                     e, currentConv, prompt, mdl, eff, appr, atts, tempConvRef, optItemRef, restoreRawText));
+            }
+        });
+    }
+
+    private void submitQuestionCardAnswer(final String convId, final int qStepIndex, final String formattedAnswer,
+                                          final Map<String, List<String>> answersMap,
+                                          final UiWidgets.ActionCallback callback) {
+        if (convId == null || convId.isEmpty()) {
+            if (callback != null) callback.onComplete(false, "No conversation selected");
+            return;
+        }
+        final String reqId = qStepIndex >= 0 ? ("askq:" + qStepIndex) : "";
+        netExec.execute(() -> {
+            try {
+                final Models.PermissionResult res = api.resolvePermission(
+                    convId, reqId, "accept", false, answersMap, true, formattedAnswer);
+                main.post(() -> {
+                    if (destroyed) return;
+                    haptics.connected(rootFrame);
+                    if (callback != null) callback.onComplete(true, res != null ? res.notice : "");
+                    if (res != null && res.notice != null && !res.notice.isEmpty()) {
+                        toast(res.notice);
+                    }
+                    if (convId.equals(openConvId)) {
+                        fetchTranscript(convId, true);
+                        fetchConversations(false);
+                        main.removeCallbacks(pollRunnable);
+                        main.postDelayed(pollRunnable, 700L);
+                    }
+                });
+            } catch (Exception e) {
+                final String errMsg = e.getMessage() != null ? e.getMessage() : "Request failed";
+                main.post(() -> {
+                    if (destroyed) return;
+                    if (callback != null) callback.onComplete(false, errMsg);
+                    toast("Submit failed: " + errMsg);
+                });
+            }
+        });
+    }
+
+    private void resolvePermissionCardAction(final String convId, final String reqId, final String optId,
+                                             final boolean cancelled, final Map<String, List<String>> answers,
+                                             final UiWidgets.ActionCallback callback) {
+        if (convId == null || convId.isEmpty()) {
+            if (callback != null) callback.onComplete(false, "No conversation selected");
+            return;
+        }
+        netExec.execute(() -> {
+            try {
+                final Models.PermissionResult res = api.resolvePermission(convId, reqId, optId, cancelled, answers);
+                main.post(() -> {
+                    if (destroyed) return;
+                    haptics.connected(rootFrame);
+                    if (callback != null) callback.onComplete(true, res != null ? res.notice : "");
+                    if (res != null && res.notice != null && !res.notice.isEmpty()) {
+                        toast(res.notice);
+                    }
+                    if (convId.equals(openConvId)) {
+                        fetchTranscript(convId, false);
+                        fetchConversations(false);
+                        main.removeCallbacks(pollRunnable);
+                        main.postDelayed(pollRunnable, 650L);
+                    }
+                });
+            } catch (Exception e) {
+                final String errMsg = e.getMessage() != null ? e.getMessage() : "Request failed";
+                main.post(() -> {
+                    if (destroyed) return;
+                    if (callback != null) callback.onComplete(false, errMsg);
+                    toast("Response failed: " + errMsg);
+                });
             }
         });
     }

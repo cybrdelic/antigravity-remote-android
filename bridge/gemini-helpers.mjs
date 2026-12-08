@@ -352,3 +352,99 @@ export function readDesktopLogIncremental({
     fullLoadedAll: minRowPos === 0 && afterStep === -1,
   };
 }
+
+/**
+ * Formats an Antigravity LanguageServerService HandleCascadeUserInteractionRequest payload
+ * for an active `ask_question` waiting step.
+ */
+export function buildCascadeAskQuestionPayload({
+  cascadeId = "",
+  step = null,
+  trajectoryId = "",
+  stepIndex = null,
+  answers = null,
+  cancelled = false,
+} = {}) {
+  const stepMeta = step?.metadata?.sourceTrajectoryStepInfo || {};
+  const resolvedTrajId = String(trajectoryId || stepMeta.trajectoryId || "").trim();
+  const rawIdx = stepIndex ?? stepMeta.stepIndex;
+  const resolvedStepIdx = Number.isFinite(Number(rawIdx)) ? Number(rawIdx) : 0;
+
+  const askSpec = step?.requestedInteraction?.askQuestion || step?.askQuestion || {};
+  const specQuestions = Array.isArray(askSpec.questions) ? askSpec.questions : [];
+  const answerObj = answers && typeof answers === "object" && !Array.isArray(answers) ? answers : {};
+  const answerEntries = Object.entries(answerObj);
+
+  const responses = cancelled
+    ? []
+    : specQuestions.map((q, qIdx) => {
+        const qText = String(q?.question || "");
+        const opts = Array.isArray(q?.options)
+          ? q.options.map((o, oIdx) => ({
+              id: String(o?.id ?? oIdx + 1),
+              text: String(o?.text ?? o?.label ?? ""),
+            }))
+          : [];
+        const isMulti = Boolean(q?.isMultiSelect ?? q?.multiSelect);
+
+        let rawVal = undefined;
+        if (Object.prototype.hasOwnProperty.call(answerObj, qText)) {
+          rawVal = answerObj[qText];
+        } else if (Object.prototype.hasOwnProperty.call(answerObj, String(qIdx))) {
+          rawVal = answerObj[String(qIdx)];
+        } else if (specQuestions.length === 1 && answerEntries.length === 1) {
+          rawVal = answerEntries[0][1];
+        } else {
+          const normQ = qText.trim().toLowerCase();
+          const fuzzy = answerEntries.find(([k]) => String(k || "").trim().toLowerCase() === normQ);
+          if (fuzzy) rawVal = fuzzy[1];
+        }
+
+        const valList = Array.isArray(rawVal)
+          ? rawVal.map((x) => String(x ?? "").trim()).filter(Boolean)
+          : (typeof rawVal === "string" && rawVal.trim() ? [rawVal.trim()] : []);
+
+        const selectedOptionIds = [];
+        const writeInParts = [];
+        const stripRec = (s) => String(s || "").replace(/^\(Recommended\)\s*/i, "").trim();
+
+        for (const item of valList) {
+          const normItem = stripRec(item).toLowerCase();
+          const matchedOpt = opts.find((o) =>
+            o.id === item
+            || o.text === item
+            || stripRec(o.text).toLowerCase() === normItem
+          );
+          if (matchedOpt) {
+            if (!selectedOptionIds.includes(matchedOpt.id)) {
+              selectedOptionIds.push(matchedOpt.id);
+            }
+          } else {
+            writeInParts.push(item);
+          }
+        }
+
+        const skipped = selectedOptionIds.length === 0 && writeInParts.length === 0;
+        return {
+          question: qText,
+          options: opts,
+          isMultiSelect: isMulti,
+          selectedOptionIds,
+          writeInResponse: writeInParts.join(", "),
+          skipped,
+        };
+      });
+
+  return {
+    cascadeId: String(cascadeId || ""),
+    interaction: {
+      trajectoryId: resolvedTrajId,
+      stepIndex: resolvedStepIdx,
+      askQuestion: {
+        cancelled: Boolean(cancelled),
+        responses,
+      },
+    },
+  };
+}
+
