@@ -36,7 +36,6 @@ import android.widget.ImageView;
 import android.widget.LinearLayout;
 import android.widget.TextView;
 import android.widget.Toast;
-import java.net.URLDecoder;
 import java.net.URLEncoder;
 import java.util.ArrayList;
 import java.util.List;
@@ -509,7 +508,7 @@ final class MarkdownRenderer {
     }
 
     private static String extUpper(String path, String fallback) {
-        String low = extractExtPath(path);
+        String low = Models.extractExtPath(path);
         int dot = low.lastIndexOf('.');
         if (dot >= 0 && dot + 1 < low.length()) {
             String ext = low.substring(dot + 1).toUpperCase(Locale.US);
@@ -1093,46 +1092,9 @@ final class MarkdownRenderer {
         return s;
     }
 
-    private static String extractExtPath(String path) {
-        if (path == null) return "";
-        String s = path.trim();
-        int pIdx = s.indexOf("path=");
-        if (pIdx >= 0) {
-            String sub = s.substring(pIdx + 5);
-            int amp = sub.indexOf('&');
-            if (amp >= 0) sub = sub.substring(0, amp);
-            try {
-                s = URLDecoder.decode(sub, "UTF-8");
-            } catch (Exception ignored) {
-                s = sub;
-            }
-        }
-        String low = s.toLowerCase(Locale.US);
-        int q = low.indexOf('?');
-        if (q >= 0) low = low.substring(0, q);
-        int h = low.indexOf('#');
-        if (h >= 0) low = low.substring(0, h);
-        return low;
-    }
-
-    static boolean looksLikeImage(String path) {
-        String low = extractExtPath(path);
-        return low.endsWith(".png") || low.endsWith(".jpg") || low.endsWith(".jpeg")
-            || low.endsWith(".webp") || low.endsWith(".gif") || low.endsWith(".bmp");
-    }
-
-    static boolean looksLikeVideo(String path) {
-        String low = extractExtPath(path);
-        return low.endsWith(".mp4") || low.endsWith(".webm") || low.endsWith(".mov")
-            || low.endsWith(".m4v") || low.endsWith(".mkv") || low.endsWith(".avi") || low.endsWith(".3gp");
-    }
-
-    static boolean looksLikeAudio(String path) {
-        String low = extractExtPath(path);
-        return low.endsWith(".mp3") || low.endsWith(".wav") || low.endsWith(".m4a")
-            || low.endsWith(".ogg") || low.endsWith(".oga") || low.endsWith(".aac")
-            || low.endsWith(".flac") || low.endsWith(".opus");
-    }
+    static boolean looksLikeImage(String path) { return Models.looksLikeImage(path); }
+    static boolean looksLikeVideo(String path) { return Models.looksLikeVideo(path); }
+    static boolean looksLikeAudio(String path) { return Models.looksLikeAudio(path); }
 
     static boolean looksLikeLocalPath(String token) {
         if (token == null || token.trim().isEmpty()) return false;

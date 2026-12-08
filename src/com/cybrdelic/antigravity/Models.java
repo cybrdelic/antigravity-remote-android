@@ -2,6 +2,7 @@ package com.cybrdelic.antigravity;
 
 import org.json.JSONArray;
 import org.json.JSONObject;
+import java.net.URLDecoder;
 import java.text.SimpleDateFormat;
 import java.util.ArrayList;
 import java.util.Date;
@@ -11,6 +12,47 @@ import java.util.TimeZone;
 
 final class Models {
     private Models() {}
+
+    static String extractExtPath(String path) {
+        if (path == null) return "";
+        String s = path.trim();
+        int pIdx = s.indexOf("path=");
+        if (pIdx >= 0) {
+            String sub = s.substring(pIdx + 5);
+            int amp = sub.indexOf('&');
+            if (amp >= 0) sub = sub.substring(0, amp);
+            try {
+                s = URLDecoder.decode(sub, "UTF-8");
+            } catch (Exception ignored) {
+                s = sub;
+            }
+        }
+        String low = s.toLowerCase(Locale.US);
+        int q = low.indexOf('?');
+        if (q >= 0) low = low.substring(0, q);
+        int h = low.indexOf('#');
+        if (h >= 0) low = low.substring(0, h);
+        return low;
+    }
+
+    static boolean looksLikeImage(String path) {
+        String low = extractExtPath(path);
+        return low.endsWith(".png") || low.endsWith(".jpg") || low.endsWith(".jpeg")
+            || low.endsWith(".webp") || low.endsWith(".gif") || low.endsWith(".bmp");
+    }
+
+    static boolean looksLikeVideo(String path) {
+        String low = extractExtPath(path);
+        return low.endsWith(".mp4") || low.endsWith(".webm") || low.endsWith(".mov")
+            || low.endsWith(".m4v") || low.endsWith(".mkv") || low.endsWith(".avi") || low.endsWith(".3gp");
+    }
+
+    static boolean looksLikeAudio(String path) {
+        String low = extractExtPath(path);
+        return low.endsWith(".mp3") || low.endsWith(".wav") || low.endsWith(".m4a")
+            || low.endsWith(".ogg") || low.endsWith(".oga") || low.endsWith(".aac")
+            || low.endsWith(".flac") || low.endsWith(".opus");
+    }
 
     static final class StepItem {
         String title = "";
@@ -30,17 +72,13 @@ final class Models {
         boolean isVideo() {
             if ("video".equalsIgnoreCase(mediaKind)) return true;
             if (mimeType != null && mimeType.toLowerCase(Locale.US).startsWith("video/")) return true;
-            return MarkdownRenderer.looksLikeVideo(path)
-                || MarkdownRenderer.looksLikeVideo(name)
-                || MarkdownRenderer.looksLikeVideo(urlPath);
+            return looksLikeVideo(path) || looksLikeVideo(name) || looksLikeVideo(urlPath);
         }
 
         boolean isAudio() {
             if ("audio".equalsIgnoreCase(mediaKind)) return true;
             if (mimeType != null && mimeType.toLowerCase(Locale.US).startsWith("audio/")) return true;
-            return MarkdownRenderer.looksLikeAudio(path)
-                || MarkdownRenderer.looksLikeAudio(name)
-                || MarkdownRenderer.looksLikeAudio(urlPath);
+            return looksLikeAudio(path) || looksLikeAudio(name) || looksLikeAudio(urlPath);
         }
 
         boolean isImage() {
@@ -679,9 +717,9 @@ final class Models {
         mi.mediaKind = mo.optString("mediaKind", "");
         if (mi.mediaKind.isEmpty()) {
             String lowMime = mi.mimeType.toLowerCase(Locale.US);
-            if (lowMime.startsWith("video/") || MarkdownRenderer.looksLikeVideo(mi.path) || MarkdownRenderer.looksLikeVideo(mi.name)) {
+            if (lowMime.startsWith("video/") || looksLikeVideo(mi.path) || looksLikeVideo(mi.name)) {
                 mi.mediaKind = "video";
-            } else if (lowMime.startsWith("audio/") || MarkdownRenderer.looksLikeAudio(mi.path) || MarkdownRenderer.looksLikeAudio(mi.name)) {
+            } else if (lowMime.startsWith("audio/") || looksLikeAudio(mi.path) || looksLikeAudio(mi.name)) {
                 mi.mediaKind = "audio";
             } else {
                 mi.mediaKind = "image";
