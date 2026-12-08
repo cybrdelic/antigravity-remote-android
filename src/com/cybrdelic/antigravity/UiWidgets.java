@@ -895,6 +895,12 @@ final class UiWidgets {
         LinearLayout.LayoutParams hLp = new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f);
         hLp.leftMargin = Theme.dp(ctx, 7);
         hdr.addView(ht, hLp);
+        if (perm.pendingTotal > 1) {
+            TextView qBadge = boldText(ctx, "1 of " + perm.pendingTotal, 10.5f, accentFg);
+            qBadge.setPadding(Theme.dp(ctx, 7), Theme.dp(ctx, 2), Theme.dp(ctx, 7), Theme.dp(ctx, 2));
+            qBadge.setBackground(Theme.rect(isQuestion ? theme.BLUE_SUBTLE : theme.AMBER_BG, Color.TRANSPARENT, 0, Theme.dp(ctx, 99)));
+            hdr.addView(qBadge);
+        }
         card.addView(hdr);
 
         TextView titleTv = text(ctx, perm.title, 13.5f, theme.INK, true);

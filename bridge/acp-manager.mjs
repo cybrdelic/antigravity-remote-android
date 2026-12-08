@@ -52,7 +52,8 @@ function formatAcpStepLabel(kind, status, title) {
 const stringifyCompact = (obj, maxLen = 3500) => sharedStringifyCompact(obj, maxLen, "\n…(truncated)");
 
 export class AcpManager {
-  constructor() {
+  constructor({ onEvent = null } = {}) {
+    this.onEvent = onEvent;
     this.agyPath = resolveAgyBinary();
     this.child = null;
     this.buffer = "";
@@ -63,9 +64,20 @@ export class AcpManager {
     this.lastError = "";
     this.sessions = new Map(); // convId ("acp:<sid>") -> SessionRecord
     this.byRawSid = new Map(); // rawSid -> convId
+    this.lastListEmitMs = 0;
     this.cliUsageEvents = [];
     this.availableModels = [];
     this.modelsFetchedAt = 0;
+  }
+
+  #emitProgress(sess, immediateList = false, throttleMs = 850) {
+    if (!sess) return;
+    this.onEvent?.({ type: "transcript_dirty", convId: sess.id });
+    const now = Date.now();
+    if (immediateList || now - (this.lastListEmitMs || 0) >= throttleMs) {
+      this.lastListEmitMs = now;
+      this.onEvent?.({ type: "conversations_dirty", convId: sess.id });
+    }
   }
 
   async discoverAvailableModels({ forceRefresh = false } = {}) {
@@ -267,38 +279,58 @@ export class AcpManager {
     const convId = this.byRawSid.get(sid);
     const sess = convId ? this.sessions.get(convId) : null;
 
-    if ((method === "session/request_permission" || method.includes("permission")) && sess) {
+    if ((method === "session/request_permission" || method.includes("permission") || method.includes("request_user_input")) && sess) {
       const tc = params.toolCall || {};
       const requestId = String(msg.id);
+      const rawQuestions = Array.isArray(params.questions) ? params.questions : [];
+      const questions = rawQuestions.map((q) => ({
+        id: String(q?.id || q?.question || ""),
+        header: String(q?.header || ""),
+        question: String(q?.question || ""),
+        isMultiSelect: Boolean(q?.isMultiSelect ?? q?.multiSelect),
+        isOther: q?.isOther !== undefined ? Boolean(q.isOther) : true,
+        isSecret: Boolean(q?.isSecret),
+        options: Array.isArray(q?.options)
+          ? q.options.map((o) => (typeof o === "string"
+              ? { label: o, description: "" }
+              : { label: String(o?.label || o?.text || o?.name || ""), description: String(o?.description || "") })).filter((o) => o.label)
+          : [],
+      })).filter((q) => q.question);
       const rawOptions = Array.isArray(params.options) ? params.options : [];
       const options = rawOptions.map((o) => ({
         optionId: String(o.optionId || o.id || ""),
         name: String(o.name || o.label || o.optionId || "Allow"),
         kind: String(o.kind || ""),
       })).filter((o) => o.optionId);
-      if (!options.length) {
+      if (!questions.length && !options.length) {
         options.push(
           { optionId: "allow_once", name: "Allow once", kind: "allow_once" },
           { optionId: "reject_once", name: "Deny", kind: "reject_once" }
         );
       }
-      const title = String(tc.title || params.title || "Tool Permission Requested");
-      const toolName = String(tc.kind || params.toolName || "tool");
+      const isQuestion = questions.length > 0;
+      const title = String(tc.title || params.title || (isQuestion ? (questions[0]?.header || "Input requested") : "Tool Permission Requested"));
+      const toolName = String(tc.kind || params.toolName || (isQuestion ? "ask_question" : "tool"));
       const description = String(
         params.description
+        || (isQuestion ? questions[0]?.question : "")
         || (tc.rawInput ? stringifyCompact(tc.rawInput, 500) : "")
         || ""
       );
       sess.pendingPermissions.set(requestId, {
         requestId,
         rawId: msg.id,
+        kind: isQuestion ? "question" : "approval",
         title,
         toolName,
         description,
+        questions,
         options,
       });
-      sess.currentFocus = `Approval needed: ${title}`;
+      sess.currentFocus = `${isQuestion ? "Question" : "Approval needed"}: ${title}`;
       sess.updateTime = new Date().toISOString();
+      this.onEvent?.({ type: "permission_request", convId: sess.id, kind: isQuestion ? "question" : "approval", title });
+      this.#emitProgress(sess, true);
       return;
     }
 
@@ -312,24 +344,39 @@ export class AcpManager {
     } catch {}
   }
 
-  resolvePermission(convId, requestId, { optionId, cancelled }) {
+  resolvePermission(convId, requestId, { optionId, cancelled, answers = null } = {}) {
     const sess = this.sessions.get(convId);
     if (!sess) throw Object.assign(new Error("ACP session not found"), { statusCode: 404 });
     const rec = sess.pendingPermissions.get(String(requestId));
     if (!rec) throw Object.assign(new Error("Permission request already resolved or expired"), { statusCode: 409 });
     sess.pendingPermissions.delete(String(requestId));
 
-    const outcome = cancelled || !optionId
-      ? { outcome: "cancelled" }
-      : { outcome: "selected", optionId: String(optionId) };
+    let result;
+    if (rec.kind === "question") {
+      const formatted = {};
+      if (!cancelled && answers && typeof answers === "object") {
+        for (const [k, v] of Object.entries(answers)) {
+          formatted[k] = Array.isArray(v) ? v.map((x) => String(x ?? "").trim()).filter(Boolean) : [String(v ?? "").trim()].filter(Boolean);
+        }
+      }
+      result = cancelled
+        ? { outcome: "cancelled", answers: {} }
+        : { outcome: "selected", ...(optionId ? { optionId: String(optionId) } : {}), answers: formatted };
+    } else {
+      const outcome = cancelled || !optionId
+        ? { outcome: "cancelled" }
+        : { outcome: "selected", optionId: String(optionId) };
+      result = { outcome };
+    }
 
     this.sendRaw({
       jsonrpc: "2.0",
       id: rec.rawId,
-      result: { outcome },
+      result,
     });
-    sess.currentFocus = cancelled ? "Permission denied" : "Resuming after approval…";
+    sess.currentFocus = cancelled ? "Request cancelled" : "Resuming after response…";
     sess.updateTime = new Date().toISOString();
+    this.#emitProgress(sess, true);
     return { ok: true, resolvedPopup: true };
   }
 
@@ -475,6 +522,7 @@ export class AcpManager {
       }
       sess.currentFocus = `${st.label}${st.summary && st.summary !== st.label ? " · " + st.summary : ""}`;
     }
+    this.#emitProgress(sess, kind === "session_info_update");
   }
 
   async createSession({ cwd, title, prompt, model }) {
@@ -661,6 +709,8 @@ export class AcpManager {
         } else {
           sess.hasCompletedTurn = true;
         }
+        this.onEvent?.({ type: "turn_completed", convId: sess.id, status: stopReason === "cancelled" ? "stopped" : "completed" });
+        this.#emitProgress(sess, true);
       })
       .catch((err) => {
         assistantTurn.isLive = false;
@@ -670,6 +720,8 @@ export class AcpManager {
         sess.stoppedMidTurn = true;
         sess.stopReason = err && err.message ? err.message : "ACP turn failed";
         sess.updateTime = new Date().toISOString();
+        this.onEvent?.({ type: "turn_completed", convId: sess.id, status: "stopped" });
+        this.#emitProgress(sess, true);
       });
   }
 
@@ -850,9 +902,11 @@ export class AcpManager {
     }));
     const pendingPermissions = Array.from(sess.pendingPermissions.values()).map((p) => ({
       requestId: p.requestId,
+      kind: p.kind || "approval",
       title: p.title,
       toolName: p.toolName,
       description: p.description,
+      questions: Array.isArray(p.questions) ? p.questions : [],
       options: p.options,
     }));
     return {

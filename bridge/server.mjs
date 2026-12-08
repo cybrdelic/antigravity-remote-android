@@ -53,7 +53,7 @@ import {
 
 const execFileAsync = promisify(execFile);
 const readChatFeed = createChatFeedCache({ freshMs: 10_000, staleWaitMs: 40 });
-const acpManager = new AcpManager();
+const acpManager = new AcpManager({ onEvent: (ev) => handleBridgeEvent(ev) });
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const HOME_DIR = os.homedir();
 const CONFIG_PATH = path.join(__dirname, "bridge-config.json");
@@ -795,12 +795,16 @@ async function buildEnrichedProviderUsage() {
           }
         }
       }
+      const hasApiKey = Boolean(process.env.ANTHROPIC_API_KEY && String(process.env.ANTHROPIC_API_KEY).trim());
+      const authMode = hasApiKey ? "api_key" : "cli_session";
+      const authSuffix = hasApiKey ? " · API key auth" : " · Local CLI auth (use API key for SDK commercial terms)";
       p = {
         ...p,
+        authMode,
         plan: claudeMeta.plan || "Claude Code",
-        note: p.windows?.length
+        note: (p.windows?.length
           ? (p.status === "stale" ? "Last captured SDK quota windows (tap Refresh to probe live)." : "Live Claude Agent SDK quota windows.")
-          : (claudeManager.isConfigured() ? "Tap Refresh or send a Claude message to capture live 5h & 7d limits." : "Claude CLI unavailable on bridge."),
+          : (claudeManager.isConfigured() ? "Tap Refresh or send a Claude message to capture live 5h & 7d limits." : "Claude CLI unavailable on bridge.")) + authSuffix,
       };
     } else if (row.id === "codex") {
       p = { ...p, plan: "ChatGPT / Codex", note: p.windows?.length ? "Live Codex app-server rate limits." : "" };
@@ -1500,7 +1504,7 @@ const server = http.createServer(async (req, res) => {
     const url = new URL(req.url || "/", `http://127.0.0.1:${config.port}`);
     const pathname = url.pathname;
 
-    if (req.method === "GET" && pathname === "/health") {
+    if (req.method === "GET" && (pathname === "/health" || (pathname === "/api/health" && isAuthorized(req)))) {
       const curLs = getLiveLsEnv();
       const codexRunning = Array.from(codexManager.liveByRawId.values()).filter((s) => s.running).length;
       const claudeRunning = Array.from(claudeManager.liveByRawId.values()).filter((s) => s.running).length;
@@ -1508,6 +1512,7 @@ const server = http.createServer(async (req, res) => {
         ok: true, bridge: "antigravity-native", authenticated: isAuthorized(req),
         lsConnected: Boolean(curLs.lsAddress && curLs.csrfToken),
         codexEnabled: codexManager.isConfigured(), claudeEnabled: claudeManager.isConfigured(),
+        claudeAuthMode: (process.env.ANTHROPIC_API_KEY && String(process.env.ANTHROPIC_API_KEY).trim()) ? "api_key" : "cli_session",
         codexRunningCount: codexRunning, claudeRunningCount: claudeRunning,
         ...acpManager.getStatusSummary(), ts: new Date().toISOString(),
       });

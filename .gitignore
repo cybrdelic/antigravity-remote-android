@@ -17,6 +17,7 @@ build/
 # Live bridge / language-server tokens & machine-specific defaults
 bridge/bridge-config.json
 bridge/ls-env.json
+bridge/bridge.pid
 res/values/bridge_defaults.xml
 
 # Node & OS artifacts

@@ -3875,7 +3875,8 @@ public class MainActivity extends Activity implements SheetsController.Host {
         // Interactive Approval / User Input card (ACP, Codex, Claude Code)
         if (hasPermCards) {
             Models.PermissionRequestItem perm = payload.pendingPermissions.get(0);
-            String pSig = convId + ":" + perm.requestId + ":" + perm.kind + ":" + perm.title + ":" + perm.options.size() + ":" + perm.questions.size();
+            String pSig = convId + ":" + perm.requestId + ":" + perm.kind + ":" + perm.title + ":"
+                + perm.options.size() + ":" + perm.questions.size() + ":" + payload.pendingPermissions.size();
             if (!pSig.equals(lastPermSig) || cachedPermView == null) {
                 if (cachedPermView != null && cachedPermView.getParent() == chatStreamCol) {
                     chatStreamCol.removeView(cachedPermView);

@@ -1958,6 +1958,16 @@ final class SheetsController {
             }
             hsv.addView(mChips);
             target.addView(hsv);
+            boolean isClaudeProv = "claude".equalsIgnoreCase(provId) || "claude-code".equalsIgnoreCase(provId);
+            if (isClaudeProv && "yolo".equalsIgnoreCase(curAppr)) {
+                TextView yoloNote = UiWidgets.text(ctx,
+                    "Full Bypass auto-approves tools and skips AskUserQuestion prompts; switch to Ask or Auto Edits for interactive questions.",
+                    11f, th.AMBER, false);
+                LinearLayout.LayoutParams ynLp = new LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+                ynLp.topMargin = Theme.dp(ctx, 6);
+                target.addView(yoloNote, ynLp);
+            }
         }
 
         target.addView(UiWidgets.hairline(ctx, th, 6));

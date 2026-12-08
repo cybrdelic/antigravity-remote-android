@@ -67,6 +67,13 @@ final class ConversationProgressDisplayTest {
         eq("Running Gradle build", tr.conversation.currentFocus);
         eq(true, tr.conversation.isRunning());
 
+        JSONObject multiPermJson = new JSONObject("{\"derivedState\":\"waiting_permission\",\"pendingPermissions\":[{\"requestId\":\"r1\",\"kind\":\"approval\",\"title\":\"Run cargo test\",\"options\":[{\"optionId\":\"allow\",\"name\":\"Allow\",\"kind\":\"allow_once\"}]},{\"requestId\":\"r2\",\"kind\":\"question\",\"title\":\"Target\",\"questions\":[{\"id\":\"t\",\"question\":\"Which?\",\"options\":[{\"label\":\"Release\",\"description\":\"Optimized\"}]}]}]}");
+        Models.TranscriptPayload multi = Models.parseTranscript(multiPermJson);
+        eq(2, multi.pendingPermissions.size());
+        eq(2, multi.pendingPermissions.get(0).pendingTotal);
+        eq(2, multi.pendingPermissions.get(1).pendingTotal);
+        eq("Optimized", multi.pendingPermissions.get(1).questions.get(0).optionDescriptions.get(0));
+
         System.out.println(count + " conversation progress display checks passed");
     }
 }

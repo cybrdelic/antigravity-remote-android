@@ -385,6 +385,7 @@ final class Models {
         String title = "";
         String toolName = "";
         String description = "";
+        int pendingTotal = 1;
         final List<PermissionOption> options = new ArrayList<>();
         final List<QuestionSpec> questions = new ArrayList<>();
     }
@@ -985,6 +986,7 @@ final class Models {
                 pr.title = po.optString("title", "Approval Needed");
                 pr.toolName = po.optString("toolName", "tool");
                 pr.description = po.optString("description", "");
+                pr.pendingTotal = permArr.length();
                 parseQuestionsInto(po.optJSONArray("questions"), pr.questions);
                 if (!pr.questions.isEmpty() && "approval".equals(pr.kind)) pr.kind = "question";
                 JSONArray opts = po.optJSONArray("options");
