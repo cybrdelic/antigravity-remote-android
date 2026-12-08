@@ -5,7 +5,7 @@ import path from "node:path";
  * Returns mtimeMs (> 0) if a background task log file exists under convDir/.system_generated/tasks
  * and was modified within maxAgeMs; returns 0 otherwise.
  */
-export function getActiveTaskLogMtimeMs(convDir, taskId, { maxAgeMs = 180_000, nowMs = Date.now() } = {}) {
+export function getActiveTaskLogMtimeMs(convDir, taskId, { maxAgeMs = 900_000, nowMs = Date.now() } = {}) {
   if (!convDir || !taskId) return 0;
   try {
     const shortId = path.basename(String(taskId).trim());
@@ -32,7 +32,7 @@ export function detectRunningDesktopBackgroundTasks(
   {
     convDir = "",
     formatToolPresentGerund = null,
-    maxAgeMs = 180_000,
+    maxAgeMs = 900_000,
     nowMs = Date.now(),
   } = {},
 ) {
@@ -65,14 +65,15 @@ export function detectRunningDesktopBackgroundTasks(
     }
 
     if (row.type === "PLANNER_RESPONSE") {
-      pendingToolCalls = Array.isArray(row.tool_calls)
-        ? row.tool_calls.filter((tc) => tc && tc.name && tc.name !== "update_focus" && tc.name !== "update_steps")
-        : [];
+      pendingToolCalls = Array.isArray(row.tool_calls) ? row.tool_calls.slice() : [];
       continue;
     }
 
     if (row.type === "GENERIC") {
       const paired = pendingToolCalls.shift();
+      if (!paired || !paired.name || paired.name === "update_focus" || paired.name === "update_steps") {
+        continue;
+      }
       if (i >= tailFloor && row.status === "RUNNING" && typeof row.content === "string") {
         const tm = row.content.match(/task id:\s*([^\s\n]+)/i);
         if (tm && tm[1]) {

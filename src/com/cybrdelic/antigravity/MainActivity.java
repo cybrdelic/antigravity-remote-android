@@ -5007,8 +5007,13 @@ public class MainActivity extends Activity implements SheetsController.Host {
                     sendingPrompt = false;
                     updateComposerSendVisual();
                     String errMsg = e.getMessage() != null ? e.getMessage() : "Network error";
-                    boolean transientNet = errMsg.contains("unreachable") || errMsg.contains("connect")
-                        || errMsg.contains("timeout") || errMsg.contains("Socket");
+                    String errLow = errMsg.toLowerCase(Locale.US);
+                    boolean ambiguousDelivery = e instanceof ApiClient.AmbiguousDeliveryException
+                        || errLow.contains("delivery is uncertain");
+                    boolean transientNet = !ambiguousDelivery && (errLow.contains("unreachable")
+                        || errLow.contains("connect") || errLow.contains("refused")
+                        || errLow.contains("timeout") || errLow.contains("timed out")
+                        || errLow.contains("socket"));
                     if (tempConvRef != null) {
                         removeConversationById(tempConvRef.id);
                         renderHomeList();
@@ -5022,7 +5027,11 @@ public class MainActivity extends Activity implements SheetsController.Host {
                         lastRenderedSig = "";
                         renderTranscriptUI(activeTranscript, false);
                     }
-                    if (transientNet && currentConv != null && !currentConv.isEmpty() && atts.isEmpty()) {
+                    if (ambiguousDelivery && currentConv != null && !currentConv.isEmpty()) {
+                        toast("Connection dropped after send — refreshing chat");
+                        if (currentConv.equals(openConvId)) fetchTranscript(currentConv, true);
+                        fetchConversations(false);
+                    } else if (transientNet && currentConv != null && !currentConv.isEmpty() && atts.isEmpty()) {
                         pendingOfflineDrafts.add(new String[]{currentConv, prompt, mdl, eff, appr});
                         if (chatInput != null) chatInput.setText("");
                         draftTexts.remove(currentDraftKey());
@@ -5892,6 +5901,13 @@ public class MainActivity extends Activity implements SheetsController.Host {
                 setComposerTarget("new");
                 String pvName = "codex".equals(selectedProvider) ? "Codex" : ("claude".equals(selectedProvider) ? "Claude" : "Gemini");
                 toast("Composer switched to New chat (" + pvName + ")");
+            }
+            return;
+        }
+        boolean isDesktopGemini = !conv.isCodex() && !conv.isClaude() && !"acp".equalsIgnoreCase(conv.source);
+        if (isDesktopGemini) {
+            if (!selectedModelId.isEmpty() && !selectedModelId.equals(conv.activeModel)) {
+                toast("Model selected for new/continue chats (" + Models.formatModelHuman(selectedModelId) + ")");
             }
             return;
         }

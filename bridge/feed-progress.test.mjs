@@ -7,7 +7,15 @@ import path from "node:path";
 import { EventEmitter } from "node:events";
 import { PassThrough } from "node:stream";
 import { createChatFeedCache } from "./chat-feed-cache.mjs";
-import { createFeedCoordinator, detectRunningDesktopBackgroundTasks, enrichDesktopConversations } from "./feed-progress.mjs";
+import { createFeedCoordinator, detectRunningDesktopBackgroundTasks, enrichDesktopConversations, getActiveTaskLogMtimeMs } from "./feed-progress.mjs";
+import {
+  buildGeminiModelCandidates,
+  buildModelPlaceholderMap,
+  normalizeDesktopConversation,
+  readDesktopLogIncremental,
+  readLiveLsEnv,
+  resolveAgentApiCommand,
+} from "./gemini-helpers.mjs";
 import { CodexManager, codexConvId, detectCodexExternalActivityFromFile } from "./codex-manager.mjs";
 import { ClaudeManager, claudeConvId } from "./claude-manager.mjs";
 
@@ -450,6 +458,159 @@ test("detectCodexExternalActivityFromFile detects active external CLI/IDE turns 
     const done = await detectCodexExternalActivityFromFile(file, Date.now());
     assert.equal(done.working, false);
     assert.equal(done.openCallCount, 0);
+  } finally {
+    await fsp.rm(dir, { recursive: true, force: true });
+  }
+});
+
+test("detectRunningDesktopBackgroundTasks aligns update_steps/update_focus GENERIC rows and keeps 15m quiet task active", async () => {
+  const convDir = await fsp.mkdtemp(path.join(os.tmpdir(), "cybr-align-"));
+  const tasksDir = path.join(convDir, ".system_generated", "tasks");
+  await fsp.mkdir(tasksDir, { recursive: true });
+  const daemonLog = path.join(tasksDir, "task-daemon.log");
+  const buildLog = path.join(tasksDir, "task-1518.log");
+  await fsp.writeFile(daemonLog, "serving\n", "utf8");
+  await fsp.writeFile(buildLog, "baking lightmaps...\n", "utf8");
+
+  const nowMs = Date.now();
+  const sixMinAgo = new Date(nowMs - 6 * 60_000);
+  await fsp.utimes(buildLog, sixMinAgo, sixMinAgo);
+  await fsp.utimes(daemonLog, sixMinAgo, sixMinAgo);
+
+  const rows = [
+    {
+      step_index: 1515,
+      type: "PLANNER_RESPONSE",
+      tool_calls: [
+        { name: "update_steps", args: { steps: "[]" } },
+        { name: "update_focus", args: { focus: "Baking shader cache" } },
+        { name: "run_command", args: { IsDaemon: false, toolSummary: "Bake Mk18 render lighting" } },
+      ],
+    },
+    { step_index: 1516, type: "GENERIC", status: "DONE", content: "ok" },
+    { step_index: 1517, type: "GENERIC", status: "DONE", content: "ok" },
+    { step_index: 1518, type: "GENERIC", status: "RUNNING", content: "Tool is running as a background task with task id: conv/task-1518" },
+    {
+      step_index: 1519,
+      type: "PLANNER_RESPONSE",
+      tool_calls: [
+        { name: "update_focus", args: { focus: "Daemon step" } },
+        { name: "run_command", args: { IsDaemon: true, toolSummary: "Dev server" } },
+      ],
+    },
+    { step_index: 1520, type: "GENERIC", status: "DONE", content: "ok" },
+    { step_index: 1521, type: "GENERIC", status: "RUNNING", content: "Tool is running as a background task with task id: conv/task-daemon" },
+  ];
+
+  try {
+    assert.ok(getActiveTaskLogMtimeMs(convDir, "conv/task-1518", { nowMs }) > 0);
+    const active = detectRunningDesktopBackgroundTasks(rows, {
+      convDir,
+      nowMs,
+      formatToolPresentGerund: (_n, args) => `Running ${args.toolSummary}`,
+    });
+    assert.equal(active.runningTasks.length, 1);
+    assert.equal(active.runningTasks[0].taskId, "conv/task-1518");
+    assert.equal(active.runningTasks[0].focus, "Running Bake Mk18 render lighting");
+  } finally {
+    await fsp.rm(convDir, { recursive: true, force: true });
+  }
+});
+
+test("gemini-helpers resolve direct exe, reload updated ls-env, map placeholders, and read logs incrementally", async () => {
+  const dir = await fsp.mkdtemp(path.join(os.tmpdir(), "cybr-gem-"));
+  try {
+    const exePath = path.join(dir, "language_server.exe");
+    const batPath = path.join(dir, "agentapi.bat");
+    await fsp.writeFile(exePath, "", "utf8");
+    await fsp.writeFile(batPath, `@echo off\r\n"${exePath}" agentapi %*\r\n`, "utf8");
+
+    const resolved = resolveAgentApiCommand(batPath);
+    assert.equal(resolved.direct, true);
+    assert.equal(resolved.command, exePath);
+    assert.deepEqual(resolved.prefixArgs, ["agentapi"]);
+
+    const envPath = path.join(dir, "ls-env.json");
+    await fsp.writeFile(envPath, JSON.stringify({ lsAddress: "127.0.0.1:1001", csrfToken: "tok1" }), "utf8");
+    const firstEnv = readLiveLsEnv(envPath, { env: {} });
+    assert.equal(firstEnv.lsAddress, "127.0.0.1:1001");
+
+    const futureTime = new Date(Date.now() + 2000);
+    await fsp.writeFile(envPath, JSON.stringify({ lsAddress: "127.0.0.1:2002", csrfToken: "tok2" }), "utf8");
+    await fsp.utimes(envPath, futureTime, futureTime);
+    const reloadedEnv = readLiveLsEnv(envPath, { env: {}, prevState: firstEnv });
+    assert.equal(reloadedEnv.lsAddress, "127.0.0.1:2002");
+    assert.equal(reloadedEnv.csrfToken, "tok2");
+    assert.equal(reloadedEnv.reloaded, true);
+
+    const placeholders = buildModelPlaceholderMap([
+      { label: "Gemini 4 Neon (XHigh)", modelOrAlias: { model: "MODEL_PLACEHOLDER_M535" } },
+    ]);
+    assert.deepEqual(
+      buildGeminiModelCandidates("gemini-4-neon-xhigh", () => "pro", placeholders),
+      ["gemini-4-neon-xhigh", "MODEL_PLACEHOLDER_M535", "pro"],
+    );
+
+    const norm = normalizeDesktopConversation(
+      { id: "g1", annotations: { title: "Shader Fix" } },
+      { model: "gemini-4-neon-high", runState: "RUN_STATE_RUNNING", telemetry: { derivedState: "running" } },
+    );
+    assert.equal(norm.provider, "gemini");
+    assert.equal(norm.providerLabel, "Gemini");
+    assert.equal(norm.source, "desktop");
+    assert.equal(norm.annotations.model, "gemini-4-neon-high");
+    assert.equal(norm.telemetry.derivedState, "running");
+
+    const convDir = path.join(dir, "g1");
+    const logsDir = path.join(convDir, ".system_generated", "logs");
+    await fsp.mkdir(logsDir, { recursive: true });
+    const logPath = path.join(logsDir, "transcript.jsonl");
+    await fsp.writeFile(
+      logPath,
+      [
+        JSON.stringify({ step_index: 0, type: "USER_INPUT", content: "Hello", truncated_fields: ["content"] }),
+        JSON.stringify({ step_index: 1, type: "PLANNER_RESPONSE", content: "Working", truncated_fields: ["content"] }),
+        JSON.stringify({ step_index: 2, type: "PLANNER_RESPONSE", content: "Recent", truncated_fields: ["content"] }),
+      ].join("\n") + "\n",
+      "utf8",
+    );
+    const cacheMap = new Map();
+    const fullCalls = [];
+    const mockReadFull = (_dir, needed) => {
+      fullCalls.push(Array.from(needed).sort((a, b) => a - b));
+      const m = new Map();
+      for (const k of needed) m.set(k, { step_index: k, content: `full-${k}` });
+      return m;
+    };
+
+    const firstRead = readDesktopLogIncremental({
+      convId: "g1",
+      convDir,
+      logPath,
+      cacheMap,
+      recentFullOnly: true,
+      recentRowWindow: 1,
+      readFullLines: mockReadFull,
+    });
+    assert.equal(firstRead.rows.length, 3);
+    assert.deepEqual(fullCalls[0], [2]);
+
+    await fsp.appendFile(
+      logPath,
+      JSON.stringify({ step_index: 3, type: "PLANNER_RESPONSE", content: "Next", truncated_fields: ["content"] }) + "\n",
+      "utf8",
+    );
+    const secondRead = readDesktopLogIncremental({
+      convId: "g1",
+      convDir,
+      logPath,
+      cacheMap,
+      recentFullOnly: true,
+      recentRowWindow: 1,
+      readFullLines: mockReadFull,
+    });
+    assert.equal(secondRead.rows.length, 4);
+    assert.deepEqual(fullCalls[1], [3]);
   } finally {
     await fsp.rm(dir, { recursive: true, force: true });
   }

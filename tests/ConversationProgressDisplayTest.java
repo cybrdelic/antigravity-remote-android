@@ -53,6 +53,20 @@ final class ConversationProgressDisplayTest {
         eq(true, q.isWaiting());
         eq("Confirm prod target?", q.displayPreview());
 
+        JSONObject trJson = new JSONObject()
+            .put("derivedState", "running")
+            .put("isWorking", true)
+            .put("latestFocus", "Running Gradle build")
+            .put("statusLabel", "Working")
+            .put("statusDetail", "Executing task")
+            .put("conversation", new JSONObject()
+                .put("id", "conv-gem-1")
+                .put("provider", "gemini")
+                .put("state", new JSONObject().put("runState", "RUN_STATE_RUNNING")));
+        Models.TranscriptPayload tr = Models.parseTranscript(trJson);
+        eq("Running Gradle build", tr.conversation.currentFocus);
+        eq(true, tr.conversation.isRunning());
+
         System.out.println(count + " conversation progress display checks passed");
     }
 }

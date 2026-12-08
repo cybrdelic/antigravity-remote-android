@@ -1418,7 +1418,7 @@ final class ApiClient {
         return false;
     }
 
-    private static final class AmbiguousDeliveryException extends Exception {
+    static final class AmbiguousDeliveryException extends Exception {
         AmbiguousDeliveryException(String msg) { super(msg); }
     }
 

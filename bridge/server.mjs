@@ -21,7 +21,17 @@ import { executeGitAction, inspectGitRepos } from "./git-workspace.mjs";
 import { buildHandoffPrompt, buildSseHub, cleanTitle, listProviderCommands, parseTaskLogTail } from "./conversation-tools.mjs";
 
 import { createChatFeedCache } from "./chat-feed-cache.mjs";
+import { createLocalGeminiFeed } from "./local-antigravity-feed.mjs";
 import { createFeedCoordinator, detectRunningDesktopBackgroundTasks, enrichDesktopConversations } from "./feed-progress.mjs";
+import {
+  buildGeminiModelCandidates,
+  buildModelPlaceholderMap,
+  isLsConnectionError,
+  normalizeDesktopConversation,
+  readDesktopLogIncremental,
+  readLiveLsEnv,
+  resolveAgentApiCommand,
+} from "./gemini-helpers.mjs";
 
 const execFileAsync = promisify(execFile);
 const readChatFeed = createChatFeedCache();
@@ -31,16 +41,20 @@ const HOME_DIR = os.homedir();
 const CONFIG_PATH = path.join(__dirname, "bridge-config.json");
 const LS_ENV_PATH = path.join(__dirname, "ls-env.json");
 const BRAIN_ROOT = process.env.ANTIGRAVITY_BRAIN_ROOT || path.join(HOME_DIR, ".gemini", "antigravity", "brain");
+const localGeminiHistory = createLocalGeminiFeed({brainRoot:BRAIN_ROOT, annotationsRoot:path.join(path.dirname(BRAIN_ROOT),"annotations"),conversationsRoot:path.join(path.dirname(BRAIN_ROOT),"conversations")});
 const SCRATCH_ROOT = process.env.ANTIGRAVITY_SCRATCH_ROOT || path.join(HOME_DIR, ".gemini", "antigravity", "scratch");
 const AGENTAPI_BAT = process.env.ANTIGRAVITY_AGENTAPI_BAT || path.join(HOME_DIR, ".gemini", "antigravity", "bin", "agentapi.bat");
 
 const artifactCache = new Map();
 const quickCache = new Map();
 const transcriptCache = new Map();
+const logParseCache = new Map();
+const desktopConvCache = new Map();
 const desktopFeedPreviews = new Map();
 let desktopFeedPreviewJob = null;
 const DESKTOP_FEED_TAIL_BYTES = 64 * 1024;
 let usageMemo = { ts: 0, sig: "", data: null };
+let lsModelPlaceholderBySlug = new Map();
 
 function safeStatSig(targetPath) {
   try {
@@ -179,31 +193,14 @@ function loadOrCreateConfig() {
   return cfg;
 }
 
-function resolveLsEnv() {
-  let lsAddress = process.env.ANTIGRAVITY_LS_ADDRESS || "";
-  let csrfToken = process.env.ANTIGRAVITY_CSRF_TOKEN || "";
-  if (lsAddress && csrfToken) {
-    try {
-      fs.writeFileSync(
-        LS_ENV_PATH,
-        JSON.stringify({ lsAddress, csrfToken, updatedAt: new Date().toISOString() }, null, 2),
-        "utf8"
-      );
-    } catch {}
-    return { lsAddress, csrfToken };
-  }
-  try {
-    if (fs.existsSync(LS_ENV_PATH)) {
-      const saved = JSON.parse(fs.readFileSync(LS_ENV_PATH, "utf8"));
-      lsAddress = lsAddress || saved.lsAddress || "";
-      csrfToken = csrfToken || saved.csrfToken || "";
-    }
-  } catch {}
-  return { lsAddress, csrfToken };
+function getLiveLsEnv(force = false) {
+  const next = readLiveLsEnv(LS_ENV_PATH, { prevState: lsEnv, force });
+  lsEnv = { lsAddress: next.lsAddress, csrfToken: next.csrfToken, mtimeMs: next.mtimeMs };
+  return lsEnv;
 }
 
 const config = loadOrCreateConfig();
-let lsEnv = resolveLsEnv();
+let lsEnv = readLiveLsEnv(LS_ENV_PATH);
 const providerHistory = new ProviderHistory(config.providerHistory);
 const providerAnnotations = new ProviderAnnotations();
 const nativeHistoryConfig = config.providerHistory?.native || {};
@@ -238,7 +235,7 @@ feedCoordinator.watchDirectory({
   scopePrefix: "desktop:",
   emitTranscriptDirty: true,
   delayMs: 180,
-  shouldInvalidateFeed: (convId) => Boolean(convId && !quickCache.has(convId)),
+  shouldInvalidateFeed: (convId) => Boolean(convId),
   extractConvId: (rel) => {
     const convId = rel.split("/")[0] || "";
     return (!convId || convId.startsWith("_") || convId.startsWith(".")) ? "" : convId;
@@ -439,7 +436,7 @@ const providerUsage = (codexManager.isConfigured() || claudeManager.isConfigured
           }
         },
         gemini: async () => {
-          const liveLs = await antigravityRead({ resolveEnv: () => (lsEnv.lsAddress && lsEnv.csrfToken ? lsEnv : resolveLsEnv()) });
+          const liveLs = await antigravityRead({ resolveEnv: () => getLiveLsEnv() });
           if (liveLs?.windows?.length) return liveLs;
           try { return await readUsageCapture("gemini"); } catch (e) {
             return {
@@ -483,33 +480,21 @@ const ANTIGRAVITY_CURATED_MODELS = [
 ];
 
 async function fetchLsUserStatus() {
-  if (!lsEnv.lsAddress || !lsEnv.csrfToken) lsEnv = resolveLsEnv();
-  if (!lsEnv.lsAddress || !lsEnv.csrfToken) return null;
-  const addr = lsEnv.lsAddress.replace(/^localhost:/i, "127.0.0.1:");
-  const ac = new AbortController();
-  const timer = setTimeout(() => ac.abort(), 2200);
   try {
-    const res = await fetch(`http://${addr}/exa.language_server_pb.LanguageServerService/GetUserStatus`, {
-      method: "POST",
-      signal: ac.signal,
-      headers: {
-        "Content-Type": "application/json",
-        "Connect-Protocol-Version": "1",
-        "x-antigravity-csrf-token": lsEnv.csrfToken,
-      },
-      body: "{}",
-    });
-    if (!res.ok) return null;
-    return await res.json();
+    const resp = await postLsRpc("exa.language_server_pb.LanguageServerService/GetUserStatus", {}, { timeoutMs: 2500 });
+    const configs = resp?.userStatus?.cascadeModelConfigData?.clientModelConfigs;
+    if (Array.isArray(configs) && configs.length) {
+      lsModelPlaceholderBySlug = buildModelPlaceholderMap(configs);
+    }
+    return resp;
   } catch {
     return null;
-  } finally {
-    clearTimeout(timer);
   }
 }
 
 async function buildGeminiModelCatalog() {
-  const canLaunch = Boolean(lsEnv.lsAddress || acpManager.isInstalled());
+  const curLs = getLiveLsEnv();
+  const canLaunch = Boolean(curLs.lsAddress || acpManager.isInstalled());
   const [acpRaw, userStatusResp] = await Promise.all([
     acpManager.isInstalled() ? acpManager.discoverAvailableModels().catch(() => []) : Promise.resolve([]),
     fetchLsUserStatus().catch(() => null),
@@ -574,60 +559,98 @@ const providerModels = createProviderModelService({
   launchEnabled: {
     codex: codexManager.isConfigured(),
     "claude-code": claudeManager.isConfigured(),
-    gemini: Boolean(lsEnv.lsAddress || acpManager.isInstalled()),
+    gemini: Boolean(getLiveLsEnv().lsAddress || acpManager.isInstalled()),
     antigravity: acpManager.isInstalled(),
   },
 });
 
-async function callConversationService(method, body = {}, signal) {
-  if (!lsEnv.lsAddress || !lsEnv.csrfToken) {
-    lsEnv = resolveLsEnv();
-  }
-  if (!lsEnv.lsAddress || !lsEnv.csrfToken) {
+async function postLsRpc(servicePath, body = {}, { signal = null, timeoutMs = 12000 } = {}) {
+  let curLs = getLiveLsEnv();
+  if (!curLs.lsAddress || !curLs.csrfToken) {
     throw new Error("ANTIGRAVITY_LS_ADDRESS or ANTIGRAVITY_CSRF_TOKEN is unavailable");
   }
-  const addr = lsEnv.lsAddress.replace(/^localhost:/i, "127.0.0.1:");
-  const url = `http://${addr}/product.v1.ConversationService/${method}`;
-  const res = await fetch(url, {
-    method: "POST",
-    headers: {
-      "Content-Type": "application/json",
-      "Connect-Protocol-Version": "1",
-      "x-antigravity-csrf-token": lsEnv.csrfToken,
-    },
-    body: JSON.stringify(body),
-    signal,
-  });
-  const text = await res.text();
-  if (!res.ok) {
-    throw new Error(`ConversationService/${method} HTTP ${res.status}: ${text.slice(0, 300)}`);
+  const invoke = async (envObj) => {
+    const addr = envObj.lsAddress.replace(/^localhost:/i, "127.0.0.1:");
+    const url = `http://${addr}/${servicePath}`;
+    const effSignal = signal || AbortSignal.timeout(timeoutMs);
+    const res = await fetch(url, {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        "Connect-Protocol-Version": "1",
+        "x-antigravity-csrf-token": envObj.csrfToken,
+      },
+      body: JSON.stringify(body),
+      signal: effSignal,
+    });
+    const text = await res.text();
+    if (!res.ok) {
+      const err = new Error(`${servicePath} HTTP ${res.status}: ${text.slice(0, 300)}`);
+      err.status = res.status;
+      throw err;
+    }
+    return text ? JSON.parse(text) : {};
+  };
+
+  try {
+    return await invoke(curLs);
+  } catch (err) {
+    if (!signal?.aborted && isLsConnectionError(err)) {
+      const refreshed = getLiveLsEnv(true);
+      if (refreshed.lsAddress && refreshed.csrfToken && (refreshed.lsAddress !== curLs.lsAddress || refreshed.csrfToken !== curLs.csrfToken)) {
+        return await invoke(refreshed);
+      }
+    }
+    throw err;
   }
-  return text ? JSON.parse(text) : {};
+}
+
+async function callConversationService(method, body = {}, signal) {
+  return postLsRpc(`product.v1.ConversationService/${method}`, body, { signal, timeoutMs: 12000 });
 }
 
 async function runAgentApi(args) {
-  if (!lsEnv.lsAddress || !lsEnv.csrfToken) {
-    lsEnv = resolveLsEnv();
-  }
-  if (!lsEnv.lsAddress || !lsEnv.csrfToken) {
+  let curLs = getLiveLsEnv();
+  if (!curLs.lsAddress || !curLs.csrfToken) {
     throw new Error("ANTIGRAVITY_LS_ADDRESS or ANTIGRAVITY_CSRF_TOKEN is unavailable");
   }
-  if (!fs.existsSync(AGENTAPI_BAT)) {
-    throw new Error("agentapi.bat not found on host");
+  const target = resolveAgentApiCommand(AGENTAPI_BAT);
+  if (!target) {
+    throw new Error("agentapi executable / wrapper not found on host");
   }
-  const env = {
-    ...process.env,
-    ANTIGRAVITY_LS_ADDRESS: lsEnv.lsAddress,
-    ANTIGRAVITY_CSRF_TOKEN: lsEnv.csrfToken,
-  };
-  delete env.ANTIGRAVITY_CONVERSATION_ID;
 
-  const { stdout, stderr } = await execFileAsync("cmd.exe", ["/c", AGENTAPI_BAT, ...args], {
-    env,
-    timeout: 15000,
-    windowsHide: true,
-    maxBuffer: 1024 * 1024,
-  });
+  const execWithEnv = async (envObj) => {
+    const env = {
+      ...process.env,
+      ANTIGRAVITY_LS_ADDRESS: envObj.lsAddress,
+      ANTIGRAVITY_CSRF_TOKEN: envObj.csrfToken,
+    };
+    delete env.ANTIGRAVITY_CONVERSATION_ID;
+    return await execFileAsync(target.command, [...target.prefixArgs, ...args], {
+      env,
+      shell: false,
+      timeout: 45000,
+      windowsHide: true,
+      maxBuffer: 2 * 1024 * 1024,
+    });
+  };
+
+  let stdout = "";
+  let stderr = "";
+  try {
+    ({ stdout, stderr } = await execWithEnv(curLs));
+  } catch (err) {
+    if (isLsConnectionError(err)) {
+      const refreshed = getLiveLsEnv(true);
+      if (refreshed.lsAddress && refreshed.csrfToken && (refreshed.lsAddress !== curLs.lsAddress || refreshed.csrfToken !== curLs.csrfToken)) {
+        ({ stdout, stderr } = await execWithEnv(refreshed));
+      } else {
+        throw err;
+      }
+    } else {
+      throw err;
+    }
+  }
   const txt = String(stdout || "").trim();
   if (txt) {
     try {
@@ -669,15 +692,16 @@ function inferContextLimit(model) {
 // modelFamilyLabel is imported from ./usage-aggregator.mjs
 
 async function createConversationWithFallback(payload) {
-  try {
-    return await callConversationService("CreateConversation", payload);
-  } catch (err) {
-    const fallbackTier = resolveModelParam(payload.model);
-    if (fallbackTier !== payload.model) {
-      return await callConversationService("CreateConversation", { ...payload, model: fallbackTier });
+  const candidates = buildGeminiModelCandidates(payload.model, resolveModelParam, lsModelPlaceholderBySlug);
+  let lastErr = null;
+  for (const modelCandidate of candidates) {
+    try {
+      return await callConversationService("CreateConversation", { ...payload, model: modelCandidate });
+    } catch (err) {
+      lastErr = err;
     }
-    throw err;
   }
+  throw lastErr;
 }
 
 function unquoteArg(val) {
@@ -840,7 +864,7 @@ function formatToolPresentGerund(name, rawArgs) {
   return `Running ${humanizeToolName(name)}`;
 }
 
-function isTaskLogRecentlyActive(convDir, taskId, maxAgeMs = 180_000) {
+function isTaskLogRecentlyActive(convDir, taskId, maxAgeMs = 900_000) {
   if (!convDir || !taskId) return false;
   try {
     const shortId = path.basename(String(taskId).trim());
@@ -1079,7 +1103,7 @@ function readFullLinesMap(convDir, neededIndices) {
   const fullPath = path.join(convDir, ".system_generated", "logs", "transcript_full.jsonl");
   if (!fs.existsSync(fullPath)) return map;
   try {
-    const tail = readTailLinesSync(fullPath, 384 * 1024);
+    const tail = readTailLinesSync(fullPath, 512 * 1024);
     for (let i = tail.lines.length - 1; i >= 0; i--) {
       const line = tail.lines[i];
       if (!line) continue;
@@ -1564,8 +1588,14 @@ function parseTranscriptQuick(convId, runState = "RUN_STATE_IDLE") {
                 questionSummary = String(parsedQs[0].question).slice(0, 88);
               }
             }
-            if ((tc.name === "write_file" || tc.name === "write_to_file") && tc.args && String(tc.args.Path || tc.args.AbsolutePath || "").toLowerCase().includes("implementation_plan.md")) {
-              lastHadPlan = true;
+            if (tc.name === "write_file" || tc.name === "write_to_file" || tc.name === "edit_file" || tc.name === "replace_file_content" || tc.name === "multi_replace_file_content") {
+              const targetPathLow = String(tc.args?.Path || tc.args?.AbsolutePath || tc.args?.TargetFile || "").toLowerCase();
+              const isBrainDoc = targetPathLow.includes("\\brain\\") || targetPathLow.includes("/brain/");
+              if (targetPathLow.includes("implementation_plan.md")) {
+                lastHadPlan = true;
+              } else if (targetPathLow.includes("walkthrough.md") || (targetPathLow && !isBrainDoc)) {
+                lastHadPlan = false;
+              }
             }
           }
         }
@@ -1687,8 +1717,11 @@ function finalizeFileChanges(map) {
   return out;
 }
 
-function parseTranscriptFull(convId, afterStep = -1, runState = "RUN_STATE_IDLE") {
+function parseTranscriptFull(convId, afterStep = -1, runState = "RUN_STATE_IDLE", options = {}) {
   const isRunning = runState === "RUN_STATE_RUNNING";
+  const recentFullOnly = Boolean(options?.recentFullOnly);
+  const recentRowWindow = Number(options?.recentRowWindow) || 180;
+  const cacheMode = recentFullOnly ? "recent" : "all";
   const convDir = path.join(BRAIN_ROOT, convId);
   const logPath = path.join(convDir, ".system_generated", "logs", "transcript.jsonl");
   const fullPath = path.join(convDir, ".system_generated", "logs", "transcript_full.jsonl");
@@ -1706,7 +1739,7 @@ function parseTranscriptFull(convId, afterStep = -1, runState = "RUN_STATE_IDLE"
       }
     } catch {}
   }
-  const cacheSig = `${runState}|${safeStatSig(logPath)}|${safeStatSig(fullPath)}|${safeStatSig(convDir)}|${safeStatSig(scratchDir)}|${liveTaskSig}`;
+  const cacheSig = `${cacheMode}|${runState}|${safeStatSig(logPath)}|${safeStatSig(fullPath)}|${safeStatSig(convDir)}|${safeStatSig(scratchDir)}|${liveTaskSig}`;
   if (afterStep === -1) {
     const cached = transcriptCache.get(convId);
     if (cached && cached.sig === cacheSig) {
@@ -1763,34 +1796,16 @@ function parseTranscriptFull(convId, afterStep = -1, runState = "RUN_STATE_IDLE"
     };
   }
 
-  const raw = fs.readFileSync(logPath, "utf8");
-  const lines = raw.split(/\r?\n/).filter(Boolean);
-  const rows = [];
-  const neededFull = new Set();
-  const taskDoneMap = new Map();
-
-  for (let i = 0; i < lines.length; i++) {
-    try {
-      const obj = JSON.parse(lines[i]);
-      rows.push(obj);
-      if (
-        Array.isArray(obj.truncated_fields) &&
-        (obj.truncated_fields.includes("content") ||
-          obj.truncated_fields.includes("thinking") ||
-          obj.truncated_fields.includes("tool_calls"))
-      ) {
-        neededFull.add(i);
-      }
-      if (obj.type === "SYSTEM_MESSAGE" && typeof obj.content === "string") {
-        const m = obj.content.match(/Task id "([^"]+)" finished with result:\s*([\s\S]*?)(?:\nLog:|$)/);
-        if (m && m[1]) {
-          taskDoneMap.set(m[1].trim(), m[2].trim());
-        }
-      }
-    } catch {}
-  }
-
-  const fullMap = readFullLinesMap(convDir, neededFull);
+  const { rows, fullMap, taskDoneMap } = readDesktopLogIncremental({
+    convId,
+    convDir,
+    logPath,
+    cacheMap: logParseCache,
+    afterStep: Number.isFinite(afterStep) ? afterStep : -1,
+    recentFullOnly,
+    recentRowWindow,
+    readFullLines: readFullLinesMap,
+  });
   const items = [];
   const allChangesMap = new Map();
 
@@ -2065,6 +2080,12 @@ function parseTranscriptFull(convId, afterStep = -1, runState = "RUN_STATE_IDLE"
         if (toolItem.kind === "question") lastHadQuestion = true;
         if (toolItem.kind === "artifact" && toolItem.fileName && toolItem.fileName.toLowerCase() === "implementation_plan.md") {
           lastHadPlan = true;
+        } else if (
+          toolItem.kind === "edit"
+          || toolItem.kind === "write"
+          || (toolItem.kind === "artifact" && toolItem.fileName && toolItem.fileName.toLowerCase() === "walkthrough.md")
+        ) {
+          lastHadPlan = false;
         }
 
         pending.steps.push(toolItem);
@@ -2181,8 +2202,9 @@ function parseTranscriptFull(convId, afterStep = -1, runState = "RUN_STATE_IDLE"
 
   const payload = {
     items,
-    latestFocus: statusMeta.derivedState === "running" && !latestFocus && runningBgTasks[0]?.summary
-      ? `Running ${runningBgTasks[0].summary}` : latestFocus,
+    latestFocus: latestFocus || (statusMeta.derivedState === "running"
+      ? (statusMeta.statusDetail || (runningBgTasks[0]?.summary ? `Running ${runningBgTasks[0].summary}` : ""))
+      : ""),
     activeSteps,
     artifacts,
     media: Array.from(mediaMap.values()),
@@ -3058,13 +3080,14 @@ const server = http.createServer(async (req, res) => {
     const pathname = url.pathname;
 
     if (req.method === "GET" && pathname === "/health") {
+      const curLs = getLiveLsEnv();
       const codexRunning = Array.from(codexManager.liveByRawId.values()).filter((s) => s.running).length;
       const claudeRunning = Array.from(claudeManager.liveByRawId.values()).filter((s) => s.running).length;
       return sendJson(res, 200, {
         ok: true,
         bridge: "antigravity-native",
         authenticated: isAuthorized(req),
-        lsConnected: Boolean(lsEnv.lsAddress && lsEnv.csrfToken),
+        lsConnected: Boolean(curLs.lsAddress && curLs.csrfToken),
         codexEnabled: codexManager.isConfigured(),
         claudeEnabled: claudeManager.isConfigured(),
         codexRunningCount: codexRunning,
@@ -3209,7 +3232,9 @@ const server = http.createServer(async (req, res) => {
         Object.assign(nextCursors, result.data.nextCursors);
       }
       const data = desktop.available ? desktop.data : {};
-      const feedStatus = results.some(result => result.delayed) ? "partial" : "ready";
+      const localDesktopRows = !desktop.available && !includeArchived ? localGeminiHistory.list().slice(0, pageSize) : [];
+      if (localDesktopRows.length) errors.push("Gemini: showing locally stored history while live sync is unavailable");
+      const feedStatus = results.some(result => result.delayed || !result.available) ? "partial" : "ready";
       const convs = Array.isArray(data.conversations) ? data.conversations : [];
       scheduleDesktopFeedPreviews(convs);
       const enriched = enrichDesktopConversations(convs, {
@@ -3219,13 +3244,28 @@ const server = http.createServer(async (req, res) => {
         desktopFeedPreviews,
         providerAnnotations,
         extraConvIds: feedCoordinator.recentlyTouchedIds,
+      }).map((c) => {
+        const norm = normalizeDesktopConversation(c);
+        if (norm.id) lruSet(desktopConvCache, norm.id, norm, 250);
+        return norm;
       });
       const acpItems = acpManager.listConversationsAsBridgeItems(includeArchived).map((item) => ({
         ...item,
         provider: "gemini",
         providerLabel: "Gemini ACP",
       }));
-      const allConvs = [...acpItems, ...enriched, ...nativeRows].map((c) => {
+      const existingDesktopIds = new Set([...acpItems, ...enriched].map(c=>c.id));
+      const localCandidates = localDesktopRows.filter((c) => !existingDesktopIds.has(c.id));
+      scheduleDesktopFeedPreviews(localCandidates);
+      const localWithPreview = enrichDesktopConversations(localCandidates, {
+        parseQuick: parseTranscriptQuick,
+        deriveStatusMetadata,
+        quickCache,
+        desktopFeedPreviews,
+        providerAnnotations,
+        extraConvIds: feedCoordinator.recentlyTouchedIds,
+      }).map((c) => normalizeDesktopConversation(c, { providerLabel: c.providerLabel || "Gemini (local history)" }));
+      const allConvs = [...acpItems, ...enriched, ...localWithPreview, ...nativeRows].map((c) => {
         const qCount = messageQueue.getQueue(c.id).items.length;
         return qCount > 0 ? { ...c, queuedCount: qCount } : c;
       });
@@ -3395,21 +3435,30 @@ const server = http.createServer(async (req, res) => {
       }
       if (Array.isArray(body.tags) && body.tags.length) payload.tags = body.tags;
       const data = await createConversationWithFallback(payload);
-      readChatFeed.invalidate();
+      readChatFeed.invalidate("desktop:");
       const newConvId = data?.conversationId || data?.conversation?.id || "";
-      sseHub.emit("conversations_dirty", { convId: newConvId });
+      const normConv = normalizeDesktopConversation(data?.conversation || (data?.id ? data : {}), {
+        id: newConvId,
+        title: payload.title || promptText.slice(0, 72),
+        model: payload.model,
+        projectId: payload.projectId || "",
+        runState: "RUN_STATE_RUNNING",
+        updateTime: new Date().toISOString(),
+        telemetry: {
+          activeModel: payload.model,
+          derivedState: "running",
+          statusLabel: "Working",
+          isWorking: true,
+          activeSinceMs: Date.now(),
+        },
+      });
+      if (newConvId) {
+        lruSet(desktopConvCache, newConvId, normConv, 250);
+        sseHub.emit("conversations_dirty", { convId: newConvId });
+      }
       return sendJson(res, 200, {
         ...data,
-        ...(newConvId && !data?.conversation ? {
-          conversation: {
-            id: newConvId,
-            provider: "gemini",
-            providerLabel: "Gemini",
-            annotations: { title: payload.title || promptText.slice(0, 72) },
-            metadata: { ...(payload.projectId ? { projectId: payload.projectId } : {}) },
-            state: { runState: "RUN_STATE_RUNNING", updateTime: new Date().toISOString() },
-          },
-        } : {}),
+        ...(newConvId ? { conversationId: newConvId, conversation: normConv } : {}),
       });
     }
 
@@ -3465,11 +3514,32 @@ const server = http.createServer(async (req, res) => {
         return ro ? sendJson(res, 200, { ...ro, queue: messageQueue.getQueue(id) }) : sendJson(res, 404, { error: "Claude transcript unavailable." });
       }
       const afterStep = Number(url.searchParams.get("afterStep") ?? -1);
-      const convData = await callConversationService("GetConversation", { conversationId: id }, AbortSignal.timeout(1500)).catch(() => ({}));
-      const conv = convData.conversation || convData || {};
-      if (conv && typeof conv === "object") conv.source = "desktop";
-      const runState = (conv && conv.state && conv.state.runState) || "RUN_STATE_IDLE";
-      const parsed = parseTranscriptFull(id, Number.isFinite(afterStep) ? afterStep : -1, runState);
+      let lsOk = false;
+      const convData = await callConversationService("GetConversation", { conversationId: id }, AbortSignal.timeout(4500))
+        .then((resp) => {
+          lsOk = true;
+          return resp;
+        })
+        .catch(() => ({}));
+      const rawLsConv = convData.conversation || (convData.id ? convData : null);
+      const cachedConv = desktopConvCache.get(id) || localGeminiHistory.find(id) || null;
+      let conv = normalizeDesktopConversation(rawLsConv || cachedConv || {}, { id });
+      if (lsOk && rawLsConv) {
+        lruSet(desktopConvCache, id, conv, 250);
+      }
+      let runState = (conv && conv.state && conv.state.runState) || "RUN_STATE_IDLE";
+      if (!lsOk && runState !== "RUN_STATE_RUNNING") {
+        const quick = parseTranscriptQuick(id, cachedConv?.state?.runState || "RUN_STATE_IDLE");
+        const freshMs = quick.logMtimeMs ? (Date.now() - quick.logMtimeMs) : Infinity;
+        if (quick.isPendingTurnActivity && freshMs < 30_000) {
+          runState = "RUN_STATE_RUNNING";
+          conv = normalizeDesktopConversation(conv, { runState });
+        }
+      }
+      const afterStepVal = Number.isFinite(afterStep) ? afterStep : -1;
+      const parsed = parseTranscriptFull(id, afterStepVal, runState, {
+        recentFullOnly: afterStepVal === -1 && Boolean(limit) && !cursor,
+      });
 
       if (parsed.subagents && parsed.subagents.length > 0) {
         parsed.subagents = parsed.subagents.map((s) => {
@@ -3486,12 +3556,23 @@ const server = http.createServer(async (req, res) => {
       }
 
       const desktopAnn = providerAnnotations.get(id) || {};
-      if (desktopAnn.model) {
-        if (parsed.context) parsed.context.activeModel = desktopAnn.model;
-        if (conv && typeof conv === "object") {
-          conv.annotations = { ...(conv.annotations || {}), model: desktopAnn.model };
-        }
+      if (desktopAnn.model && parsed.context && !parsed.context.activeModel) {
+        parsed.context.activeModel = desktopAnn.model;
       }
+      conv = normalizeDesktopConversation(conv, {
+        id,
+        runState,
+        telemetry: {
+          activeModel: parsed.context?.activeModel || conv?.annotations?.model || "",
+          currentFocus: parsed.latestFocus || "",
+          derivedState: parsed.derivedState || "idle",
+          statusLabel: parsed.statusLabel || "Idle",
+          statusDetail: parsed.statusDetail || "",
+          isWorking: parsed.derivedState === "running",
+          activeSinceMs: parsed.activeSinceMs || 0,
+          stepCount: parsed.totalSteps || 0,
+        },
+      });
 
       let pagedItems = parsed.items;
       let nextCursor = "";
@@ -4188,21 +4269,30 @@ const server = http.createServer(async (req, res) => {
         createPayload.projectId = projectId;
       }
       const created = await createConversationWithFallback(createPayload);
-      readChatFeed.invalidate();
+      readChatFeed.invalidate("desktop:");
       const followId = created?.conversationId || created?.conversation?.id || "";
-      sseHub.emit("conversations_dirty", { convId: followId });
+      const normFollow = normalizeDesktopConversation(created?.conversation || (created?.id ? created : {}), {
+        id: followId,
+        title: createPayload.title,
+        model: createPayload.model,
+        projectId: projectId || "",
+        runState: "RUN_STATE_RUNNING",
+        updateTime: new Date().toISOString(),
+        telemetry: {
+          activeModel: createPayload.model,
+          derivedState: "running",
+          statusLabel: "Working",
+          isWorking: true,
+          activeSinceMs: Date.now(),
+        },
+      });
+      if (followId) {
+        lruSet(desktopConvCache, followId, normFollow, 250);
+        sseHub.emit("conversations_dirty", { convId: followId });
+      }
       return sendJson(res, 200, {
         ...created,
-        ...(followId && !created?.conversation ? {
-          conversation: {
-            id: followId,
-            provider: "gemini",
-            providerLabel: "Gemini",
-            annotations: { title: createPayload.title },
-            metadata: { ...(projectId ? { projectId } : {}) },
-            state: { runState: "RUN_STATE_RUNNING", updateTime: new Date().toISOString() },
-          },
-        } : {}),
+        ...(followId ? { conversationId: followId, conversation: normFollow } : {}),
       });
     }
 
@@ -4314,13 +4404,30 @@ const server = http.createServer(async (req, res) => {
       }
       const created = await createConversationWithFallback(createPayload);
       const newId = created?.conversationId || created?.conversation?.id || "";
-      readChatFeed.invalidate();
+      const normHandoff = normalizeDesktopConversation(created?.conversation || (created?.id ? created : {}), {
+        id: newId,
+        title: newTitle,
+        model: createPayload.model,
+        projectId: createPayload.projectId || "",
+        runState: "RUN_STATE_RUNNING",
+        updateTime: new Date().toISOString(),
+        telemetry: {
+          activeModel: createPayload.model,
+          derivedState: "running",
+          statusLabel: "Working",
+          isWorking: true,
+          activeSinceMs: Date.now(),
+        },
+      });
+      readChatFeed.invalidate("desktop:");
+      if (newId) lruSet(desktopConvCache, newId, normHandoff, 250);
       sseHub.emit("conversations_dirty", { convId: newId });
       return sendJson(res, 200, {
+        ...created,
         ok: true,
         targetProvider: "gemini",
         conversationId: newId,
-        ...created,
+        ...(newId ? { conversation: normHandoff } : {}),
       });
     }
 
@@ -4399,7 +4506,12 @@ const server = http.createServer(async (req, res) => {
         return sendJson(res, 200, acpManager.deleteSession(id));
       }
       const deleted = await callConversationService("DeleteConversation", { conversationId: id });
-      readChatFeed.invalidate();
+      desktopConvCache.delete(id);
+      quickCache.delete(id);
+      transcriptCache.delete(id);
+      logParseCache.delete(id);
+      readChatFeed.invalidate("desktop:");
+      sseHub.emit("conversations_dirty", { convId: id });
       return sendJson(res, 200, deleted);
     }
 

@@ -749,6 +749,9 @@ final class Models {
             p.conversation.queuedCount = p.queue.items.size();
             p.conversation.statusLabel = p.statusLabel;
             p.conversation.statusDetail = p.statusDetail;
+            if (!p.latestFocus.isEmpty() && (p.conversation.currentFocus.isEmpty() || p.isWorking)) {
+                p.conversation.currentFocus = p.latestFocus;
+            }
         }
         parseStepsInto(o.optJSONArray("activeSteps"), p.activeSteps);
         parseFileChangesInto(o.optJSONArray("filesChanged"), p.filesChanged);
