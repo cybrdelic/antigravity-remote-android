@@ -143,7 +143,7 @@ function mapCommandStepMeta(item) {
     : (item.status === "completed" ? "DONE" : "ERROR");
   const cmdSummary = clip(String(item.command || "").replace(/\s+/g, " ").trim() || "Shell command", 120);
   const exitSuffix = item.status === "failed" && typeof item.exitCode === "number" ? ` (exit ${item.exitCode})` : "";
-  const out = item.aggregatedOutput ? clip(item.aggregatedOutput, 4000) : (exitSuffix ? `Exited with code ${item.exitCode}` : "");
+  const out = item.aggregatedOutput ? clip(item.aggregatedOutput, 1600) : (exitSuffix ? `Exited with code ${item.exitCode}` : "");
 
   return {
     name: `cmd:${item.id}`,
@@ -157,7 +157,7 @@ function mapCommandStepMeta(item) {
     addedLines: 0,
     removedLines: 0,
     diffSnippet: "",
-    args: [item.command, item.cwd ? `cwd: ${item.cwd}` : ""].filter(Boolean).join("\n"),
+    args: clip([item.command, item.cwd ? `cwd: ${item.cwd}` : ""].filter(Boolean).join("\n"), 800),
     output: out,
     status,
     subagentConvId: "",
@@ -363,7 +363,7 @@ function applyCodexItemToAssistantTurn(item, turn, ctx) {
         isDaemon: false,
         addedLines: added,
         removedLines: removed,
-        diffSnippet: clip(chg.diff || "", 2600),
+        diffSnippet: clip(chg.diff || "", 1800),
         args: filePath,
         output: "",
         status,
@@ -1206,21 +1206,22 @@ export class CodexManager {
     };
   }
 
-  async getTranscriptPayload(convId, { limit = 15, cursor = "" } = {}) {
+  async getTranscriptPayload(convId, { limit = 10, cursor = "" } = {}) {
     const rawId = await this.resolveRawId(convId);
     if (!rawId) throw Object.assign(new Error("Codex conversation not found"), { statusCode: 404 });
 
+    const lim = Math.max(1, Math.min(Number(limit) || 10, 50));
     const [threadResp, turnsResp] = await Promise.all([
       this.sendRequest("thread/read", { threadId: rawId, includeTurns: false }),
       this.sendRequest("thread/turns/list", {
         threadId: rawId,
-        limit: Math.max(1, Math.min(Number(limit) || 15, 50)),
+        limit: lim,
         sortDirection: "desc",
         itemsView: "full",
         ...(cursor ? { cursor } : {}),
       }).catch(() => this.sendRequest("thread/turns/list", {
         threadId: rawId,
-        limit: Math.max(1, Math.min(Number(limit) || 25, 50)),
+        limit: lim,
         sortDirection: "desc",
         itemsView: "summary",
         ...(cursor ? { cursor } : {}),
@@ -1379,7 +1380,7 @@ export class CodexManager {
       if (s.rawThreadId && s.id) this.rawByConvId.set(s.id, s.rawThreadId);
     }
 
-    return {
+    const payloadOut = {
       conversation: conv,
       items,
       latestFocus: derivedFocus || conv.telemetry.currentFocus,
@@ -1421,6 +1422,7 @@ export class CodexManager {
       nextCursor: typeof turnsResp?.nextCursor === "string" ? turnsResp.nextCursor : "",
       hasMoreOlder: Boolean(turnsResp?.nextCursor),
     };
+    return payloadOut;
   }
 
   async createSession({ cwd, title, prompt, model, reasoningEffort, approvalMode, images } = {}) {

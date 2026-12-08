@@ -2,7 +2,7 @@
 export function createChatFeedCache({ freshMs = 4500, staleMs = 120000, retryMs = 8000,
   budgetMs = 1000, limit = 16, now = () => performance.now() } = {}) {
   const slots = new Map();
-  return async function read(key, load) {
+  async function read(key, load) {
     let slot = slots.get(key);
     const t = now();
     if (!slot) {
@@ -38,5 +38,14 @@ export function createChatFeedCache({ freshMs = 4500, staleMs = 120000, retryMs 
     } finally {
       clearTimeout(timer);
     }
+  }
+  read.invalidate = (prefix = "") => {
+    for (const [k, slot] of slots) {
+      if (!prefix || k.startsWith(prefix)) {
+        slot.savedAt = -Infinity;
+        slot.retryAt = -Infinity;
+      }
+    }
   };
+  return read;
 }

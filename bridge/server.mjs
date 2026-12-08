@@ -732,7 +732,7 @@ function buildEditDiff(target, replacement) {
   const oldLines = target ? String(target).replace(/\r\n/g, "\n").split("\n") : [];
   const newLines = replacement ? String(replacement).replace(/\r\n/g, "\n").split("\n") : [];
   const out = [];
-  const maxLines = 45;
+  const maxLines = 28;
   for (const l of oldLines.slice(0, maxLines)) out.push("- " + l);
   if (oldLines.length > maxLines) out.push(`- …(${oldLines.length - maxLines} more removed lines)`);
   for (const l of newLines.slice(0, maxLines)) out.push("+ " + l);
@@ -742,8 +742,8 @@ function buildEditDiff(target, replacement) {
 
 function buildWriteDiff(content) {
   const lines = content ? String(content).replace(/\r\n/g, "\n").split("\n") : [];
-  const out = lines.slice(0, 60).map((l) => "+ " + l);
-  if (lines.length > 60) out.push(`+ …(${lines.length - 60} more lines)`);
+  const out = lines.slice(0, 36).map((l) => "+ " + l);
+  if (lines.length > 36) out.push(`+ …(${lines.length - 36} more lines)`);
   return out.join("\n");
 }
 
@@ -866,10 +866,10 @@ function classifyToolCall(convId, name, rawArgs, resRow, convStopped) {
   }
   let argsText = "";
   try { argsText = JSON.stringify(args, null, 2); } catch { argsText = String(rawArgs || ""); }
-  if (argsText.length > 3500) argsText = argsText.slice(0, 3500) + "\n…(truncated)";
+  if (argsText.length > 1200) argsText = argsText.slice(0, 1200) + "\n…(truncated)";
 
   let outText = resRow && resRow.content ? String(resRow.content) : "";
-  if (outText.length > 4000) outText = outText.slice(0, 4000) + "\n…(truncated)";
+  if (outText.length > 1800) outText = outText.slice(0, 1800) + "\n…(truncated)";
 
   let status = resRow ? String(resRow.status || "DONE") : (convStopped ? "STOPPED" : "RUNNING");
   const isDaemon = Boolean(args.IsDaemon === true || String(args.IsDaemon).toLowerCase() === "true");
@@ -1931,7 +1931,7 @@ function parseTranscriptFull(convId, afterStep = -1, runState = "RUN_STATE_IDLE"
             }
           }
         }
-        const activeBgTask = Boolean(taskId && !taskDoneMap.has(taskId) && isTaskLogRecentlyActive(convDir, taskId));
+        const activeBgTask = Boolean(taskId && i >= rows.length - 18 && !taskDoneMap.has(taskId) && isTaskLogRecentlyActive(convDir, taskId));
         // Only the tail of an actively running conversation (or an active background render/task log) can genuinely be RUNNING
         const turnClosed = !activeBgTask && (!isRunning || Boolean(contentText) || i < rows.length - 4);
         lastToolDetail = formatToolPresentGerund(tc.name, tc.args);
@@ -2896,6 +2896,67 @@ async function processUploadHttp(req, url, convId) {
   return handleStreamUpload(req, convId, { filename, mimeType, workspace });
 }
 
+function computeTranscriptEtag(id, payload, extraKey = "") {
+  const conv = payload.conversation || {};
+  const runState = (conv && conv.state && conv.state.runState) || payload.derivedState || "";
+  const updateTime = (conv && conv.state && conv.state.updateTime) || "";
+  const items = Array.isArray(payload.items) ? payload.items : [];
+  const last = items.length ? items[items.length - 1] : null;
+  const lastSteps = last?.activity?.steps || [];
+  const lastStep = lastSteps.length ? lastSteps[lastSteps.length - 1] : null;
+  const subSig = (payload.subagents || [])
+    .map((s) => `${s.id}:${s.derivedState}:${s.stepCount}:${s.updateTime || ""}`)
+    .join(",");
+  const qVer = messageQueue.getVersion(id);
+  const annModel = (conv?.annotations?.model || payload?.context?.activeModel || "");
+  const tailKey = `${items.length}:${last?.kind || ""}:${last?.isLive ? 1 : 0}:${last?.text?.length || 0}:${lastSteps.length}:${lastStep?.status || ""}:${lastStep?.output?.length || 0}`;
+  const raw = `${id}|${runState}|${updateTime}|${payload.totalSteps || 0}|${payload.derivedState || ""}|${payload.latestFocus || ""}|${tailKey}|${payload.media?.length || 0}|${payload.artifacts?.length || 0}|${subSig}|q:${qVer}|m:${annModel}|${extraKey}`;
+  return `"tr-${crypto.createHash("sha1").update(raw).digest("base64url")}"`;
+}
+
+function compactTranscriptTurns(payload) {
+  const items = Array.isArray(payload?.items) ? payload.items : [];
+  if (!items.length) return payload;
+  const tailKeepStart = Math.max(0, items.length - 3);
+  const compactItems = items.map((it, idx) => {
+    const isTail = idx >= tailKeepStart;
+    if (isTail) return it;
+    const fc = Array.isArray(it.filesChanged)
+      ? it.filesChanged.map((f) => ({ ...f, diff: f.diff ? String(f.diff).slice(0, 320) : "" }))
+      : it.filesChanged;
+    const act = it.activity
+      ? {
+          ...it.activity,
+          thoughts: Array.isArray(it.activity.thoughts)
+            ? it.activity.thoughts.map((t) => String(t).slice(0, 320))
+            : [],
+          steps: Array.isArray(it.activity.steps)
+            ? it.activity.steps.map((s) => ({
+                ...s,
+                args: s.args ? String(s.args).slice(0, 220) : "",
+                output: s.output ? String(s.output).slice(0, 220) : "",
+                diffSnippet: s.diffSnippet ? String(s.diffSnippet).slice(0, 280) : "",
+              }))
+            : [],
+        }
+      : it.activity;
+    return { ...it, filesChanged: fc, activity: act };
+  });
+  const bg = Array.isArray(payload.backgroundTasks)
+    ? payload.backgroundTasks.map((b) => ({ ...b, output: b.output ? String(b.output).slice(0, 400) : "" }))
+    : payload.backgroundTasks;
+  return { ...payload, items: compactItems, backgroundTasks: bg };
+}
+
+function sendTranscriptResp(res, req, id, payload, { cacheKey = "", allowEtag = true, compact = false } = {}) {
+  const finalPayload = compact ? compactTranscriptTurns(payload) : payload;
+  const etag = allowEtag ? computeTranscriptEtag(id, finalPayload, cacheKey) : "";
+  if (allowEtag && req.headers["if-none-match"] === etag) {
+    return sendNotModified(res, etag);
+  }
+  return sendJson(res, 200, finalPayload, req, etag ? { ETag: etag } : {});
+}
+
 const server = http.createServer(async (req, res) => {
   try {
     const url = new URL(req.url || "/", `http://127.0.0.1:${config.port}`);
@@ -3206,6 +3267,8 @@ const server = http.createServer(async (req, res) => {
           approvalMode: body.approvalMode || "ask",
           images: split.codexImages,
         });
+        readChatFeed.invalidate();
+        sseHub.emit("conversations_dirty", { convId: created?.conversationId || created?.conversation?.id || "" });
         return sendJson(res, 200, created);
       }
 
@@ -3222,6 +3285,8 @@ const server = http.createServer(async (req, res) => {
           approvalMode: body.approvalMode || "ask",
           images: split.claudeImages,
         });
+        readChatFeed.invalidate();
+        sseHub.emit("conversations_dirty", { convId: created?.conversationId || created?.conversation?.id || "" });
         return sendJson(res, 200, created);
       }
 
@@ -3233,6 +3298,8 @@ const server = http.createServer(async (req, res) => {
           prompt: fullPrompt,
           model: body.model || "orchestrator",
         });
+        readChatFeed.invalidate();
+        sseHub.emit("conversations_dirty", { convId: acpRes?.conversationId || acpRes?.conversation?.id || "" });
         return sendJson(res, 200, acpRes);
       }
 
@@ -3247,7 +3314,22 @@ const server = http.createServer(async (req, res) => {
       }
       if (Array.isArray(body.tags) && body.tags.length) payload.tags = body.tags;
       const data = await createConversationWithFallback(payload);
-      return sendJson(res, 200, data);
+      readChatFeed.invalidate();
+      const newConvId = data?.conversationId || data?.conversation?.id || "";
+      sseHub.emit("conversations_dirty", { convId: newConvId });
+      return sendJson(res, 200, {
+        ...data,
+        ...(newConvId && !data?.conversation ? {
+          conversation: {
+            id: newConvId,
+            provider: "gemini",
+            providerLabel: "Gemini",
+            annotations: { title: payload.title || promptText.slice(0, 72) },
+            metadata: { ...(payload.projectId ? { projectId: payload.projectId } : {}) },
+            state: { runState: "RUN_STATE_RUNNING", updateTime: new Date().toISOString() },
+          },
+        } : {}),
+      });
     }
 
     if (req.method === "POST" && pathname === "/api/btw") {
@@ -3275,62 +3357,51 @@ const server = http.createServer(async (req, res) => {
       const id = decodeURIComponent(transcriptMatch[1]);
       const cursor = url.searchParams.get("cursor") || "";
       const limit = Number(url.searchParams.get("limit") || 0) || undefined;
+      const compact = url.searchParams.get("compact") === "1";
       if (id.startsWith("acp:")) {
-        return sendJson(res, 200, { ...acpManager.getTranscriptPayload(id), queue: messageQueue.getQueue(id) }, req);
+        return sendTranscriptResp(res, req, id, { ...acpManager.getTranscriptPayload(id), queue: messageQueue.getQueue(id) }, { compact });
       }
       if (isNativeCodexId(id)) {
-        res.setHeader("Cache-Control", "no-store");
         if (codexManager.isConfigured()) {
           const payload = await codexManager.getTranscriptPayload(id, { cursor, limit });
           delete payload.referencedPaths;
           payload.queue = messageQueue.getQueue(id);
-          return sendJson(res, 200, payload, req);
+          return sendTranscriptResp(res, req, id, payload, { allowEtag: !cursor, cacheKey: `codex:${limit || 10}:${compact ? 1 : 0}`, compact });
         }
+        res.setHeader("Cache-Control", "no-store");
         const ro = await nativeProviderHistory.read(id, { cursor });
         return ro ? sendJson(res, 200, { ...ro, queue: messageQueue.getQueue(id) }) : sendJson(res, 404, { error: "Codex transcript unavailable." });
       }
       if (isNativeClaudeId(id)) {
-        res.setHeader("Cache-Control", "no-store");
         if (claudeManager.isConfigured()) {
           const payload = await claudeManager.getTranscriptPayload(id, { cursor, limit });
           delete payload.referencedPaths;
           payload.queue = messageQueue.getQueue(id);
-          return sendJson(res, 200, payload, req);
+          return sendTranscriptResp(res, req, id, payload, { allowEtag: !cursor, cacheKey: `claude:${limit || 80}:${compact ? 1 : 0}`, compact });
         }
+        res.setHeader("Cache-Control", "no-store");
         const ro = await nativeProviderHistory.read(id, { cursor });
         return ro ? sendJson(res, 200, { ...ro, queue: messageQueue.getQueue(id) }) : sendJson(res, 404, { error: "Claude transcript unavailable." });
       }
       const afterStep = Number(url.searchParams.get("afterStep") ?? -1);
-      const convData = await callConversationService("GetConversation", { conversationId: id });
-      const conv = convData.conversation || convData;
+      const convData = await callConversationService("GetConversation", { conversationId: id }, AbortSignal.timeout(1500)).catch(() => ({}));
+      const conv = convData.conversation || convData || {};
       if (conv && typeof conv === "object") conv.source = "desktop";
       const runState = (conv && conv.state && conv.state.runState) || "RUN_STATE_IDLE";
       const parsed = parseTranscriptFull(id, Number.isFinite(afterStep) ? afterStep : -1, runState);
 
-      if (runState === "RUN_STATE_RUNNING" || (parsed.subagents && parsed.subagents.length > 0)) {
-        try {
-          const subResp = await callConversationService("ListConversations", {
-            parentConversationId: id,
-            pageSize: 30,
-            includeArchived: true,
-          }).catch(() => ({ conversations: [] }));
-          const childConvs = Array.isArray(subResp && subResp.conversations) ? subResp.conversations : [];
-          const byId = new Map(parsed.subagents.map((s) => [s.id, s]));
-          for (const sc of childConvs) {
-            const quick = parseTranscriptQuick(sc.id, sc.state && sc.state.runState);
-            const existing = byId.get(sc.id);
-            byId.set(sc.id, {
-              id: sc.id,
-              role: (existing && existing.role) || (sc.annotations && sc.annotations.title) || (sc.state && sc.state.summary) || sc.id.slice(0, 8),
-              status: quick.statusLabel,
-              derivedState: quick.derivedState,
-              focus: quick.currentFocus || quick.lastReplySnippet,
-              stepCount: quick.stepCount,
-              updateTime: (sc.state && sc.state.updateTime) || "",
-            });
-          }
-          parsed.subagents = Array.from(byId.values());
-        } catch {}
+      if (parsed.subagents && parsed.subagents.length > 0) {
+        parsed.subagents = parsed.subagents.map((s) => {
+          if (!s?.id) return s;
+          const quick = parseTranscriptQuick(s.id, "RUN_STATE_IDLE");
+          return {
+            ...s,
+            status: quick.stepCount ? quick.statusLabel : s.status,
+            derivedState: quick.stepCount ? quick.derivedState : s.derivedState,
+            focus: quick.currentFocus || quick.lastReplySnippet || s.focus,
+            stepCount: quick.stepCount || s.stepCount || 0,
+          };
+        });
       }
 
       const desktopAnn = providerAnnotations.get(id) || {};
@@ -3340,28 +3411,37 @@ const server = http.createServer(async (req, res) => {
           conv.annotations = { ...(conv.annotations || {}), model: desktopAnn.model };
         }
       }
-      const queueState = messageQueue.getQueue(id);
-      const qVer = messageQueue.getVersion(id);
-      const subSig = (parsed.subagents || [])
-        .map((s) => `${s.id}:${s.derivedState}:${s.stepCount}:${s.updateTime || ""}`)
-        .join(",");
-      const updateTime = (conv && conv.state && conv.state.updateTime) || "";
-      const trHash = crypto.createHash("sha1")
-        .update(`${id}|${runState}|${updateTime}|${parsed.totalSteps}|${parsed.derivedState}|${parsed.latestFocus}|${parsed.media.length}|${parsed.artifacts.length}|${subSig}|q:${qVer}|m:${desktopAnn.model || ""}`)
-        .digest("base64url");
-      const etag = `"tr-${trHash}"`;
-      if (afterStep === -1 && req.headers["if-none-match"] === etag) {
-        return sendNotModified(res, etag);
+
+      let pagedItems = parsed.items;
+      let nextCursor = "";
+      let hasMoreOlder = false;
+      if (afterStep === -1 && (limit || cursor)) {
+        const allItems = Array.isArray(parsed.items) ? parsed.items : [];
+        const pageLimit = Math.max(8, Math.min(Number(limit) || 24, 150));
+        const endIdx = cursor && /^\d+$/.test(cursor) ? Math.min(allItems.length, Number(cursor)) : allItems.length;
+        const startIdx = Math.max(0, endIdx - pageLimit);
+        pagedItems = allItems.slice(startIdx, endIdx);
+        nextCursor = startIdx > 0 ? String(startIdx) : "";
+        hasMoreOlder = startIdx > 0;
       }
 
-      delete parsed.referencedPaths;
-      return sendJson(res, 200, {
+      const queueState = messageQueue.getQueue(id);
+      const payloadOut = {
         conversation: conv,
         pendingPermissions: [],
         queue: queueState,
         isWorking: parsed.derivedState === "running",
         ...parsed,
-      }, req, afterStep === -1 ? { ETag: etag } : {});
+        items: pagedItems,
+        nextCursor,
+        hasMoreOlder,
+      };
+      delete payloadOut.referencedPaths;
+      return sendTranscriptResp(res, req, id, payloadOut, {
+        allowEtag: afterStep === -1 && !cursor,
+        cacheKey: `gem:${limit || "all"}:${compact ? 1 : 0}`,
+        compact,
+      });
     }
 
     const fileMatch = pathname.match(/^\/api\/conversations\/([^/]+)\/file$/);
@@ -3898,6 +3978,10 @@ const server = http.createServer(async (req, res) => {
       const body = await readJsonBody(req);
       try {
         const result = await dispatchMessageToConversation(id, body);
+        quickCache.delete(id);
+        readChatFeed.invalidate();
+        sseHub.emit("transcript_dirty", { convId: id });
+        sseHub.emit("conversations_dirty", { convId: id });
         return sendJson(res, 200, result);
       } catch (err) {
         return sendJson(res, err?.statusCode || 500, { error: err?.message || "Send failed" });
@@ -3951,6 +4035,8 @@ const server = http.createServer(async (req, res) => {
             images: split.codexImages,
           });
         }
+        readChatFeed.invalidate();
+        sseHub.emit("conversations_dirty", { convId: forked.conversationId });
         return sendJson(res, 200, forked);
       }
 
@@ -3966,6 +4052,8 @@ const server = http.createServer(async (req, res) => {
             images: split.claudeImages,
           });
         }
+        readChatFeed.invalidate();
+        sseHub.emit("conversations_dirty", { convId: forked.conversationId });
         return sendJson(res, 200, forked);
       }
 
@@ -3994,7 +4082,22 @@ const server = http.createServer(async (req, res) => {
         createPayload.projectId = projectId;
       }
       const created = await createConversationWithFallback(createPayload);
-      return sendJson(res, 200, created);
+      readChatFeed.invalidate();
+      const followId = created?.conversationId || created?.conversation?.id || "";
+      sseHub.emit("conversations_dirty", { convId: followId });
+      return sendJson(res, 200, {
+        ...created,
+        ...(followId && !created?.conversation ? {
+          conversation: {
+            id: followId,
+            provider: "gemini",
+            providerLabel: "Gemini",
+            annotations: { title: createPayload.title },
+            metadata: { ...(projectId ? { projectId } : {}) },
+            state: { runState: "RUN_STATE_RUNNING", updateTime: new Date().toISOString() },
+          },
+        } : {}),
+      });
     }
 
     const handoffMatch = pathname.match(/^\/api\/conversations\/([^/]+)\/handoff$/);
@@ -4105,6 +4208,7 @@ const server = http.createServer(async (req, res) => {
       }
       const created = await createConversationWithFallback(createPayload);
       const newId = created?.conversationId || created?.conversation?.id || "";
+      readChatFeed.invalidate();
       sseHub.emit("conversations_dirty", { convId: newId });
       return sendJson(res, 200, {
         ok: true,
@@ -4134,6 +4238,7 @@ const server = http.createServer(async (req, res) => {
         if (typeof body.archived === "boolean") await codexManager.setArchived(id, body.archived);
         const cfg = await codexManager.setSessionConfig(id, annotations);
         const saved = providerAnnotations.update(id, annotations);
+        readChatFeed.invalidate();
         return sendJson(res, 200, { ok: true, annotations: { ...(cfg?.annotations || {}), ...saved } });
       }
       if (isNativeClaudeId(id)) {
@@ -4142,9 +4247,11 @@ const server = http.createServer(async (req, res) => {
         if (typeof body.archived === "boolean") await claudeManager.setArchived(id, body.archived);
         const cfg = await claudeManager.setSessionConfig(id, annotations);
         const saved = providerAnnotations.update(id, annotations);
+        readChatFeed.invalidate();
         return sendJson(res, 200, { ok: true, annotations: { ...(cfg?.annotations || {}), ...saved } });
       }
       if (id.startsWith("acp:")) {
+        readChatFeed.invalidate();
         return sendJson(res, 200, await acpManager.updateAnnotations(id, annotations));
       }
       const desktopOnlyAnn = {};
@@ -4163,6 +4270,7 @@ const server = http.createServer(async (req, res) => {
       const updated = Object.keys(desktopOnlyAnn).length
         ? await callConversationService("UpdateConversation", { conversationId: id, annotations: desktopOnlyAnn })
         : { ok: true, annotations };
+      readChatFeed.invalidate();
       return sendJson(res, 200, updated);
     }
 
@@ -4170,16 +4278,22 @@ const server = http.createServer(async (req, res) => {
       const id = decodeURIComponent(convMatch[1]);
       if (isNativeCodexId(id)) {
         if (!codexManager.isConfigured()) return sendJson(res, 405, { error: "Codex runtime disabled." });
-        return sendJson(res, 200, await codexManager.deleteThread(id));
+        const out = await codexManager.deleteThread(id);
+        readChatFeed.invalidate();
+        return sendJson(res, 200, out);
       }
       if (isNativeClaudeId(id)) {
         if (!claudeManager.isConfigured()) return sendJson(res, 405, { error: "Claude Code runtime disabled." });
-        return sendJson(res, 200, await claudeManager.deleteSession(id));
+        const out = await claudeManager.deleteSession(id);
+        readChatFeed.invalidate();
+        return sendJson(res, 200, out);
       }
       if (id.startsWith("acp:")) {
+        readChatFeed.invalidate();
         return sendJson(res, 200, acpManager.deleteSession(id));
       }
       const deleted = await callConversationService("DeleteConversation", { conversationId: id });
+      readChatFeed.invalidate();
       return sendJson(res, 200, deleted);
     }
 
@@ -4207,4 +4321,8 @@ server.listen(config.port, "0.0.0.0", () => {
   console.log(`Antigravity Native Bridge listening on http://0.0.0.0:${config.port}`);
   console.log(`LAN: http://${config.lanHost}:${config.port} | Tailscale: http://${config.tailscaleHost}:${config.port}`);
   console.log(`LS connected: ${Boolean(lsEnv.lsAddress && lsEnv.csrfToken)}`);
+  setTimeout(() => {
+    if (codexManager.isConfigured()) codexManager.listThreads({ limit: 25, archived: false }).catch(() => {});
+    if (claudeManager.isConfigured()) claudeManager.listSessions({ limit: 30, archived: false }).catch(() => {});
+  }, 150).unref?.();
 });

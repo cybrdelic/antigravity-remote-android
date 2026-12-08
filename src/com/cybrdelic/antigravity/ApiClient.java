@@ -415,7 +415,10 @@ final class ApiClient {
     }
 
     Models.TranscriptPayload getTranscript(String id, int afterStep) throws Exception {
-        String path = "/api/conversations/" + URLEncoder.encode(id, "UTF-8") + "/transcript?afterStep=" + afterStep;
+        int lim = (id != null && id.startsWith("provider:native:codex:")) ? 8 : 16;
+        String path = "/api/conversations/" + URLEncoder.encode(id, "UTF-8")
+            + "/transcript?afterStep=" + afterStep
+            + (afterStep == -1 ? ("&limit=" + lim + "&compact=1") : "");
         String cachedEtag = null;
         Models.TranscriptPayload cached = null;
         if (afterStep == -1) {
@@ -795,7 +798,12 @@ final class ApiClient {
         }
         putAttachmentsJson(body, attachments);
         JSONObject res = requestApi("/api/conversations", "POST", body, 45000);
-        return Models.parseConversation(res.optJSONObject("conversation"));
+        listEtags.clear();
+        Models.ConversationItem conv = Models.parseConversation(res.optJSONObject("conversation"));
+        if (conv.id.isEmpty()) {
+            conv.id = res.optString("conversationId", "");
+        }
+        return conv;
     }
 
     Models.BtwResult sendBtw(String convIdOrNull, String question) throws Exception {
@@ -852,7 +860,12 @@ final class ApiClient {
         putAttachmentsJson(body, attachments);
         String path = "/api/conversations/" + URLEncoder.encode(convId, "UTF-8") + "/followup";
         JSONObject res = requestApi(path, "POST", body, 35000);
-        return Models.parseConversation(res.optJSONObject("conversation"));
+        listEtags.clear();
+        Models.ConversationItem conv = Models.parseConversation(res.optJSONObject("conversation"));
+        if (conv.id.isEmpty()) {
+            conv.id = res.optString("conversationId", "");
+        }
+        return conv;
     }
 
     void sendMessageInChat(String convId, String prompt, List<Models.AttachmentDraft> attachments) throws Exception {
@@ -870,6 +883,8 @@ final class ApiClient {
         putAttachmentsJson(body, attachments);
         String path = "/api/conversations/" + URLEncoder.encode(convId, "UTF-8") + "/message";
         requestApi(path, "POST", body, 35000);
+        transcriptEtags.remove(convId);
+        listEtags.clear();
     }
 
     Models.QueueState enqueueMessage(String convId, String prompt, String model, String effort, String approvalMode,

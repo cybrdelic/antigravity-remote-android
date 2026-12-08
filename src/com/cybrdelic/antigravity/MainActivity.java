@@ -191,6 +191,11 @@ public class MainActivity extends Activity implements SheetsController.Host {
     private String pendingUploadWorkspace = "";
     private Runnable pendingUploadCallback = null;
     private Runnable pendingAutoSend = null;
+    private final Map<String, Models.ConversationItem> recentLocalConvs = new LinkedHashMap<>();
+    private final Map<String, Long> recentLocalConvExpiry = new HashMap<>();
+    private String optimisticTurnConvId = "";
+    private int optimisticTurnMinItems = 0;
+    private long optimisticTurnUntilMs = 0L;
     private List<Models.FileEntry> cachedWorkspaceFiles = new ArrayList<>();
     private String cachedFilesConvId = "";
     private long lastFilesFetchMs = 0L;
@@ -4500,6 +4505,164 @@ public class MainActivity extends Activity implements SheetsController.Host {
         return sb.toString().trim();
     }
 
+    private List<Models.ConversationItem> conversationsCopyPendingOnly() {
+        List<Models.ConversationItem> pending = new ArrayList<>();
+        for (Models.ConversationItem c : conversations) {
+            if (c != null && c.id != null && c.id.startsWith("_pending_")) {
+                pending.add(c);
+            }
+        }
+        return pending;
+    }
+
+    private void removeConversationById(String id) {
+        if (id == null || id.isEmpty()) return;
+        for (int i = conversations.size() - 1; i >= 0; i--) {
+            Models.ConversationItem c = conversations.get(i);
+            if (c != null && id.equals(c.id)) {
+                conversations.remove(i);
+            }
+        }
+    }
+
+    private void upsertConversationTop(Models.ConversationItem item) {
+        if (item == null || item.id == null || item.id.isEmpty()) return;
+        removeConversationById(item.id);
+        conversations.add(0, item);
+        renderHomeList();
+    }
+
+    private String providerDisplayName(String prov) {
+        if ("codex".equalsIgnoreCase(prov)) return "Codex";
+        if ("claude".equalsIgnoreCase(prov) || "claude-code".equalsIgnoreCase(prov)) return "Claude Code";
+        return "Gemini";
+    }
+
+    private Models.ConversationItem beginOptimisticNewChat(String displayPrompt, String promptText,
+                                                           String prov, String mdl, String eff,
+                                                           String appr, String proj) {
+        String tempId = "_pending_" + UUID.randomUUID().toString();
+        String nowIso = java.time.Instant.now().toString();
+        String cleanTitle = (displayPrompt != null ? displayPrompt : "").trim().replaceAll("\\s+", " ");
+        if (cleanTitle.length() > 72) cleanTitle = cleanTitle.substring(0, 72) + "\u2026";
+        if (cleanTitle.isEmpty()) cleanTitle = "New Chat";
+
+        Models.ConversationItem temp = new Models.ConversationItem();
+        temp.id = tempId;
+        temp.title = cleanTitle;
+        temp.summary = promptText != null ? promptText : cleanTitle;
+        temp.provider = prov != null ? prov : "gemini";
+        temp.providerLabel = providerDisplayName(temp.provider);
+        temp.activeModel = mdl != null ? mdl : "";
+        temp.effort = eff != null ? eff : "";
+        temp.approvalMode = appr != null ? appr : "";
+        temp.projectId = (proj != null && !"outside-of-project".equals(proj)) ? proj : "";
+        temp.runState = "RUN_STATE_RUNNING";
+        temp.derivedState = "running";
+        temp.statusLabel = "Starting";
+        temp.currentFocus = "Starting session\u2026";
+        temp.isWorking = true;
+        temp.createTime = nowIso;
+        temp.updateTime = nowIso;
+        temp.lastReplySnippet = cleanTitle;
+
+        upsertConversationTop(temp);
+
+        // Open conversation canvas immediately on frame 0 with the user's message visible
+        saveCurrentDraft();
+        openConvGen++;
+        boolean alreadyInChat = inChatScreen;
+        inChatScreen = true;
+        openConvId = tempId;
+        lastRenderedSig = "";
+        lastHeaderSig = "";
+        lastChecklistSig = "";
+        lastQuestionSig = "";
+        cachedQuestionView = null;
+        lastPermSig = "";
+        cachedPermView = null;
+        stoppedBannerView = null;
+        loadEarlierView = null;
+        wasOpenConvRunning = true;
+        lastQueueDockSig = "";
+        olderPrefixItems.clear();
+        olderNextCursor = "";
+        loadingOlderTurns = false;
+        renderedTurnSigs.clear();
+        renderedTurnViews.clear();
+        oldestUnmountedIdx = -1;
+        chunkScheduledGen = -1L;
+
+        Models.TranscriptPayload opt = new Models.TranscriptPayload();
+        opt.conversation = temp;
+        opt.isWorking = true;
+        opt.derivedState = "running";
+        opt.latestFocus = "Starting session\u2026";
+        Models.TimelineItem uItem = new Models.TimelineItem();
+        uItem.kind = "user";
+        uItem.stepIndex = 0;
+        uItem.text = promptText != null && !promptText.isEmpty() ? promptText : cleanTitle;
+        uItem.timestamp = nowIso;
+        opt.items.add(uItem);
+        activeTranscript = opt;
+
+        if (!alreadyInChat) {
+            transitionToChat();
+        }
+        syncComposerLabels();
+        if (projectBarRow != null) projectBarRow.setVisibility(View.GONE);
+        if (checklistHost != null) checklistHost.setVisibility(View.GONE);
+        if (chatTitleTv != null) chatTitleTv.setText(temp.displayTitle());
+        updateChatHeaderState(temp, opt);
+        updateComposerTargetUi();
+        renderTranscriptUI(opt, true);
+        return temp;
+    }
+
+    private void finishOptimisticNewChat(Models.ConversationItem temp, Models.ConversationItem created) {
+        if (temp == null) return;
+        removeConversationById(temp.id);
+        if (created == null || created.id == null || created.id.isEmpty()) {
+            renderHomeList();
+            return;
+        }
+        if (created.title.isEmpty() && created.summary.isEmpty()) created.title = temp.title;
+        if (created.provider.isEmpty()) created.provider = temp.provider;
+        if (created.providerLabel.isEmpty()) created.providerLabel = temp.providerLabel;
+        if (created.activeModel.isEmpty()) created.activeModel = temp.activeModel;
+        if (created.updateTime.isEmpty()) created.updateTime = temp.updateTime;
+        if ("idle".equals(created.derivedState)) {
+            created.derivedState = "running";
+            created.runState = "RUN_STATE_RUNNING";
+            created.isWorking = true;
+        }
+        upsertConversationTop(created);
+        recentLocalConvs.put(created.id, created);
+        recentLocalConvExpiry.put(created.id, System.currentTimeMillis() + 6500L);
+        if (activeTranscript != null && !activeTranscript.items.isEmpty()) {
+            optimisticTurnConvId = created.id;
+            optimisticTurnMinItems = activeTranscript.items.size();
+            optimisticTurnUntilMs = System.currentTimeMillis() + 6500L;
+        }
+
+        if (inChatScreen && temp.id.equals(openConvId)) {
+            openConvId = created.id;
+            if (activeTranscript != null) {
+                activeTranscript.conversation = created;
+                updateChatHeaderState(created, activeTranscript);
+            }
+            if (chatTitleTv != null) chatTitleTv.setText(created.displayTitle());
+            if ("new".equals(composerTarget)) setComposerTarget("reply");
+            updateComposerTargetUi();
+            startSseStream();
+            fetchConversationCommands(created.id);
+            fetchTranscript(created.id, true);
+            main.removeCallbacks(pollRunnable);
+            main.postDelayed(pollRunnable, 750L);
+        }
+        fetchConversations(false);
+    }
+
     private void submitHomeQuickComposer() {
         if (sendingPrompt || homeInput == null) return;
         String raw = homeInput.getText().toString().trim();
@@ -4524,7 +4687,8 @@ public class MainActivity extends Activity implements SheetsController.Host {
             toast("Waiting for upload to finish\u2026");
             return;
         }
-        final String prompt = composeFinalPrompt(raw.isEmpty() ? "Inspect attached file(s)." : raw, draftAttachments);
+        final String displayRaw = raw.isEmpty() ? "Inspect attached file(s)." : raw;
+        final String prompt = composeFinalPrompt(displayRaw, draftAttachments);
         final List<Models.AttachmentDraft> atts = new ArrayList<>(draftAttachments);
         final String prov = selectedProvider;
         final String mdl = selectedModelId;
@@ -4534,8 +4698,14 @@ public class MainActivity extends Activity implements SheetsController.Host {
         final String mode = ("gemini".equals(prov) && "acp".equals(chatEngine)) ? "acp" : "";
         haptics.confirm(homeSendBtn);
         hideKeyboard(homeInput);
+
+        homeInput.setText("");
+        draftAttachments.clear();
+        attachThumbs.clear();
+        renderAttachmentStrip();
         sendingPrompt = true;
         updateHomeSendVisual();
+        final Models.ConversationItem tempConv = beginOptimisticNewChat(displayRaw, prompt, prov, mdl, eff, appr, selectedProject);
 
         netExec.execute(() -> {
             try {
@@ -4544,21 +4714,23 @@ public class MainActivity extends Activity implements SheetsController.Host {
                 main.post(() -> {
                     if (destroyed) return;
                     sendingPrompt = false;
-                    homeInput.setText("");
-                    draftAttachments.clear();
-                    attachThumbs.clear();
-                    renderAttachmentStrip();
                     updateHomeSendVisual();
                     haptics.connected(rootFrame);
-                    fetchConversations(false);
-                    if (created != null && !created.id.isEmpty()) {
-                        openConversation(created);
-                    }
+                    finishOptimisticNewChat(tempConv, created);
                 });
             } catch (Exception e) {
                 main.post(() -> {
                     sendingPrompt = false;
                     updateHomeSendVisual();
+                    removeConversationById(tempConv.id);
+                    renderHomeList();
+                    if (inChatScreen && tempConv.id.equals(openConvId)) {
+                        closeChatToHome();
+                        if (homeInput != null && homeInput.getText().toString().isEmpty()) {
+                            homeInput.setText(displayRaw);
+                            homeInput.setSelection(displayRaw.length());
+                        }
+                    }
                     toast("Send failed: " + e.getMessage());
                 });
             }
@@ -4708,6 +4880,65 @@ public class MainActivity extends Activity implements SheetsController.Host {
         final boolean shouldQueue = (currentConv != null && "reply".equals(mode) && !explicitSteer && (explicitQueue || convBusy));
         final boolean isLiveCodexSteer = explicitSteer && currentConv != null && currentConv.startsWith("provider:native:codex:");
 
+        final boolean isNewOrFollowup = ("new".equals(mode) || ("followup".equals(mode) && currentConv != null)) && !shouldQueue;
+        final String displayRaw = cleanRaw.isEmpty() ? "Inspect attached file(s)." : cleanRaw;
+        final String draftKeyNow = currentDraftKey();
+        draftTexts.remove(draftKeyNow);
+        if (chatInput != null) chatInput.setText("");
+        draftAttachments.clear();
+        attachThumbs.clear();
+        renderAttachmentStrip();
+
+        Models.ConversationItem tempConv = null;
+        Models.TimelineItem optimisticUserItem = null;
+        if (isNewOrFollowup) {
+            tempConv = beginOptimisticNewChat(displayRaw, prompt, prov, mdl, eff, appr, proj);
+        } else if (!shouldQueue && currentConv != null) {
+            if (activeTranscript == null) {
+                activeTranscript = new Models.TranscriptPayload();
+                for (Models.ConversationItem c : conversations) {
+                    if (currentConv.equals(c.id)) {
+                        activeTranscript.conversation = c;
+                        break;
+                    }
+                }
+            }
+            optimisticUserItem = new Models.TimelineItem();
+            optimisticUserItem.kind = "user";
+            optimisticUserItem.stepIndex = activeTranscript.items.size() + 1;
+            optimisticUserItem.text = prompt;
+            optimisticUserItem.timestamp = java.time.Instant.now().toString();
+            activeTranscript.items.add(optimisticUserItem);
+            activeTranscript.isWorking = true;
+            activeTranscript.derivedState = "running";
+            activeTranscript.latestFocus = "Sending\u2026";
+            if (activeTranscript.conversation != null) {
+                activeTranscript.conversation.runState = "RUN_STATE_RUNNING";
+                activeTranscript.conversation.derivedState = "running";
+                activeTranscript.conversation.isWorking = true;
+                activeTranscript.conversation.updateTime = optimisticUserItem.timestamp;
+            }
+            for (Models.ConversationItem hc : conversations) {
+                if (currentConv.equals(hc.id)) {
+                    hc.runState = "RUN_STATE_RUNNING";
+                    hc.derivedState = "running";
+                    hc.isWorking = true;
+                    hc.updateTime = optimisticUserItem.timestamp;
+                    break;
+                }
+            }
+            renderHomeList();
+            lastRenderedSig = "";
+            optimisticTurnConvId = currentConv;
+            optimisticTurnMinItems = activeTranscript.items.size();
+            optimisticTurnUntilMs = System.currentTimeMillis() + 6500L;
+            renderTranscriptUI(activeTranscript, true);
+        }
+
+        final Models.ConversationItem tempConvRef = tempConv;
+        final Models.TimelineItem optItemRef = optimisticUserItem;
+        final String restoreRawText = cleanRaw;
+
         netExec.execute(() -> {
             try {
                 Models.ConversationItem opened = null;
@@ -4726,11 +4957,6 @@ public class MainActivity extends Activity implements SheetsController.Host {
                 main.post(() -> {
                     if (destroyed) return;
                     sendingPrompt = false;
-                    draftTexts.remove(currentDraftKey());
-                    if (chatInput != null) chatInput.setText("");
-                    draftAttachments.clear();
-                    attachThumbs.clear();
-                    renderAttachmentStrip();
                     updateComposerSendVisual();
                     haptics.connected(rootFrame);
                     if (resQueue != null && activeTranscript != null && currentConv.equals(openConvId)) {
@@ -4740,13 +4966,17 @@ public class MainActivity extends Activity implements SheetsController.Host {
                         renderBottomLiveAndQueue(activeTranscript.conversation, activeTranscript);
                         toast("Queued (#" + resQueue.items.size() + ")");
                     }
-                    fetchConversations(false);
-                    if (resConv != null && !resConv.id.isEmpty()) {
-                        openConversation(resConv);
-                    } else if (currentConv != null) {
-                        fetchTranscript(currentConv, !shouldQueue);
-                        main.removeCallbacks(pollRunnable);
-                        main.postDelayed(pollRunnable, 900L);
+                    if (tempConvRef != null) {
+                        finishOptimisticNewChat(tempConvRef, resConv);
+                    } else {
+                        fetchConversations(false);
+                        if (resConv != null && !resConv.id.isEmpty()) {
+                            openConversation(resConv);
+                        } else if (currentConv != null) {
+                            fetchTranscript(currentConv, !shouldQueue);
+                            main.removeCallbacks(pollRunnable);
+                            main.postDelayed(pollRunnable, 750L);
+                        }
                     }
                 });
             } catch (Exception e) {
@@ -4756,6 +4986,19 @@ public class MainActivity extends Activity implements SheetsController.Host {
                     String errMsg = e.getMessage() != null ? e.getMessage() : "Network error";
                     boolean transientNet = errMsg.contains("unreachable") || errMsg.contains("connect")
                         || errMsg.contains("timeout") || errMsg.contains("Socket");
+                    if (tempConvRef != null) {
+                        removeConversationById(tempConvRef.id);
+                        renderHomeList();
+                        if (inChatScreen && tempConvRef.id.equals(openConvId)) {
+                            openConvId = null;
+                            lastRenderedSig = "";
+                            renderEmptyChatCanvas();
+                        }
+                    } else if (optItemRef != null && activeTranscript != null && currentConv != null && currentConv.equals(openConvId)) {
+                        activeTranscript.items.remove(optItemRef);
+                        lastRenderedSig = "";
+                        renderTranscriptUI(activeTranscript, false);
+                    }
                     if (transientNet && currentConv != null && !currentConv.isEmpty() && atts.isEmpty()) {
                         pendingOfflineDrafts.add(new String[]{currentConv, prompt, mdl, eff, appr});
                         if (chatInput != null) chatInput.setText("");
@@ -4763,6 +5006,10 @@ public class MainActivity extends Activity implements SheetsController.Host {
                         updateOfflineReplayBanner();
                         toast("Bridge offline — saved draft to replay on reconnect");
                     } else {
+                        if (chatInput != null && chatInput.getText().toString().isEmpty() && !restoreRawText.isEmpty()) {
+                            chatInput.setText(restoreRawText);
+                            chatInput.setSelection(restoreRawText.length());
+                        }
                         toast("Send failed: " + errMsg);
                     }
                 });
@@ -4858,7 +5105,26 @@ public class MainActivity extends Activity implements SheetsController.Host {
                     prevRunningIds.addAll(nowRunningIds);
                     flushPendingOfflineDrafts();
 
+                    long nowKeepMs = System.currentTimeMillis();
+                    Set<String> activeIds = new HashSet<>();
+                    for (Models.ConversationItem c : active) {
+                        if (c.id != null) activeIds.add(c.id);
+                    }
                     conversations.clear();
+                    for (Models.ConversationItem c : conversationsCopyPendingOnly()) {
+                        conversations.add(c);
+                    }
+                    java.util.Iterator<Map.Entry<String, Long>> it = recentLocalConvExpiry.entrySet().iterator();
+                    while (it.hasNext()) {
+                        Map.Entry<String, Long> en = it.next();
+                        if (activeIds.contains(en.getKey()) || nowKeepMs > en.getValue()) {
+                            it.remove();
+                            recentLocalConvs.remove(en.getKey());
+                        } else {
+                            Models.ConversationItem lc = recentLocalConvs.get(en.getKey());
+                            if (lc != null) conversations.add(lc);
+                        }
+                    }
                     conversations.addAll(active);
                     sortConversationsList(conversations);
                     if ("archived".equals(listFilter)) {
@@ -4899,7 +5165,7 @@ public class MainActivity extends Activity implements SheetsController.Host {
         if (destroyed || inChatScreen) return;
         final List<String> toWarm = new ArrayList<>();
         for (Models.ConversationItem c : conversations) {
-            if (c.archived || c.id.isEmpty()) continue;
+            if (c.archived || c.id.isEmpty() || c.id.startsWith("_pending_")) continue;
             String key = c.id + "|" + (c.updateTime != null ? c.updateTime : "");
             if (prewarmedConvKeys.contains(key) && api.getCachedTranscript(c.id) != null) continue;
             prewarmedConvKeys.add(key);
@@ -4939,6 +5205,22 @@ public class MainActivity extends Activity implements SheetsController.Host {
                     }
                     listError = "";
                     final boolean sameCachedObj = (payload == activeTranscript);
+                    if (convId.equals(optimisticTurnConvId)
+                            && System.currentTimeMillis() < optimisticTurnUntilMs
+                            && payload.items.size() < optimisticTurnMinItems
+                            && activeTranscript != null && !activeTranscript.items.isEmpty()) {
+                        if (payload.conversation != null) {
+                            activeTranscript.conversation = payload.conversation;
+                            refreshLiveStatusUi(payload.conversation, activeTranscript);
+                        }
+                        updateHomeConnState();
+                        main.removeCallbacks(pollRunnable);
+                        main.postDelayed(pollRunnable, 450L);
+                        return;
+                    }
+                    if (convId.equals(optimisticTurnConvId) && payload.items.size() >= optimisticTurnMinItems) {
+                        optimisticTurnConvId = "";
+                    }
                     if (!sameCachedObj && !olderPrefixItems.isEmpty()) {
                         List<Models.TimelineItem> combined = new ArrayList<>(olderPrefixItems.size() + payload.items.size());
                         combined.addAll(olderPrefixItems);
