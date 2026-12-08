@@ -72,6 +72,27 @@ export class AcpManager {
     this.sessions = new Map(); // convId ("acp:<sid>") -> SessionRecord
     this.byRawSid = new Map(); // rawSid -> convId
     this.cliUsageEvents = [];
+    this.availableModels = [];
+    this.modelsFetchedAt = 0;
+  }
+
+  async discoverAvailableModels({ forceRefresh = false } = {}) {
+    if (!this.isInstalled()) return [];
+    if (!forceRefresh && this.availableModels.length > 0 && (Date.now() - this.modelsFetchedAt) < 300_000) {
+      return this.availableModels;
+    }
+    try {
+      await this.ensureInitialized();
+      const scratchDir = path.join(HOME, ".gemini", "antigravity", "scratch");
+      const cwd = fs.existsSync(scratchDir) ? scratchDir : HOME;
+      const res = await this.sendRequest("session/new", { cwd, mcpServers: [] }, 10000);
+      const list = Array.isArray(res?.models?.availableModels) ? res.models.availableModels : [];
+      if (list.length > 0) {
+        this.availableModels = list;
+        this.modelsFetchedAt = Date.now();
+      }
+    } catch {}
+    return this.availableModels;
   }
 
   isInstalled() {
@@ -478,6 +499,10 @@ export class AcpManager {
     const available = created.models && Array.isArray(created.models.availableModels)
       ? created.models.availableModels
       : [];
+    if (available.length > 0) {
+      this.availableModels = available;
+      this.modelsFetchedAt = Date.now();
+    }
     const chosenModel = this.pickModelId(model, available);
     if (chosenModel) {
       try {
@@ -538,21 +563,34 @@ export class AcpManager {
   }
 
   pickModelId(reqModel, available) {
-    const m = String(reqModel || "").toLowerCase();
+    const m = String(reqModel || "").trim().toLowerCase();
     if (!available.length) return "";
-    if (!m || m === "orchestrator" || m === "default") return available[0].modelId;
-    const exact = available.find((x) => x.modelId.toLowerCase() === m);
+    const exact = available.find((x) => String(x.modelId || "").toLowerCase() === m);
     if (exact) return exact.modelId;
+    if (!m || m === "orchestrator" || m === "default") {
+      const orch = available.find((x) => String(x.modelId || "").toLowerCase().includes("orchestrator"));
+      return orch ? orch.modelId : available[0].modelId;
+    }
+    if (m.includes("argon")) {
+      const hit = available.find((x) => String(x.modelId || "").toLowerCase().includes("argon"));
+      if (hit) return hit.modelId;
+    }
     if (m.includes("pro") || m.includes("neon")) {
-      const hit = available.find((x) => x.modelId.toLowerCase().includes("neon"));
+      const hit = available.find((x) => String(x.modelId || "").toLowerCase() === "gemini-4-neon-high")
+        || available.find((x) => String(x.modelId || "").toLowerCase().includes("neon"));
       if (hit) return hit.modelId;
     }
-    if (m.includes("carbon") || m.includes("claude")) {
-      const hit = available.find((x) => x.modelId.toLowerCase().includes("carbon"));
+    if (m.includes("carbon")) {
+      const hit = available.find((x) => String(x.modelId || "").toLowerCase().includes("carbon"));
       if (hit) return hit.modelId;
     }
-    if (m.includes("flash") || m.includes("low")) {
-      const hit = available.find((x) => x.modelId.toLowerCase().includes("low"));
+    if (m.includes("claude")) {
+      const hit = available.find((x) => String(x.modelId || "").toLowerCase().includes("claude"));
+      if (hit) return hit.modelId;
+    }
+    if (m.includes("flash") || m.includes("hydrogen") || m.includes("low")) {
+      const hit = available.find((x) => String(x.modelId || "").toLowerCase().includes("hydrogen"))
+        || available.find((x) => String(x.modelId || "").toLowerCase().includes("low"));
       if (hit) return hit.modelId;
     }
     return available[0].modelId;
@@ -643,10 +681,21 @@ export class AcpManager {
       });
   }
 
-  async sendPrompt(convId, promptText) {
+  async sendPrompt(convId, promptText, { model = "" } = {}) {
     const sess = this.sessions.get(convId);
     if (!sess) throw new Error("ACP session not found");
     await this.ensureInitialized();
+    const wantModel = String(model || "").trim();
+    if (wantModel && wantModel.toLowerCase() !== String(sess.activeModel || "").toLowerCase()) {
+      const chosen = this.availableModels.length ? this.pickModelId(wantModel, this.availableModels) : wantModel;
+      if (chosen) {
+        try {
+          await this.sendRequest("session/set_model", { sessionId: sess.rawSid, modelId: chosen }, 8000);
+          sess.activeModel = chosen;
+          if (sess.context) sess.context.activeModel = chosen;
+        } catch {}
+      }
+    }
     this.startPromptTurn(sess, promptText);
     return { ok: true, conversationId: convId };
   }
@@ -664,13 +713,25 @@ export class AcpManager {
     return { ok: true, conversationId: convId, mode: "acp_cancel" };
   }
 
-  updateAnnotations(convId, annotations) {
+  async updateAnnotations(convId, annotations) {
     const sess = this.sessions.get(convId);
     if (!sess) throw new Error("ACP session not found");
     if (typeof annotations.title === "string") sess.title = annotations.title;
     if (typeof annotations.pinned === "boolean") sess.pinned = annotations.pinned;
     if (typeof annotations.starred === "boolean") sess.starred = annotations.starred;
     if (typeof annotations.archived === "boolean") sess.archived = annotations.archived;
+    if (typeof annotations.model === "string" && annotations.model.trim()) {
+      const chosen = this.availableModels.length
+        ? this.pickModelId(annotations.model.trim(), this.availableModels)
+        : annotations.model.trim();
+      if (chosen) {
+        await this.ensureInitialized().catch(() => {});
+        await this.sendRequest("session/set_model", { sessionId: sess.rawSid, modelId: chosen }, 8000).catch(() => {});
+        sess.activeModel = chosen;
+        if (sess.context) sess.context.activeModel = chosen;
+        sess.updateTime = new Date().toISOString();
+      }
+    }
     return { conversation: this.serializeConversationItem(sess) };
   }
 

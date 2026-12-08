@@ -1,0 +1,1328 @@
+import { createHash, randomUUID } from "node:crypto";
+import fs from "node:fs";
+import fsp from "node:fs/promises";
+import os from "node:os";
+import path from "node:path";
+import { ClaudeImagePool, claudeRichItems, detectClaudeExternalActivity, safeMarkdown } from "./claude-rich-history.mjs";
+import { readLocalClaudeModelCatalogue } from "./provider-models.mjs";
+import { claudeUsage, writeUsageCapture } from "./provider-usage.mjs";
+
+function sha32(value) {
+  return createHash("sha256").update(String(value || "")).digest("hex").slice(0, 32);
+}
+
+export function claudeConvId(rawSessionId) {
+  return `provider:native:claude:${sha32(rawSessionId)}`;
+}
+
+function clip(s, maxLen = 180) {
+  const str = typeof s === "string" ? s : String(s ?? "");
+  return str.length > maxLen ? `${str.slice(0, maxLen)}…` : str;
+}
+
+function toIsoFromMs(ms) {
+  if (typeof ms !== "number" || !Number.isFinite(ms) || ms <= 0) return "";
+  return new Date(ms).toISOString();
+}
+
+function inferClaudeContextLimit(model) {
+  const m = String(model || "").toLowerCase();
+  if (m.includes("[1m]") || m.includes("1m")) return 1_000_000;
+  return 200_000;
+}
+
+export function isValidClaudeCodeModelId(model) {
+  const m = String(model || "").trim();
+  if (!m || m === "<synthetic>") return false;
+  const low = m.toLowerCase();
+  if (low === "claude") return false;
+  // Reject Antigravity ACP effort-suffixed Claude IDs (e.g. claude-opus-5-5-high)
+  if (/^claude-(?:opus|sonnet|haiku)-[\d-]+-(?:low|medium|high|xhigh)$/i.test(low)) return false;
+  // Reject non-Claude provider model IDs
+  if (
+    low.startsWith("gemini-")
+    || low.startsWith("gpt-")
+    || low.startsWith("codex")
+    || /^o[134](?:-|$)/.test(low)
+    || low.includes("orchestrator")
+    || low === "pro"
+    || low === "flash"
+    || low === "flash_lite"
+    || low === "flash-lite"
+  ) {
+    return false;
+  }
+  return low === "default" || low === "opus" || low === "sonnet" || low === "haiku" || low === "fable" || low.startsWith("claude-");
+}
+
+export function sanitizeClaudeCodeModel(candidate, fallback = "") {
+  if (isValidClaudeCodeModelId(candidate)) return String(candidate).trim();
+  if (isValidClaudeCodeModelId(fallback)) return String(fallback).trim();
+  return "";
+}
+
+function approvalToClaude(mode) {
+  const m = String(mode || "").toLowerCase().trim();
+  if (m === "yolo" || m === "danger" || m === "bypasspermissions") return "bypassPermissions";
+  if (m === "auto" || m === "acceptEdits".toLowerCase()) return "acceptEdits";
+  if (m === "plan" || m === "read_only" || m === "read-only") return "plan";
+  return "default";
+}
+
+function guessMime(filePath) {
+  const ext = path.extname(String(filePath || "")).toLowerCase();
+  if (ext === ".png") return "image/png";
+  if (ext === ".jpg" || ext === ".jpeg") return "image/jpeg";
+  if (ext === ".webp") return "image/webp";
+  return "";
+}
+
+async function readUserClaudeDefaults() {
+  const settingsPath = path.join(os.homedir(), ".claude", "settings.json");
+  try {
+    const raw = JSON.parse(await fsp.readFile(settingsPath, "utf8"));
+    return {
+      model: typeof raw?.model === "string" ? raw.model.trim() : "",
+      effort: typeof raw?.effortLevel === "string" ? raw.effortLevel.trim() : "",
+    };
+  } catch {
+    return { model: "", effort: "" };
+  }
+}
+
+function createPromptQueue() {
+  const queue = [];
+  let waiting = null;
+  let closed = false;
+
+  return {
+    push(item) {
+      if (closed) return;
+      if (waiting) {
+        const resolve = waiting;
+        waiting = null;
+        resolve({ value: item, done: false });
+      } else {
+        queue.push(item);
+      }
+    },
+    close() {
+      closed = true;
+      if (waiting) {
+        const resolve = waiting;
+        waiting = null;
+        resolve({ value: undefined, done: true });
+      }
+    },
+    async *[Symbol.asyncIterator]() {
+      while (true) {
+        if (queue.length > 0) {
+          yield queue.shift();
+          continue;
+        }
+        if (closed) return;
+        const next = await new Promise((resolve) => {
+          waiting = resolve;
+        });
+        if (next.done) return;
+        yield next.value;
+      }
+    },
+  };
+}
+
+export class ClaudeManager {
+  #imagePool = new ClaudeImagePool();
+  #sdkPromise = null;
+  #probePromise = null;
+
+  constructor({
+    executable = "",
+    timeoutMs = 15000,
+    annotations = null,
+    onRateLimits = null,
+    onTurnCompleted = null,
+    usageDir = null,
+  } = {}) {
+    this.executable = String(executable || "").trim();
+    this.timeoutMs = timeoutMs;
+    this.annotations = annotations;
+    this.onRateLimits = onRateLimits;
+    this.onTurnCompleted = onTurnCompleted;
+    this.usageDir = usageDir;
+
+    this.rawByConvId = new Map();
+    this.metaByRawId = new Map();
+    this.liveByRawId = new Map();
+    this.externalStateByRawId = new Map();
+    this.usageByRawId = new Map();
+    this.sdkRateLimits = new Map();
+    this.lastRateObservedAt = 0;
+    this.lastUserDefaults = { model: "", effort: "" };
+  }
+
+  isConfigured() {
+    if (!this.executable) return false;
+    if (path.isAbsolute(this.executable)) return fs.existsSync(this.executable);
+    return true;
+  }
+
+  async loadSdk() {
+    if (!this.#sdkPromise) {
+      this.#sdkPromise = import("@anthropic-ai/claude-agent-sdk");
+    }
+    return this.#sdkPromise;
+  }
+
+  readAttachment(convId, token) {
+    return this.#imagePool.get(convId, token);
+  }
+
+  async readModelCatalog(cwd = "") {
+    if (!this.isConfigured()) {
+      return { id: "claude-code", status: "unsupported", source: "claude-agent-sdk", reason: "executable-not-configured", launchEnabled: false, selectionMode: "none", revision: "", models: [] };
+    }
+    // Prefer reusing an active SDK Query handle if one is currently alive for speed
+    for (const live of this.liveByRawId.values()) {
+      if (live.query && typeof live.query.supportedModels === "function") {
+        try {
+          const rawModels = await Promise.race([
+            live.query.supportedModels(),
+            new Promise((_, rej) => setTimeout(() => rej(new Error("timeout")), 2500)),
+          ]);
+          const { claudeModels } = await import("./provider-models.mjs");
+          const models = claudeModels(rawModels);
+          if (models.length) {
+            return await this.#annotateCatalogDefaults(models);
+          }
+        } catch {}
+      }
+    }
+
+    const workDir = cwd && fs.existsSync(cwd) ? cwd : os.homedir();
+    const res = await readLocalClaudeModelCatalogue(this.executable, workDir, 7000);
+    if (res.models?.length) {
+      return await this.#annotateCatalogDefaults(res.models, res.status);
+    }
+    return res;
+  }
+
+  #isOverageAllowed() {
+    return Array.from(this.sdkRateLimits.values()).some((r) => r?.overageStatus === "allowed");
+  }
+
+  #safeDefaultModel(defaults) {
+    const d = defaults?.model || "";
+    if (!d) return "opus";
+    if (d.toLowerCase().includes("fable") && !this.#isOverageAllowed()) return "opus";
+    return sanitizeClaudeCodeModel(d) || "opus";
+  }
+
+  async #annotateCatalogDefaults(models, status = "ok") {
+    const defaults = await readUserClaudeDefaults();
+    this.lastUserDefaults = defaults;
+    const usableDefModel = this.#safeDefaultModel(defaults);
+    const hasExactDefault = Boolean(usableDefModel && models.some((m) => m.id === usableDefModel));
+    const preferredFallback = models.some((m) => m.id === "opus") ? "opus" : "default";
+    const annotated = models.map((m) => ({
+      ...m,
+      isDefault: Boolean(
+        (hasExactDefault && m.id === usableDefModel)
+        || (!hasExactDefault && (m.id === preferredFallback || m.isDefault))
+      ),
+      defaultEffort: m.efforts?.length && defaults.effort && m.efforts.some((e) => e.id === defaults.effort)
+        ? defaults.effort
+        : m.defaultEffort,
+    }));
+    const rev = createHash("sha256").update(JSON.stringify(annotated)).digest("hex").slice(0, 24);
+    return {
+      id: "claude-code",
+      status,
+      source: "claude-agent-sdk",
+      reason: "ready",
+      launchEnabled: true,
+      selectionMode: "live_launch",
+      revision: rev,
+      models: annotated,
+    };
+  }
+
+  registerSessionMeta(info) {
+    if (!info?.sessionId) return "";
+    const convId = claudeConvId(info.sessionId);
+    this.rawByConvId.set(convId, info.sessionId);
+    this.metaByRawId.set(info.sessionId, info);
+    return convId;
+  }
+
+  async resolveRawId(convId) {
+    if (this.rawByConvId.has(convId)) return this.rawByConvId.get(convId);
+    await this.listSessions({ limit: 80 }).catch(() => {});
+    return this.rawByConvId.get(convId) || "";
+  }
+
+  ensureLiveSession(rawId) {
+    let live = this.liveByRawId.get(rawId);
+    if (!live) {
+      const meta = this.metaByRawId.get(rawId) || {};
+      live = {
+        rawId,
+        convId: claudeConvId(rawId),
+        cwd: meta.cwd || os.homedir(),
+        model: "",
+        effort: "",
+        approvalMode: "ask",
+        running: false,
+        activeStartedMs: 0,
+        _turnCompletedEmitted: false,
+        stoppedMidTurn: false,
+        stopReason: "",
+        currentFocus: "",
+        lastReplySnippet: "",
+        pendingPermissions: new Map(),
+        query: null,
+        promptQueue: null,
+        abortController: null,
+        liveUserPrompt: "",
+        liveAssistant: null,
+        updateTime: new Date().toISOString(),
+      };
+      this.liveByRawId.set(rawId, live);
+      this.rawByConvId.set(live.convId, rawId);
+    }
+    return live;
+  }
+
+  serializeConversation(info, archivedOverride = null) {
+    const rawId = info.sessionId;
+    const convId = claudeConvId(rawId);
+    const live = this.liveByRawId.get(rawId);
+    const ann = this.annotations?.get(convId) || {};
+
+    const title = (ann.title && String(ann.title).trim())
+      || safeMarkdown(info.customTitle || "", 90)
+      || safeMarkdown(info.summary || "", 90)
+      || safeMarkdown(info.firstPrompt || "", 90)
+      || "Claude Code session";
+
+    const cwd = live?.cwd || info.cwd || "";
+    const usage = this.usageByRawId.get(rawId);
+    const sanitizedAnnModel = sanitizeClaudeCodeModel(ann.model);
+    if (ann.model && !sanitizedAnnModel && this.annotations) {
+      this.annotations.update(convId, { model: "" });
+    }
+    const safeDef = this.#safeDefaultModel(this.lastUserDefaults);
+    const model = sanitizedAnnModel
+      || sanitizeClaudeCodeModel(live?.model, usage?.activeModel || safeDef)
+      || "opus";
+    const effort = ann.effort || live?.effort || "";
+    const approvalMode = ann.approvalMode || live?.approvalMode || "ask";
+    const isArchived = archivedOverride !== null
+      ? Boolean(archivedOverride)
+      : (ann.archived !== undefined ? Boolean(ann.archived) : Boolean(info.archived));
+
+    const hasPendingPerm = live ? live.pendingPermissions.size > 0 : false;
+    const hasPendingQuestion = live
+      ? Array.from(live.pendingPermissions.values()).some((p) => p.kind === "question")
+      : false;
+    const ext = !live?.query ? this.externalStateByRawId.get(rawId) : null;
+    const diskMs = Number(info.lastModified || 0);
+    const extFresh = Boolean(ext?.working && !live?.stoppedMidTurn && (Date.now() - Math.max(ext.checkedAt || 0, diskMs)) < 25_000);
+    const isRunning = live?.query ? Boolean(live.running) : (Boolean(live?.running) || extFresh);
+    const activeSinceMs = isRunning
+      ? Number((live?.activeStartedMs || 0) || (extFresh ? ext.startedMs : 0) || diskMs || 0)
+      : 0;
+    const focusText = live?.currentFocus || (extFresh ? ext.focus : "") || "";
+
+    let derivedState = "idle";
+    let statusLabel = "Ready";
+    let statusDetail = "";
+    if (hasPendingQuestion) {
+      derivedState = "waiting_question";
+      statusLabel = "Input requested";
+    } else if (hasPendingPerm) {
+      derivedState = "waiting_permission";
+      statusLabel = "Approval needed";
+    } else if (isRunning) {
+      derivedState = "running";
+      statusLabel = "Working";
+    } else if (live?.stoppedMidTurn) {
+      derivedState = "stopped";
+      statusLabel = "Stopped";
+      statusDetail = live.stopReason || "";
+    }
+
+    const contextUsedTokens = Number(usage?.contextUsedTokens || 0);
+    const contextLimitTokens = inferClaudeContextLimit(model);
+    const contextPct = contextLimitTokens > 0 && contextUsedTokens > 0
+      ? Math.min(100, Math.round((contextUsedTokens / contextLimitTokens) * 1000) / 10)
+      : 0;
+    const totalTokens = Number(usage?.cumulativeInputTokens || 0) + Number(usage?.cumulativeOutputTokens || 0);
+
+    const createTime = toIsoFromMs(info.createdAt) || toIsoFromMs(info.lastModified) || live?.updateTime || new Date().toISOString();
+    const diskUpdate = toIsoFromMs(info.lastModified) || createTime;
+    const updateTime = live?.updateTime && live.updateTime > diskUpdate ? live.updateTime : diskUpdate;
+
+    return {
+      id: convId,
+      rawId,
+      provider: "claude",
+      providerLabel: "Claude",
+      source: "claude_agent_sdk",
+      cwd,
+      metadata: {
+        projectId: cwd ? path.basename(cwd) : "claude",
+        cwd,
+        branch: info.gitBranch || "",
+        createTime,
+      },
+      annotations: {
+        title,
+        pinned: Boolean(ann.pinned),
+        starred: Boolean(ann.starred),
+        archived: isArchived,
+        model,
+        effort,
+        approvalMode,
+      },
+      state: {
+        summary: safeMarkdown(info.firstPrompt || info.summary || "", 120) || (isArchived ? "Archived Claude session" : "Claude Code session"),
+        runState: isRunning ? "RUN_STATE_RUNNING" : "RUN_STATE_IDLE",
+        updateTime,
+      },
+      capabilities: {
+        canSend: true,
+        canStop: true,
+        canResume: true,
+        canFork: true,
+        canRename: true,
+        canArchive: true,
+        canDelete: true,
+        canApprove: true,
+        canUpload: true,
+        canBrowseFiles: Boolean(cwd),
+        canGit: Boolean(cwd),
+      },
+      telemetry: {
+        currentFocus: focusText,
+        lastTool: "",
+        stepCount: 0,
+        activeSteps: [],
+        artifactCount: 0,
+        mediaCount: 0,
+        lastReplySnippet: live?.lastReplySnippet || safeMarkdown(info.summary || "", 120),
+        totalTokens,
+        contextUsedTokens,
+        contextLimitTokens,
+        contextPct,
+        activeModel: model,
+        reasoningEffort: effort,
+        approvalMode,
+        statusLabel,
+        statusDetail,
+        derivedState,
+        isWorking: isRunning,
+        activeSinceMs,
+        pendingPermissionCount: live ? live.pendingPermissions.size : 0,
+        stoppedMidTurn: Boolean(live?.stoppedMidTurn),
+        stopReason: live?.stopReason || "",
+        hasCompletedTurn: Boolean(info.firstPrompt || info.summary),
+        lastDurationSec: 0,
+      },
+    };
+  }
+
+  async listSessions({ limit = 50, offset = 0, archived = false } = {}) {
+    const sdk = await this.loadSdk();
+    this.lastUserDefaults = await readUserClaudeDefaults().catch(() => this.lastUserDefaults);
+    const list = await sdk.listSessions({
+      limit: Math.max(1, Math.min(Number(limit) || 50, 120)),
+      offset: Math.max(0, Number(offset) || 0),
+    });
+    const rows = [];
+    for (const info of Array.isArray(list) ? list : []) {
+      if (!info?.sessionId) continue;
+      this.registerSessionMeta(info);
+      const convId = claudeConvId(info.sessionId);
+      const ann = this.annotations?.get(convId) || {};
+      const isArch = ann.archived !== undefined ? Boolean(ann.archived) : Boolean(info.archived);
+      if (Boolean(archived) !== isArch) continue;
+      rows.push(this.serializeConversation(info, isArch));
+    }
+    return { rows, nextCursor: "" };
+  }
+
+  async getTranscriptPayload(convId, { limit = 80, cursor = "" } = {}) {
+    const rawId = await this.resolveRawId(convId);
+    if (!rawId) throw Object.assign(new Error("Claude conversation not found"), { statusCode: 404 });
+
+    const sdk = await this.loadSdk();
+    const [info, allMessages, subagentIds] = await Promise.all([
+      sdk.getSessionInfo(rawId).catch(() => this.metaByRawId.get(rawId) || { sessionId: rawId }),
+      sdk.getSessionMessages(rawId, { includeSystemMessages: false }),
+      typeof sdk.listSubagents === "function" ? sdk.listSubagents(rawId).catch(() => []) : Promise.resolve([]),
+    ]);
+
+    const sessInfo = info || { sessionId: rawId };
+    this.registerSessionMeta(sessInfo);
+    const live = this.liveByRawId.get(rawId);
+
+    const msgs = Array.isArray(allMessages) ? allMessages : [];
+    const pageLimit = Math.max(10, Math.min(Number(limit) || 80, 200));
+    const endIdx = cursor && /^\d+$/.test(cursor) ? Math.min(msgs.length, Number(cursor)) : msgs.length;
+    const startIdx = Math.max(0, endIdx - pageLimit);
+    const pageSlice = msgs.slice(startIdx, endIdx);
+    const nextCursor = startIdx > 0 ? String(startIdx) : "";
+
+    const rich = claudeRichItems(pageSlice, convId, this.#imagePool);
+    if (rich.usageSummary?.contextUsedTokens > 0 || rich.usageSummary?.activeModel !== "claude") {
+      this.usageByRawId.set(rawId, rich.usageSummary);
+    }
+
+    const items = [...rich.items];
+
+    if (!live?.query) {
+      const ext = detectClaudeExternalActivity(msgs.slice(-40), sessInfo.lastModified);
+      if (ext.working) {
+        this.externalStateByRawId.set(rawId, { ...ext, checkedAt: Date.now() });
+      } else {
+        this.externalStateByRawId.delete(rawId);
+      }
+      if (!cursor && ext.working && !live?.stoppedMidTurn) {
+        const lastItem = items.at(-1);
+        if (lastItem?.kind === "assistant") {
+          lastItem.isLive = true;
+        } else if (lastItem?.kind === "user") {
+          items.push({
+            kind: "assistant",
+            timestamp: new Date(ext.startedMs || Date.now()).toISOString(),
+            model: rich.usageSummary.activeModel || "claude",
+            text: "",
+            isLive: true,
+            wasStopped: false,
+            activity: {
+              durationSec: Math.max(1, Math.round((Date.now() - (ext.startedMs || Date.now())) / 1000)),
+              exploredCount: 0,
+              thoughts: [],
+              steps: [],
+            },
+            filesChanged: [],
+            artifacts: [],
+            media: [],
+          });
+        }
+      }
+    }
+
+    // If a live SDK turn is currently streaming and not yet written/flushed in this page, overlay it
+    if (!cursor && live?.running) {
+      if (live.liveUserPrompt) {
+        const lastUser = [...items].reverse().find((x) => x.kind === "user");
+        if (!lastUser || lastUser.text.trim() !== live.liveUserPrompt.trim()) {
+          items.push({
+            kind: "user",
+            timestamp: live.updateTime,
+            model: "",
+            text: live.liveUserPrompt,
+            isLive: false,
+            wasStopped: false,
+            activity: null,
+            filesChanged: [],
+            artifacts: [],
+            media: [],
+          });
+        }
+      }
+      if (live.liveAssistant) {
+        const la = live.liveAssistant;
+        items.push({
+          kind: "assistant",
+          timestamp: live.updateTime,
+          model: live.model || rich.usageSummary.activeModel || "claude",
+          text: la.text,
+          isLive: true,
+          wasStopped: false,
+          activity: {
+            durationSec: Math.max(1, Math.round((Date.now() - la.startedMs) / 1000)),
+            exploredCount: la.steps.filter((s) => s.isReadOnly).length,
+            thoughts: la.thinking ? [la.thinking] : [],
+            steps: [...la.steps],
+          },
+          filesChanged: [],
+          artifacts: [],
+          media: [],
+        });
+      }
+    }
+
+    items.forEach((it, idx) => { it.stepIndex = idx; });
+
+    const subagents = Array.isArray(subagentIds)
+      ? subagentIds.slice(0, 30).map((agentId) => ({
+          id: `${convId}:agent:${agentId}`,
+          rawAgentId: agentId,
+          role: `Agent ${agentId.slice(0, 8)}`,
+          status: "Completed",
+          derivedState: "idle",
+          focus: "",
+          stepCount: 0,
+          updateTime: toIsoFromMs(sessInfo.lastModified),
+        }))
+      : [];
+
+    const conv = this.serializeConversation(sessInfo);
+    const activeModel = conv.telemetry.activeModel;
+    const contextLimitTokens = inferClaudeContextLimit(activeModel);
+    const contextUsedTokens = rich.usageSummary.contextUsedTokens || conv.telemetry.contextUsedTokens;
+    const contextPct = contextLimitTokens > 0 && contextUsedTokens > 0
+      ? Math.min(100, Math.round((contextUsedTokens / contextLimitTokens) * 1000) / 10)
+      : conv.telemetry.contextPct;
+
+    const pendingPermissions = live
+      ? Array.from(live.pendingPermissions.values()).map((p) => ({
+          requestId: p.requestId,
+          kind: p.kind,
+          title: p.title,
+          toolName: p.toolName,
+          description: p.description,
+          questions: p.questions,
+          options: p.options,
+        }))
+      : [];
+
+    return {
+      conversation: conv,
+      items,
+      latestFocus: live?.currentFocus || conv.telemetry.currentFocus,
+      activeSteps: rich.activeSteps,
+      artifacts: rich.artifacts,
+      media: rich.media,
+      links: [],
+      filesChanged: rich.filesChanged,
+      backgroundTasks: [],
+      subagents,
+      pendingPermissions,
+      referencedPaths: rich.referencedPaths,
+      context: {
+        activeModel,
+        contextUsedTokens,
+        contextLimitTokens,
+        contextPct,
+        inputTokens: rich.usageSummary.inputTokens,
+        cacheReadTokens: rich.usageSummary.cacheReadTokens,
+        outputTokens: rich.usageSummary.outputTokens,
+        cumulativeInputTokens: rich.usageSummary.cumulativeInputTokens,
+        cumulativeOutputTokens: rich.usageSummary.cumulativeOutputTokens,
+        cumulativeCacheTokens: rich.usageSummary.cumulativeCacheTokens,
+        userPromptTokens: 0,
+        toolPayloadTokens: 0,
+        turnCount: items.filter((x) => x.kind === "assistant").length,
+        totalDurationSec: items.reduce((acc, it) => acc + Number(it?.activity?.durationSec || 0), 0),
+      },
+      statusLabel: conv.telemetry.statusLabel,
+      statusDetail: conv.telemetry.statusDetail,
+      derivedState: conv.telemetry.derivedState,
+      isWorking: Boolean(conv.telemetry.isWorking),
+      activeSinceMs: Number(conv.telemetry.activeSinceMs || 0),
+      stoppedMidTurn: conv.telemetry.stoppedMidTurn,
+      stopReason: conv.telemetry.stopReason,
+      hasCompletedTurn: items.some((x) => x.kind === "assistant" && !x.isLive),
+      lastDurationSec: items.length ? (items[items.length - 1]?.activity?.durationSec || 0) : 0,
+      totalSteps: items.length,
+      nextCursor,
+      hasMoreOlder: Boolean(nextCursor),
+    };
+  }
+
+  async createSession({ cwd, title, prompt, model, reasoningEffort, approvalMode, images } = {}) {
+    if (!this.isConfigured()) throw new Error("Claude Code executable is not configured");
+    const sdk = await this.loadSdk();
+    const resolvedCwd = cwd && fs.existsSync(cwd) ? cwd : os.homedir();
+    const rawId = randomUUID();
+    const convId = claudeConvId(rawId);
+    const defaults = await readUserClaudeDefaults();
+    this.lastUserDefaults = defaults;
+    const safeReqModel = sanitizeClaudeCodeModel(model);
+    const chosenModel = sanitizeClaudeCodeModel(model, this.#safeDefaultModel(defaults)) || "opus";
+    const chosenEffort = reasoningEffort || defaults.effort || "";
+
+    const info = {
+      sessionId: rawId,
+      summary: String(title || prompt || "New Claude session").slice(0, 100),
+      customTitle: title ? String(title).trim() : "",
+      firstPrompt: prompt ? String(prompt).slice(0, 120) : "",
+      cwd: resolvedCwd,
+      createdAt: Date.now(),
+      lastModified: Date.now(),
+    };
+    this.registerSessionMeta(info);
+    const live = this.ensureLiveSession(rawId);
+    live.cwd = resolvedCwd;
+    live.model = chosenModel;
+    live.effort = chosenEffort;
+    live.approvalMode = approvalMode || "ask";
+
+    if (this.annotations) {
+      this.annotations.update(convId, {
+        ...(safeReqModel ? { model: safeReqModel } : {}),
+        ...(chosenEffort ? { effort: chosenEffort } : {}),
+        ...(approvalMode ? { approvalMode } : {}),
+        ...(title ? { title: String(title).trim() } : {}),
+      });
+    }
+
+    if ((prompt && String(prompt).trim()) || (Array.isArray(images) && images.length)) {
+      await this.sendMessage(convId, {
+        text: String(prompt || ""),
+        model: chosenModel,
+        reasoningEffort: chosenEffort,
+        approvalMode: approvalMode || "ask",
+        images,
+        isNewSession: true,
+      });
+      if (title && String(title).trim()) {
+        sdk.renameSession(rawId, String(title).trim()).catch(() => {});
+      }
+    }
+
+    return {
+      conversationId: convId,
+      conversation: this.serializeConversation(info),
+    };
+  }
+
+  async #ensureLiveQuery(live, { model, reasoningEffort, approvalMode, isNewSession = false }) {
+    const safeRequestedModel = sanitizeClaudeCodeModel(model);
+    if (live.query) {
+      if (safeRequestedModel && safeRequestedModel !== live.model) {
+        live.model = safeRequestedModel;
+        await live.query.setModel(safeRequestedModel).catch(() => {});
+      }
+      if (reasoningEffort && reasoningEffort !== live.effort) {
+        live.effort = reasoningEffort;
+        await live.query.applyFlagSettings({ effortLevel: reasoningEffort }).catch(() => {});
+      }
+      if (approvalMode && approvalMode !== live.approvalMode) {
+        live.approvalMode = approvalMode;
+        await live.query.setPermissionMode(approvalToClaude(approvalMode)).catch(() => {});
+      }
+      return;
+    }
+
+    const sdk = await this.loadSdk();
+    const defaults = await readUserClaudeDefaults();
+    this.lastUserDefaults = defaults;
+    const chosenModel = sanitizeClaudeCodeModel(
+      model,
+      sanitizeClaudeCodeModel(live.model, this.#safeDefaultModel(defaults))
+    ) || "opus";
+    const chosenEffort = reasoningEffort || live.effort || defaults.effort || "";
+    const mode = approvalToClaude(approvalMode || live.approvalMode || "ask");
+
+    live.model = chosenModel;
+    live.effort = chosenEffort;
+    if (approvalMode) live.approvalMode = approvalMode;
+
+    const queue = createPromptQueue();
+    const abortController = new AbortController();
+    live.promptQueue = queue;
+    live.abortController = abortController;
+
+    const options = {
+      cwd: live.cwd && fs.existsSync(live.cwd) ? live.cwd : os.homedir(),
+      pathToClaudeCodeExecutable: this.executable,
+      model: chosenModel,
+      ...(chosenEffort ? { effort: chosenEffort } : {}),
+      permissionMode: mode,
+      ...(mode === "bypassPermissions" ? { allowDangerouslySkipPermissions: true } : {}),
+      settingSources: ["user", "project", "local"],
+      tools: { type: "preset", preset: "claude_code" },
+      includePartialMessages: true,
+      enableFileCheckpointing: true,
+      abortController,
+      ...(isNewSession ? { sessionId: live.rawId } : { resume: live.rawId }),
+      canUseTool: (toolName, input, opts) => this.#handleCanUseTool(live, toolName, input, opts),
+    };
+
+    const q = sdk.query({ prompt: queue, options });
+    live.query = q;
+    this.#consumeQueryStream(live, q);
+  }
+
+  #handleCanUseTool(live, toolName, input, opts) {
+    const reqId = opts?.toolUseID || randomUUID();
+    const signal = opts?.signal;
+    const isQuestion = toolName === "AskUserQuestion";
+
+    return new Promise((resolve) => {
+      const cleanupAbort = () => {
+        if (live.pendingPermissions.delete(reqId)) {
+          resolve({ behavior: "deny", message: "Cancelled", interrupt: true, toolUseID: opts?.toolUseID });
+        }
+      };
+      if (signal) {
+        if (signal.aborted) {
+          resolve({ behavior: "deny", message: "Aborted", interrupt: true, toolUseID: opts?.toolUseID });
+          return;
+        }
+        signal.addEventListener("abort", cleanupAbort, { once: true });
+      }
+
+      if (isQuestion) {
+        const qs = Array.isArray(input?.questions) ? input.questions : [];
+        live.pendingPermissions.set(reqId, {
+          requestId: reqId,
+          kind: "question",
+          toolName,
+          input,
+          suggestions: opts?.suggestions,
+          toolUseID: opts?.toolUseID,
+          title: qs[0]?.header || "Question from Claude",
+          description: qs[0]?.question || "Claude is waiting for your answer",
+          questions: qs.map((q) => ({
+            id: String(q.question || ""),
+            header: String(q.header || ""),
+            question: String(q.question || ""),
+            multiSelect: Boolean(q.multiSelect),
+            isOther: true,
+            options: Array.isArray(q.options)
+              ? q.options.map((o) => ({ label: String(o.label || ""), description: String(o.description || "") }))
+              : [],
+          })),
+          options: [],
+          resolve: (decision) => {
+            signal?.removeEventListener("abort", cleanupAbort);
+            resolve(decision);
+          },
+        });
+        live.currentFocus = `Question: ${clip(qs[0]?.question || "Waiting for input", 70)}`;
+      } else {
+        const title = toolName === "ExitPlanMode"
+          ? "Approve plan & begin implementation"
+          : `Approve ${toolName}`;
+        const descParts = [];
+        if (input?.command) descParts.push(String(input.command));
+        if (input?.file_path) descParts.push(`File: ${input.file_path}`);
+        if (opts?.blockedPath) descParts.push(`Path: ${opts.blockedPath}`);
+        if (opts?.decisionReason) descParts.push(String(opts.decisionReason));
+        if (!descParts.length && input) descParts.push(clip(JSON.stringify(input), 500));
+
+        const options = [
+          { optionId: "allow", name: "Allow once", kind: "allow_once" },
+          ...(Array.isArray(opts?.suggestions) && opts.suggestions.length
+            ? [{ optionId: "allow_session", name: "Always allow for session", kind: "allow_always" }]
+            : []),
+          { optionId: "deny", name: "Deny", kind: "reject_once" },
+        ];
+        live.pendingPermissions.set(reqId, {
+          requestId: reqId,
+          kind: "approval",
+          toolName,
+          input,
+          suggestions: opts?.suggestions,
+          toolUseID: opts?.toolUseID,
+          title,
+          description: descParts.join("\n"),
+          questions: [],
+          options,
+          resolve: (decision) => {
+            signal?.removeEventListener("abort", cleanupAbort);
+            resolve(decision);
+          },
+        });
+        live.currentFocus = `Approval needed: ${title}`;
+      }
+      live.updateTime = new Date().toISOString();
+    });
+  }
+
+  async #consumeQueryStream(live, q) {
+    try {
+      for await (const msg of q) {
+        if (!msg || typeof msg !== "object") continue;
+        live.updateTime = new Date().toISOString();
+
+        if (msg.type === "rate_limit_event" && msg.rate_limit_info) {
+          this.#recordRateLimit(msg.rate_limit_info);
+          continue;
+        }
+
+        if (msg.type === "system" && msg.subtype === "session_state_changed") {
+          if (msg.state === "running" || msg.state === "requires_action") {
+            live.running = true;
+            if (!live.activeStartedMs) live.activeStartedMs = Date.now();
+          } else if (msg.state === "idle") {
+            const wasWorking = live.running;
+            live.running = false;
+            live.activeStartedMs = 0;
+            live.liveAssistant = null;
+            live.liveUserPrompt = "";
+            live.currentFocus = "";
+            if (wasWorking) {
+              this.#emitTurnCompleted(live, live.stoppedMidTurn ? "stopped" : "completed");
+            }
+          }
+          continue;
+        }
+
+        if (msg.type === "stream_event" && msg.event) {
+          const ev = msg.event;
+          if (!live.liveAssistant) {
+            live.liveAssistant = { startedMs: Date.now(), text: "", thinking: "", steps: [] };
+          }
+          if (ev.type === "content_block_delta" && ev.delta) {
+            if (ev.delta.type === "text_delta" && ev.delta.text) {
+              live.liveAssistant.text += ev.delta.text;
+              live.lastReplySnippet = clip(live.liveAssistant.text.replace(/\s+/g, " "), 140);
+              live.currentFocus = "Writing response…";
+            } else if (ev.delta.type === "thinking_delta" && ev.delta.thinking) {
+              live.liveAssistant.thinking += ev.delta.thinking;
+              live.currentFocus = "Thinking…";
+            }
+          } else if (ev.type === "content_block_start" && ev.content_block?.type === "tool_use") {
+            const name = String(ev.content_block.name || "tool");
+            live.currentFocus = `Running ${name}…`;
+            live.liveAssistant.steps.push({
+              name,
+              kind: name === "Bash" ? "command" : (name === "Read" ? "read" : (name === "Edit" || name === "Write" ? "edit" : "tool")),
+              label: name,
+              summary: `Using ${name}…`,
+              status: "RUNNING",
+              isReadOnly: name === "Read" || name === "Grep" || name === "Glob",
+            });
+          }
+          continue;
+        }
+
+        if (msg.type === "result") {
+          live.running = false;
+          live.activeStartedMs = 0;
+          live.liveAssistant = null;
+          live.liveUserPrompt = "";
+          live.currentFocus = "";
+          live.pendingPermissions.clear();
+          const isErr = Boolean(msg.is_error || msg.subtype?.startsWith("error"));
+          if (isErr) {
+            live.stoppedMidTurn = true;
+            live.stopReason = Array.isArray(msg.errors) && msg.errors[0] ? String(msg.errors[0]) : "Interrupted / error";
+          }
+          this.#emitTurnCompleted(live, isErr ? "stopped" : "completed");
+        }
+      }
+    } catch (e) {
+      live.stoppedMidTurn = true;
+      live.stopReason = e?.message || "Claude stream ended";
+    } finally {
+      if (live.query === q) {
+        const wasRunning = Boolean(live.running);
+        live.query = null;
+        live.promptQueue = null;
+        live.running = false;
+        live.activeStartedMs = 0;
+        live.liveAssistant = null;
+        live.currentFocus = "";
+        live.pendingPermissions.clear();
+        if (wasRunning) {
+          this.#emitTurnCompleted(live, "stopped");
+        }
+      }
+    }
+  }
+
+  #emitTurnCompleted(live, status = "completed") {
+    if (!live || live._turnCompletedEmitted) return;
+    live._turnCompletedEmitted = true;
+    if (this.onTurnCompleted) {
+      try {
+        this.onTurnCompleted(live.convId, { status });
+      } catch {}
+    }
+  }
+
+  #recordRateLimit(info) {
+    if (!info || typeof info !== "object") return;
+    if (info.unifiedWindows && typeof info.unifiedWindows === "object") {
+      for (const [winKey, winInfo] of Object.entries(info.unifiedWindows)) {
+        if (winInfo && typeof winInfo === "object") {
+          this.sdkRateLimits.set(winKey, { ...winInfo, rateLimitType: winKey });
+        }
+      }
+    }
+    const key = info.rateLimitType || "five_hour";
+    if (!info.unifiedWindows || !info.unifiedWindows[key]) {
+      this.sdkRateLimits.set(key, info);
+    }
+    this.lastRateObservedAt = Date.now();
+    const list = Array.from(this.sdkRateLimits.values());
+    writeUsageCapture("claude-code", { sdk_rate_limits: list }, this.usageDir || undefined).catch(() => {});
+    if (this.onRateLimits) {
+      try { this.onRateLimits(list, this.lastRateObservedAt); } catch {}
+    }
+  }
+
+  getUsageSnapshot() {
+    if (!this.sdkRateLimits.size || !this.lastRateObservedAt) return null;
+    return claudeUsage({ sdk_rate_limits: Array.from(this.sdkRateLimits.values()) }, this.lastRateObservedAt);
+  }
+
+  async probeRateLimits({ force = false } = {}) {
+    if (!this.isConfigured()) return null;
+    if (!force && this.sdkRateLimits.size && (Date.now() - this.lastRateObservedAt) < 45_000) {
+      return this.getUsageSnapshot();
+    }
+    if (this.#probePromise) return this.#probePromise;
+    this.#probePromise = (async () => {
+      const sdk = await this.loadSdk();
+      const ac = new AbortController();
+      const timer = setTimeout(() => ac.abort(), 12_000);
+      let q = null;
+      try {
+        q = sdk.query({
+          prompt: "ok",
+          options: {
+            cwd: os.homedir(),
+            pathToClaudeCodeExecutable: this.executable,
+            model: "haiku",
+            maxTurns: 1,
+            permissionMode: "dontAsk",
+            persistSession: false,
+            settingSources: [],
+            tools: [],
+            mcpServers: {},
+            strictMcpConfig: true,
+            abortController: ac,
+          },
+        });
+        for await (const msg of q) {
+          if (msg?.type === "rate_limit_event" && msg.rate_limit_info) {
+            this.#recordRateLimit(msg.rate_limit_info);
+            break;
+          }
+        }
+        return this.getUsageSnapshot();
+      } finally {
+        clearTimeout(timer);
+        ac.abort();
+        try { q?.close(); } catch {}
+        this.#probePromise = null;
+      }
+    })();
+    return this.#probePromise;
+  }
+
+  async sendMessage(convId, { text = "", model = "", reasoningEffort = "", approvalMode = "", images = [], isNewSession = false } = {}) {
+    if (!this.isConfigured()) throw new Error("Claude Code executable is not configured");
+    const rawId = this.rawByConvId.get(convId) || (await this.resolveRawId(convId));
+    if (!rawId) throw Object.assign(new Error("Claude conversation not found"), { statusCode: 404 });
+
+    const live = this.ensureLiveSession(rawId);
+    const safeModel = sanitizeClaudeCodeModel(model);
+    await this.#ensureLiveQuery(live, { model: safeModel, reasoningEffort, approvalMode, isNewSession });
+
+    if (this.annotations && (safeModel || reasoningEffort || approvalMode)) {
+      this.annotations.update(convId, {
+        ...(safeModel ? { model: safeModel } : {}),
+        ...(reasoningEffort ? { effort: reasoningEffort } : {}),
+        ...(approvalMode ? { approvalMode } : {}),
+      });
+    }
+
+    const blocks = [];
+    for (const imgPath of Array.isArray(images) ? images : []) {
+      const mime = guessMime(imgPath);
+      if (!mime || !fs.existsSync(imgPath)) continue;
+      try {
+        const st = fs.statSync(imgPath);
+        if (st.size > 0 && st.size <= 4 * 1024 * 1024) {
+          const data = fs.readFileSync(imgPath).toString("base64");
+          blocks.push({ type: "image", source: { type: "base64", media_type: mime, data } });
+        }
+      } catch {}
+    }
+    if (String(text).trim()) {
+      blocks.push({ type: "text", text: String(text) });
+    }
+    if (!blocks.length) throw new Error("Empty Claude message");
+
+    const content = blocks.length === 1 && blocks[0].type === "text" ? blocks[0].text : blocks;
+    live.running = true;
+    live.activeStartedMs = Date.now();
+    live._turnCompletedEmitted = false;
+    live.stoppedMidTurn = false;
+    live.stopReason = "";
+    live.liveUserPrompt = String(text || "");
+    live.liveAssistant = { startedMs: Date.now(), text: "", thinking: "", steps: [] };
+    live.currentFocus = "Thinking…";
+    live.updateTime = new Date().toISOString();
+    this.externalStateByRawId.delete(rawId);
+
+    live.promptQueue.push({
+      type: "user",
+      message: { role: "user", content },
+      parent_tool_use_id: null,
+      session_id: rawId,
+    });
+    return { ok: true };
+  }
+
+  async compactSession(convId) {
+    await this.sendMessage(convId, { text: "/compact" });
+    return { ok: true, command: "compact", dispatched: true };
+  }
+
+  async stopTurn(convId) {
+    const rawId = await this.resolveRawId(convId);
+    if (!rawId) throw Object.assign(new Error("Claude conversation not found"), { statusCode: 404 });
+    const live = this.ensureLiveSession(rawId);
+    if (live.query) {
+      await live.query.interrupt().catch(() => {});
+    }
+    for (const [, perm] of live.pendingPermissions.entries()) {
+      perm.resolve({ behavior: "deny", message: "Interrupted by user", interrupt: true, toolUseID: perm.toolUseID });
+    }
+    live.pendingPermissions.clear();
+    live.running = false;
+    live.activeStartedMs = 0;
+    live._turnCompletedEmitted = true;
+    live.stoppedMidTurn = true;
+    live.stopReason = "Stopped by user";
+    live.currentFocus = "";
+    live.liveAssistant = null;
+    this.externalStateByRawId.delete(rawId);
+    return { ok: true };
+  }
+
+  resolvePermission(convId, requestId, { optionId = "", cancelled = false, answers = null } = {}) {
+    const rawId = this.rawByConvId.get(convId);
+    if (!rawId) throw new Error("Claude conversation not found");
+    const live = this.liveByRawId.get(rawId);
+    if (!live) throw new Error("Claude session is not active");
+    const rec = live.pendingPermissions.get(String(requestId));
+    if (!rec) throw new Error("Permission/question already resolved or expired");
+    live.pendingPermissions.delete(String(requestId));
+
+    if (rec.kind === "question") {
+      if (cancelled) {
+        rec.resolve({ behavior: "deny", message: "User dismissed question", interrupt: false, toolUseID: rec.toolUseID });
+      } else {
+        const formatted = {};
+        if (answers && typeof answers === "object") {
+          for (const [k, v] of Object.entries(answers)) {
+            formatted[k] = Array.isArray(v) ? v.join(", ") : String(v ?? "");
+          }
+        }
+        rec.resolve({
+          behavior: "allow",
+          updatedInput: { ...(rec.input || {}), answers: formatted },
+          toolUseID: rec.toolUseID,
+        });
+      }
+      live.currentFocus = cancelled ? "Question dismissed" : "Resuming with answer…";
+      live.updateTime = new Date().toISOString();
+      return { ok: true };
+    }
+
+    if (cancelled || optionId === "deny" || optionId === "reject_once") {
+      rec.resolve({ behavior: "deny", message: "Denied by user", interrupt: false, toolUseID: rec.toolUseID });
+      live.currentFocus = "Permission denied";
+    } else {
+      rec.resolve({
+        behavior: "allow",
+        ...(optionId === "allow_session" && Array.isArray(rec.suggestions) ? { updatedPermissions: rec.suggestions } : {}),
+        toolUseID: rec.toolUseID,
+      });
+      live.currentFocus = "Resuming after approval…";
+    }
+    live.updateTime = new Date().toISOString();
+    return { ok: true };
+  }
+
+  async renameSession(convId, title) {
+    const rawId = await this.resolveRawId(convId);
+    if (!rawId) throw Object.assign(new Error("Claude conversation not found"), { statusCode: 404 });
+    const clean = String(title || "").trim();
+    const sdk = await this.loadSdk();
+    if (clean) {
+      await sdk.renameSession(rawId, clean);
+      const meta = this.metaByRawId.get(rawId);
+      if (meta) meta.customTitle = clean;
+    }
+    this.annotations?.update(convId, { title: clean });
+    return { ok: true };
+  }
+
+  async setSessionConfig(convId, { model, effort, approvalMode } = {}) {
+    const rawId = await this.resolveRawId(convId);
+    if (!rawId) throw Object.assign(new Error("Claude conversation not found"), { statusCode: 404 });
+    const live = this.liveByRawId.get(rawId);
+    const patch = {};
+    if (typeof model === "string" && model.trim()) {
+      const safe = sanitizeClaudeCodeModel(model);
+      if (!safe) {
+        throw Object.assign(new Error(`Model "${model.trim()}" is not a Claude Code model.`), { statusCode: 400 });
+      }
+      patch.model = safe;
+      if (live) {
+        live.model = patch.model;
+        if (live.query) await live.query.setModel(patch.model).catch(() => {});
+      }
+    }
+    if (typeof effort === "string") {
+      patch.effort = effort.trim();
+      if (live) {
+        live.effort = patch.effort;
+        if (live.query && patch.effort) await live.query.applyFlagSettings({ effortLevel: patch.effort }).catch(() => {});
+      }
+    }
+    if (typeof approvalMode === "string" && approvalMode.trim()) {
+      patch.approvalMode = approvalMode.trim();
+      if (live) {
+        live.approvalMode = patch.approvalMode;
+        if (live.query) await live.query.setPermissionMode(approvalToClaude(patch.approvalMode)).catch(() => {});
+      }
+    }
+    const saved = this.annotations?.update(convId, patch) || patch;
+    return { ok: true, annotations: saved };
+  }
+
+  async setArchived(convId, archived) {
+    const rawId = await this.resolveRawId(convId);
+    if (!rawId) throw Object.assign(new Error("Claude conversation not found"), { statusCode: 404 });
+    const sdk = await this.loadSdk();
+    if (archived && typeof sdk.archiveSession === "function") {
+      await sdk.archiveSession(rawId).catch(() => {});
+    } else if (!archived && typeof sdk.unarchiveSession === "function") {
+      await sdk.unarchiveSession(rawId).catch(() => {});
+    }
+    this.annotations?.update(convId, { archived: Boolean(archived) });
+    return { ok: true };
+  }
+
+  async deleteSession(convId) {
+    const rawId = await this.resolveRawId(convId);
+    if (!rawId) throw Object.assign(new Error("Claude conversation not found"), { statusCode: 404 });
+    const live = this.liveByRawId.get(rawId);
+    if (live) {
+      try { live.promptQueue?.close(); } catch {}
+      try { live.abortController?.abort(); } catch {}
+      try { live.query?.close(); } catch {}
+      this.liveByRawId.delete(rawId);
+    }
+    const sdk = await this.loadSdk();
+    await sdk.deleteSession(rawId);
+    this.rawByConvId.delete(convId);
+    this.metaByRawId.delete(rawId);
+    this.usageByRawId.delete(rawId);
+    this.annotations?.remove(convId);
+    return { ok: true };
+  }
+
+  async forkSession(convId, { title = "" } = {}) {
+    const rawId = await this.resolveRawId(convId);
+    if (!rawId) throw Object.assign(new Error("Claude conversation not found"), { statusCode: 404 });
+    const sdk = await this.loadSdk();
+    const res = await sdk.forkSession(rawId, ...(title ? [{ title: String(title).trim() }] : []));
+    const forkedRawId = res?.sessionId;
+    if (!forkedRawId) throw new Error("Claude forkSession did not return sessionId");
+    const info = await sdk.getSessionInfo(forkedRawId).catch(() => ({ sessionId: forkedRawId, customTitle: title || "Forked session", lastModified: Date.now() }));
+    const newConvId = this.registerSessionMeta(info || { sessionId: forkedRawId });
+    return {
+      conversationId: newConvId,
+      conversation: this.serializeConversation(info || { sessionId: forkedRawId }),
+    };
+  }
+
+  async getSubagents(convId) {
+    const rawId = await this.resolveRawId(convId);
+    if (!rawId) return [];
+    const sdk = await this.loadSdk();
+    if (typeof sdk.listSubagents !== "function") return [];
+    const ids = await sdk.listSubagents(rawId).catch(() => []);
+    return Array.isArray(ids)
+      ? ids.map((id) => ({
+          id: `${convId}:agent:${id}`,
+          rawAgentId: id,
+          role: `Agent ${id.slice(0, 8)}`,
+          status: "Completed",
+          derivedState: "idle",
+          focus: "",
+          stepCount: 0,
+          updateTime: "",
+        }))
+      : [];
+  }
+
+  async getSubagentTranscript(convId, subagentId) {
+    const rawId = await this.resolveRawId(convId);
+    if (!rawId) throw Object.assign(new Error("Claude conversation not found"), { statusCode: 404 });
+    const cleanAgentId = String(subagentId || "").includes(":agent:")
+      ? String(subagentId).split(":agent:").pop()
+      : String(subagentId || "");
+    if (!cleanAgentId) throw Object.assign(new Error("Missing subagent id"), { statusCode: 400 });
+    const sdk = await this.loadSdk();
+    if (typeof sdk.getSubagentMessages !== "function") {
+      throw Object.assign(new Error("Subagent transcript unavailable in this Claude SDK version"), { statusCode: 400 });
+    }
+    const msgs = await sdk.getSubagentMessages(rawId, cleanAgentId, { limit: 150 }).catch(() => []);
+    const rich = claudeRichItems(Array.isArray(msgs) ? msgs : [], convId, this.#imagePool, { includeSidechain: true });
+    rich.items.forEach((it, idx) => { it.stepIndex = idx; });
+    return {
+      id: `${convId}:agent:${cleanAgentId}`,
+      rawAgentId: cleanAgentId,
+      role: `Agent ${cleanAgentId.slice(0, 8)}`,
+      status: "Completed",
+      derivedState: "idle",
+      items: rich.items,
+      filesChanged: rich.filesChanged,
+      artifacts: rich.artifacts,
+    };
+  }
+
+  async getWorkspaceRoot(convId) {
+    const rawId = await this.resolveRawId(convId);
+    if (!rawId) return "";
+    const live = this.liveByRawId.get(rawId);
+    if (live?.cwd) return live.cwd;
+    const meta = this.metaByRawId.get(rawId);
+    if (meta?.cwd) return meta.cwd;
+    try {
+      const sdk = await this.loadSdk();
+      const info = await sdk.getSessionInfo(rawId);
+      if (info) this.registerSessionMeta(info);
+      return info?.cwd || "";
+    } catch {
+      return "";
+    }
+  }
+
+  listKnownWorkspaces() {
+    const counts = new Map();
+    for (const meta of this.metaByRawId.values()) {
+      const cwd = meta?.cwd;
+      if (!cwd) continue;
+      const cur = counts.get(cwd) || { path: cwd, name: path.basename(cwd), provider: "claude", sessionCount: 0, branch: "" };
+      cur.sessionCount++;
+      if (!cur.branch && meta.gitBranch) cur.branch = meta.gitBranch;
+      counts.set(cwd, cur);
+    }
+    return Array.from(counts.values());
+  }
+
+  async search(query, limit = 20) {
+    const q = String(query || "").trim().toLowerCase();
+    if (!q) return [];
+    const { rows } = await this.listSessions({ limit: 80 });
+    const hits = [];
+    for (const row of rows) {
+      const hay = `${row.annotations.title} ${row.state.summary} ${row.cwd}`.toLowerCase();
+      if (!hay.includes(q)) continue;
+      hits.push({
+        ...row,
+        matchSource: row.annotations.title.toLowerCase().includes(q) ? "title" : "prompt",
+        matchSnippet: row.telemetry.lastReplySnippet || row.state.summary || row.cwd,
+      });
+      if (hits.length >= limit) break;
+    }
+    return hits;
+  }
+}

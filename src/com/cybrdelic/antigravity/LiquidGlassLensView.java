@@ -160,21 +160,15 @@ final class LiquidGlassLensView extends View {
     private RuntimeShader lensShader;
     private int lastDrawnScrollY = Integer.MIN_VALUE;
     private int lastDrawnWinY = Integer.MIN_VALUE;
+    private int lastDrawnContentH = Integer.MIN_VALUE;
     private boolean preDrawAttached = false;
 
     private final ViewTreeObserver.OnPreDrawListener preDrawListener = new ViewTreeObserver.OnPreDrawListener() {
         @Override
         public boolean onPreDraw() {
-            if (!drawing && getVisibility() == VISIBLE && backdropSource != null && backdropSource.getVisibility() == VISIBLE) {
-                View target = (backdropSource instanceof ScrollView && ((ViewGroup) backdropSource).getChildCount() > 0)
-                    ? ((ViewGroup) backdropSource).getChildAt(0)
-                    : backdropSource;
-                target.getLocationInWindow(srcLoc);
-                int sy = backdropSource.getScrollY();
-                int wy = srcLoc[1];
-                if (sy != lastDrawnScrollY || wy != lastDrawnWinY) {
-                    invalidate();
-                }
+            if (!drawing && LiveBlurBackdropView.hasBackdropMoved(LiquidGlassLensView.this, backdropSource, srcLoc,
+                    lastDrawnScrollY, lastDrawnWinY, lastDrawnContentH)) {
+                invalidate();
             }
             return true;
         }
@@ -355,23 +349,12 @@ final class LiquidGlassLensView extends View {
                     canvas.drawColor(lightMode ? 0xFFF5F5F7 : 0xFF0A0B0E);
                 }
 
-                if (backdropSource != null && backdropSource.getVisibility() == VISIBLE
-                        && backdropSource.getWidth() > 0 && backdropSource.getHeight() > 0) {
-                    View content = (backdropSource instanceof ScrollView && ((ViewGroup) backdropSource).getChildCount() > 0)
-                        ? ((ViewGroup) backdropSource).getChildAt(0)
-                        : backdropSource;
-                    backdropSource.getLocationInWindow(vpLoc);
-                    content.getLocationInWindow(srcLoc);
-                    lastDrawnScrollY = backdropSource.getScrollY();
-                    lastDrawnWinY = srcLoc[1];
-                    int save = canvas.save();
-                    canvas.clipRect(
-                        vpLoc[0] - selfLoc[0], vpLoc[1] - selfLoc[1],
-                        vpLoc[0] - selfLoc[0] + backdropSource.getWidth(),
-                        vpLoc[1] - selfLoc[1] + backdropSource.getHeight());
-                    canvas.translate(srcLoc[0] - selfLoc[0], srcLoc[1] - selfLoc[1]);
-                    content.draw(canvas);
-                    canvas.restoreToCount(save);
+                if (backdropSource != null) {
+                    int[] stateOut = new int[3];
+                    LiveBlurBackdropView.drawBackdropSlice(canvas, this, w, h, selfLoc, backdropSource, vpLoc, srcLoc, stateOut);
+                    lastDrawnScrollY = stateOut[0];
+                    lastDrawnWinY = stateOut[1];
+                    lastDrawnContentH = stateOut[2];
                 }
             } finally {
                 drawing = false;

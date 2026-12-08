@@ -20,7 +20,11 @@ import java.net.URL;
 import java.net.URLEncoder;
 import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
+import java.util.HashMap;
 import java.util.List;
+import java.util.Map;
+import java.util.concurrent.ConcurrentHashMap;
+import java.util.zip.GZIPInputStream;
 
 /**
  * Pure HttpURLConnection client for the Antigravity PC Bridge with automatic LAN -> Tailscale failover,
@@ -37,8 +41,18 @@ final class ApiClient {
         final List<Models.FileEntry> files = new ArrayList<>();
     }
 
+    static final class WorkspacesListing {
+        String defaultWorkspace = "";
+        final List<Models.WorkspaceInfo> workspaces = new ArrayList<>();
+    }
+
     private final SharedPreferences prefs;
     private final LruCache<String, Bitmap> bitmapCache;
+    private final LruCache<String, Models.TranscriptPayload> transcriptCache = new LruCache<>(24);
+    private final ConcurrentHashMap<String, String> transcriptEtags = new ConcurrentHashMap<>();
+    private final ConcurrentHashMap<String, String> listEtags = new ConcurrentHashMap<>();
+    private final ConcurrentHashMap<String, List<Models.ConversationItem>> listCache = new ConcurrentHashMap<>();
+    private volatile List<Models.ProviderModelCatalog> cachedProviderCatalogs = null;
     private String lanUrl;
     private String tailscaleUrl;
     private String token;
@@ -49,6 +63,8 @@ final class ApiClient {
     private volatile boolean lastLsConnected = false;
     private volatile boolean lastAgyInstalled = false;
     private volatile boolean lastAgyReady = false;
+    private volatile boolean lastCodexEnabled = false;
+    private volatile boolean lastClaudeEnabled = false;
 
     ApiClient(Context ctx) {
         this.prefs = ctx.getSharedPreferences("antigravity-native", Context.MODE_PRIVATE);
@@ -77,15 +93,32 @@ final class ApiClient {
     String getLanUrl() { return lanUrl; }
     String getTailscaleUrl() { return tailscaleUrl; }
     String getToken() { return token; }
+
+    Map<String, String> getAuthHeaders() {
+        Map<String, String> headers = new HashMap<>();
+        if (token != null && !token.isEmpty()) {
+            headers.put("Authorization", "Bearer " + token);
+        }
+        return headers;
+    }
     String getActiveLabel() { return activeLabel; }
     String getActiveBaseUrl() { return activeBaseUrl; }
     long getLastLatencyMs() { return lastLatencyMs; }
     boolean isLastLsConnected() { return lastLsConnected; }
     boolean isLastAgyInstalled() { return lastAgyInstalled; }
     boolean isLastAgyReady() { return lastAgyReady; }
+    boolean isLastCodexEnabled() { return lastCodexEnabled; }
+    boolean isLastClaudeEnabled() { return lastClaudeEnabled; }
 
     void clearBitmapCache() {
         bitmapCache.evictAll();
+    }
+
+    Models.TranscriptPayload getCachedTranscript(String convId) {
+        if (convId == null || convId.isEmpty()) return null;
+        synchronized (transcriptCache) {
+            return transcriptCache.get(convId);
+        }
     }
 
     String resolveUrl(String urlPath) {
@@ -112,6 +145,12 @@ final class ApiClient {
         this.activeBaseUrl = "";
         this.activeLabel = "Connecting";
         clearBitmapCache();
+        synchronized (transcriptCache) {
+            transcriptCache.evictAll();
+        }
+        transcriptEtags.clear();
+        listEtags.clear();
+        listCache.clear();
         prefs.edit()
             .putString(PREF_LAN_URL, lanUrl)
             .putString(PREF_TS_URL, tailscaleUrl)
@@ -145,6 +184,10 @@ final class ApiClient {
                 info.lsConnected = res.optBoolean("lsConnected", false);
                 info.agyInstalled = res.optBoolean("agyInstalled", false);
                 info.agyReady = res.optBoolean("agyReady", false);
+                info.codexEnabled = res.optBoolean("codexEnabled", false);
+                info.claudeEnabled = res.optBoolean("claudeEnabled", false);
+                info.codexRunningCount = res.optInt("codexRunningCount", 0);
+                info.claudeRunningCount = res.optInt("claudeRunningCount", 0);
                 info.endpointLabel = labels[i];
                 info.baseUrl = base;
                 info.latencyMs = dt;
@@ -154,6 +197,8 @@ final class ApiClient {
                 lastLsConnected = info.lsConnected;
                 lastAgyInstalled = info.agyInstalled;
                 lastAgyReady = info.agyReady;
+                lastCodexEnabled = info.codexEnabled;
+                lastClaudeEnabled = info.claudeEnabled;
                 return info;
             } catch (Exception e) {
                 lastErr = e;
@@ -168,8 +213,22 @@ final class ApiClient {
     }
 
     List<Models.ConversationItem> listConversations(boolean includeArchived) throws Exception {
-        JSONObject obj = requestApi("/api/conversations?pageSize=40&includeArchived=" + includeArchived, "GET", null);
-        return parseConversationArray(obj.optJSONArray("conversations"));
+        String key = "list:" + includeArchived;
+        String cachedEtag = listCache.containsKey(key) ? listEtags.get(key) : null;
+        RawHttpResp resp = requestApiWithEtag(
+            "/api/conversations?pageSize=40&includeArchived=" + includeArchived,
+            "GET", null, 16000, cachedEtag);
+        if (resp.notModified) {
+            List<Models.ConversationItem> cached = listCache.get(key);
+            if (cached != null) return new ArrayList<>(cached);
+        }
+        JSONObject obj = resp.json();
+        List<Models.ConversationItem> items = parseConversationArray(obj.optJSONArray("conversations"));
+        listCache.put(key, new ArrayList<>(items));
+        if (resp.etag != null && !resp.etag.isEmpty()) {
+            listEtags.put(key, resp.etag);
+        }
+        return items;
     }
 
     List<Models.ConversationItem> searchConversations(String query) throws Exception {
@@ -183,10 +242,72 @@ final class ApiClient {
         return Models.parseUsageSummary(obj);
     }
 
+    List<ProviderLimits.Account> getProviderLimits() throws Exception {
+        JSONObject obj = requestApi("/api/usage/providers", "GET", null, 15000);
+        return ProviderLimits.parse(obj);
+    }
+
+    List<ProviderLimits.Account> probeProviderLimits() throws Exception {
+        JSONObject obj = requestApi("/api/usage/providers/probe", "POST", new JSONObject(), 22000);
+        return ProviderLimits.parse(obj);
+    }
+
+    List<Models.ProviderModelCatalog> getProviderModels(boolean forceRefresh) throws Exception {
+        if (!forceRefresh && cachedProviderCatalogs != null && !cachedProviderCatalogs.isEmpty()) {
+            return cachedProviderCatalogs;
+        }
+        String path = forceRefresh ? "/api/models/providers?refresh=1" : "/api/models/providers";
+        JSONObject obj = requestApi(path, "GET", null, 18000);
+        List<Models.ProviderModelCatalog> cats = Models.parseProviderModelsResponse(obj);
+        if (!cats.isEmpty()) cachedProviderCatalogs = cats;
+        return cats;
+    }
+
+    List<Models.ProviderModelCatalog> getCachedProviderModels() {
+        return cachedProviderCatalogs;
+    }
+
+    WorkspacesListing getWorkspaces() throws Exception {
+        JSONObject obj = requestApi("/api/workspaces", "GET", null, 12000);
+        WorkspacesListing out = new WorkspacesListing();
+        String[] defOut = new String[1];
+        out.workspaces.addAll(Models.parseWorkspacesResponse(obj, defOut));
+        out.defaultWorkspace = defOut[0] != null ? defOut[0] : "";
+        return out;
+    }
+
+    Models.TranscriptPayload getTranscriptPage(String id, String cursor, int limit) throws Exception {
+        String path = "/api/conversations/" + URLEncoder.encode(id, "UTF-8")
+            + "/transcript?limit=" + Math.max(10, limit)
+            + (cursor != null && !cursor.isEmpty() ? ("&cursor=" + URLEncoder.encode(cursor, "UTF-8")) : "");
+        JSONObject obj = requestApi(path, "GET", null, 18000);
+        return Models.parseTranscript(obj);
+    }
+
     Models.TranscriptPayload getTranscript(String id, int afterStep) throws Exception {
         String path = "/api/conversations/" + URLEncoder.encode(id, "UTF-8") + "/transcript?afterStep=" + afterStep;
-        JSONObject obj = requestApi(path, "GET", null);
-        return Models.parseTranscript(obj);
+        String cachedEtag = null;
+        Models.TranscriptPayload cached = null;
+        if (afterStep == -1) {
+            cached = getCachedTranscript(id);
+            if (cached != null) cachedEtag = transcriptEtags.get(id);
+        }
+        RawHttpResp resp = requestApiWithEtag(path, "GET", null, 16000, cachedEtag);
+        if (resp.notModified && cached != null) {
+            return cached;
+        }
+        Models.TranscriptPayload payload = Models.parseTranscript(resp.json());
+        if (afterStep == -1 && payload != null) {
+            synchronized (transcriptCache) {
+                transcriptCache.put(id, payload);
+            }
+            if (resp.etag != null && !resp.etag.isEmpty()) {
+                transcriptEtags.put(id, resp.etag);
+            } else {
+                transcriptEtags.remove(id);
+            }
+        }
+        return payload;
     }
 
     String getArtifactContent(String convId, String filename) throws Exception {
@@ -237,46 +358,88 @@ final class ApiClient {
         fp.sizeBytes = obj.optLong("sizeBytes", 0L);
         fp.isImage = obj.optBoolean("isImage", false);
         fp.isPdf = obj.optBoolean("isPdf", false);
+        fp.isVideo = obj.optBoolean("isVideo", false);
+        fp.isAudio = obj.optBoolean("isAudio", false);
         fp.isBinary = obj.optBoolean("isBinary", false);
         fp.truncated = obj.optBoolean("truncated", false);
         fp.urlPath = obj.optString("urlPath", "");
+        fp.thumbUrlPath = obj.optString("thumbUrlPath", "");
         fp.content = obj.optString("content", "");
         return fp;
+    }
+
+    private static List<Models.GitRepoChanges> parseGitReposArray(JSONArray repos) {
+        List<Models.GitRepoChanges> out = new ArrayList<>();
+        if (repos == null) return out;
+        for (int i = 0; i < repos.length(); i++) {
+            JSONObject ro = repos.optJSONObject(i);
+            if (ro == null) continue;
+            Models.GitRepoChanges rc = new Models.GitRepoChanges();
+            rc.workspace = ro.optString("workspace", "");
+            rc.workspaceName = ro.optString("workspaceName", "");
+            rc.branch = ro.optString("branch", "");
+            rc.stagedCount = ro.optInt("stagedCount", 0);
+            rc.unstagedCount = ro.optInt("unstagedCount", 0);
+            JSONArray fs = ro.optJSONArray("files");
+            if (fs != null) {
+                for (int j = 0; j < fs.length(); j++) {
+                    JSONObject fo = fs.optJSONObject(j);
+                    if (fo == null) continue;
+                    Models.GitFileChange gf = new Models.GitFileChange();
+                    gf.status = fo.optString("status", "M");
+                    gf.staged = fo.optBoolean("staged", false);
+                    gf.unstaged = fo.optBoolean("unstaged", true);
+                    gf.name = fo.optString("name", "");
+                    gf.path = fo.optString("path", "");
+                    gf.relPath = fo.optString("relPath", gf.name);
+                    gf.added = fo.optInt("added", 0);
+                    gf.removed = fo.optInt("removed", 0);
+                    gf.diff = fo.optString("diff", "");
+                    rc.files.add(gf);
+                }
+            }
+            JSONArray commits = ro.optJSONArray("recentCommits");
+            if (commits != null) {
+                for (int k = 0; k < commits.length(); k++) {
+                    JSONObject co = commits.optJSONObject(k);
+                    if (co == null) continue;
+                    Models.GitCommitItem ci = new Models.GitCommitItem();
+                    ci.hash = co.optString("hash", "");
+                    ci.message = co.optString("message", "");
+                    ci.author = co.optString("author", "");
+                    ci.relativeTime = co.optString("relativeTime", "");
+                    if (!ci.hash.isEmpty() || !ci.message.isEmpty()) rc.recentCommits.add(ci);
+                }
+            }
+            out.add(rc);
+        }
+        return out;
     }
 
     List<Models.GitRepoChanges> getGitDiff(String convId) throws Exception {
         String path = "/api/conversations/" + URLEncoder.encode(convId, "UTF-8") + "/git";
         JSONObject obj = requestApi(path, "GET", null);
-        List<Models.GitRepoChanges> out = new ArrayList<>();
-        JSONArray repos = obj.optJSONArray("repos");
-        if (repos != null) {
-            for (int i = 0; i < repos.length(); i++) {
-                JSONObject ro = repos.optJSONObject(i);
-                if (ro == null) continue;
-                Models.GitRepoChanges rc = new Models.GitRepoChanges();
-                rc.workspace = ro.optString("workspace", "");
-                rc.workspaceName = ro.optString("workspaceName", "");
-                rc.branch = ro.optString("branch", "");
-                JSONArray fs = ro.optJSONArray("files");
-                if (fs != null) {
-                    for (int j = 0; j < fs.length(); j++) {
-                        JSONObject fo = fs.optJSONObject(j);
-                        if (fo == null) continue;
-                        Models.GitFileChange gf = new Models.GitFileChange();
-                        gf.status = fo.optString("status", "M");
-                        gf.name = fo.optString("name", "");
-                        gf.path = fo.optString("path", "");
-                        gf.relPath = fo.optString("relPath", gf.name);
-                        gf.added = fo.optInt("added", 0);
-                        gf.removed = fo.optInt("removed", 0);
-                        gf.diff = fo.optString("diff", "");
-                        rc.files.add(gf);
-                    }
-                }
-                out.add(rc);
-            }
-        }
-        return out;
+        return parseGitReposArray(obj.optJSONArray("repos"));
+    }
+
+    List<Models.GitRepoChanges> runGitAction(String convId, String workspace, String action,
+                                             String filePath, String message, boolean stageAll) throws Exception {
+        String path = "/api/conversations/" + URLEncoder.encode(convId, "UTF-8") + "/git/action";
+        JSONObject body = new JSONObject();
+        if (workspace != null && !workspace.isEmpty()) body.put("workspace", workspace);
+        body.put("action", action != null ? action : "");
+        if (filePath != null && !filePath.isEmpty()) body.put("filePath", filePath);
+        if (message != null && !message.isEmpty()) body.put("message", message);
+        body.put("stageAll", stageAll);
+        JSONObject res = requestApi(path, "POST", body, 20000);
+        return parseGitReposArray(res.optJSONArray("repos"));
+    }
+
+    Models.TranscriptPayload getSubagentTranscript(String convId, String subagentId) throws Exception {
+        String path = "/api/conversations/" + URLEncoder.encode(convId, "UTF-8")
+            + "/subagents/" + URLEncoder.encode(subagentId, "UTF-8") + "/transcript";
+        JSONObject obj = requestApi(path, "GET", null, 20000);
+        return Models.parseTranscript(obj);
     }
 
     List<Models.ConversationItem> getSubagents(String convId) throws Exception {
@@ -313,16 +476,26 @@ final class ApiClient {
     }
 
     Models.ConversationItem createConversation(String title, String projectId, String model, String prompt, List<Models.AttachmentDraft> attachments, String mode) throws Exception {
+        return createConversation(title, projectId, "", "", model, "", "", prompt, attachments, mode);
+    }
+
+    Models.ConversationItem createConversation(String title, String projectId, String cwd, String provider,
+                                               String model, String effort, String approvalMode,
+                                               String prompt, List<Models.AttachmentDraft> attachments, String mode) throws Exception {
         JSONObject body = new JSONObject();
-        body.put("prompt", prompt);
-        body.put("model", model != null ? model : "pro");
+        body.put("prompt", prompt != null ? prompt : "");
+        if (provider != null && !provider.trim().isEmpty()) body.put("provider", provider.trim());
+        body.put("model", model != null && !model.trim().isEmpty() ? model.trim() : "pro");
+        if (effort != null && !effort.trim().isEmpty()) body.put("effort", effort.trim());
+        if (approvalMode != null && !approvalMode.trim().isEmpty()) body.put("approvalMode", approvalMode.trim());
         if (mode != null && !mode.trim().isEmpty()) body.put("mode", mode.trim());
         if (title != null && !title.trim().isEmpty()) body.put("title", title.trim());
+        if (cwd != null && !cwd.trim().isEmpty()) body.put("cwd", cwd.trim());
         if (projectId != null && !projectId.trim().isEmpty() && !"outside-of-project".equals(projectId)) {
             body.put("projectId", projectId.trim());
         }
         putAttachmentsJson(body, attachments);
-        JSONObject res = requestApi("/api/conversations", "POST", body, 35000);
+        JSONObject res = requestApi("/api/conversations", "POST", body, 45000);
         return Models.parseConversation(res.optJSONObject("conversation"));
     }
 
@@ -344,34 +517,122 @@ final class ApiClient {
     }
 
     void resolvePermission(String convId, String requestId, String optionId, boolean cancelled) throws Exception {
+        resolvePermission(convId, requestId, optionId, cancelled, null);
+    }
+
+    void resolvePermission(String convId, String requestId, String optionId, boolean cancelled, Map<String, String> answers) throws Exception {
         JSONObject body = new JSONObject();
         body.put("requestId", requestId);
         if (optionId != null && !optionId.isEmpty()) body.put("optionId", optionId);
         body.put("cancelled", cancelled);
+        if (answers != null && !answers.isEmpty()) {
+            JSONObject aObj = new JSONObject();
+            for (Map.Entry<String, String> e : answers.entrySet()) {
+                aObj.put(e.getKey(), e.getValue());
+            }
+            body.put("answers", aObj);
+        }
         String path = "/api/conversations/" + URLEncoder.encode(convId, "UTF-8") + "/permission";
         requestApi(path, "POST", body, 15000);
     }
 
     Models.ConversationItem sendFollowup(String convId, String prompt, String model) throws Exception {
-        return sendFollowup(convId, prompt, model, null);
+        return sendFollowup(convId, prompt, model, "", "", null);
     }
 
     Models.ConversationItem sendFollowup(String convId, String prompt, String model, List<Models.AttachmentDraft> attachments) throws Exception {
+        return sendFollowup(convId, prompt, model, "", "", attachments);
+    }
+
+    Models.ConversationItem sendFollowup(String convId, String prompt, String model, String effort, String approvalMode, List<Models.AttachmentDraft> attachments) throws Exception {
         JSONObject body = new JSONObject();
-        body.put("prompt", prompt);
-        body.put("model", model != null ? model : "pro");
+        body.put("prompt", prompt != null ? prompt : "");
+        body.put("model", model != null && !model.trim().isEmpty() ? model.trim() : "pro");
+        if (effort != null && !effort.trim().isEmpty()) body.put("effort", effort.trim());
+        if (approvalMode != null && !approvalMode.trim().isEmpty()) body.put("approvalMode", approvalMode.trim());
         putAttachmentsJson(body, attachments);
         String path = "/api/conversations/" + URLEncoder.encode(convId, "UTF-8") + "/followup";
-        JSONObject res = requestApi(path, "POST", body, 25000);
+        JSONObject res = requestApi(path, "POST", body, 35000);
         return Models.parseConversation(res.optJSONObject("conversation"));
     }
 
     void sendMessageInChat(String convId, String prompt, List<Models.AttachmentDraft> attachments) throws Exception {
+        sendMessageInChat(convId, prompt, "", "", "", attachments, "send");
+    }
+
+    void sendMessageInChat(String convId, String prompt, String model, String effort, String approvalMode,
+                           List<Models.AttachmentDraft> attachments, String mode) throws Exception {
         JSONObject body = new JSONObject();
-        body.put("prompt", prompt);
+        body.put("prompt", prompt != null ? prompt : "");
+        if (model != null && !model.trim().isEmpty()) body.put("model", model.trim());
+        if (effort != null && !effort.trim().isEmpty()) body.put("effort", effort.trim());
+        if (approvalMode != null && !approvalMode.trim().isEmpty()) body.put("approvalMode", approvalMode.trim());
+        if (mode != null && !mode.trim().isEmpty()) body.put("mode", mode.trim());
         putAttachmentsJson(body, attachments);
         String path = "/api/conversations/" + URLEncoder.encode(convId, "UTF-8") + "/message";
-        requestApi(path, "POST", body, 25000);
+        requestApi(path, "POST", body, 35000);
+    }
+
+    Models.QueueState enqueueMessage(String convId, String prompt, String model, String effort, String approvalMode,
+                                     List<Models.AttachmentDraft> attachments, String mode) throws Exception {
+        JSONObject body = new JSONObject();
+        body.put("prompt", prompt != null ? prompt : "");
+        if (model != null && !model.trim().isEmpty()) body.put("model", model.trim());
+        if (effort != null && !effort.trim().isEmpty()) body.put("effort", effort.trim());
+        if (approvalMode != null && !approvalMode.trim().isEmpty()) body.put("approvalMode", approvalMode.trim());
+        if (mode != null && !mode.trim().isEmpty()) body.put("mode", mode.trim());
+        putAttachmentsJson(body, attachments);
+        String path = "/api/conversations/" + URLEncoder.encode(convId, "UTF-8") + "/queue";
+        JSONObject res = requestApi(path, "POST", body, 18000);
+        return Models.parseQueueState(res.optJSONObject("queue"));
+    }
+
+    Models.QueueState setQueuePaused(String convId, boolean paused) throws Exception {
+        JSONObject body = new JSONObject();
+        body.put("paused", paused);
+        String path = "/api/conversations/" + URLEncoder.encode(convId, "UTF-8") + "/queue";
+        JSONObject res = requestApi(path, "PATCH", body, 16000);
+        return Models.parseQueueState(res.optJSONObject("queue"));
+    }
+
+    Models.QueueState updateQueuedItem(String convId, String qid, String newText, String direction) throws Exception {
+        JSONObject body = new JSONObject();
+        if (newText != null) body.put("text", newText);
+        if (direction != null && !direction.isEmpty()) body.put("direction", direction);
+        String path = "/api/conversations/" + URLEncoder.encode(convId, "UTF-8")
+            + "/queue/" + URLEncoder.encode(qid, "UTF-8");
+        JSONObject res = requestApi(path, "PATCH", body, 16000);
+        return Models.parseQueueState(res.optJSONObject("queue"));
+    }
+
+    Models.QueueState sendQueuedItemNow(String convId, String qid, String action) throws Exception {
+        JSONObject body = new JSONObject();
+        body.put("action", (action != null && !action.isEmpty()) ? action : "send_now");
+        String path = "/api/conversations/" + URLEncoder.encode(convId, "UTF-8")
+            + "/queue/" + URLEncoder.encode(qid, "UTF-8");
+        JSONObject res = requestApi(path, "PATCH", body, 35000);
+        return Models.parseQueueState(res.optJSONObject("queue"));
+    }
+
+    Models.QueueState deleteQueuedItem(String convId, String qid) throws Exception {
+        String path = "/api/conversations/" + URLEncoder.encode(convId, "UTF-8")
+            + "/queue/" + URLEncoder.encode(qid, "UTF-8");
+        JSONObject res = requestApi(path, "DELETE", null, 16000);
+        return Models.parseQueueState(res.optJSONObject("queue"));
+    }
+
+    Models.QueueState clearQueue(String convId) throws Exception {
+        String path = "/api/conversations/" + URLEncoder.encode(convId, "UTF-8") + "/queue";
+        JSONObject res = requestApi(path, "DELETE", null, 16000);
+        return Models.parseQueueState(res.optJSONObject("queue"));
+    }
+
+    JSONObject runChatCommand(String convId, String command, String args) throws Exception {
+        JSONObject body = new JSONObject();
+        body.put("command", command != null ? command : "");
+        if (args != null && !args.isEmpty()) body.put("args", args);
+        String path = "/api/conversations/" + URLEncoder.encode(convId, "UTF-8") + "/command";
+        return requestApi(path, "POST", body, 35000);
     }
 
     void stopConversation(String convId) throws Exception {
@@ -465,6 +726,75 @@ final class ApiClient {
         throw (lastErr != null ? lastErr : new Exception("Bridge unreachable"));
     }
 
+    void downloadStreamToOutput(String urlPathOrUrl, OutputStream out, long maxBytes) throws Exception {
+        if (urlPathOrUrl == null || urlPathOrUrl.trim().isEmpty()) {
+            throw new Exception("Empty URL");
+        }
+        String clean = urlPathOrUrl.trim();
+        if (clean.startsWith("http://") || clean.startsWith("https://")) {
+            streamUrlToOutput(clean, isOwnBridgeUrl(clean), 5000, 30000, out, maxBytes);
+            return;
+        }
+        String rel = clean.startsWith("/") ? clean : ("/" + clean);
+        String[] urls = orderedUrls();
+        String[] labels = orderedLabels();
+        Exception lastErr = null;
+        for (int i = 0; i < urls.length; i++) {
+            String base = urls[i];
+            if (base.isEmpty()) continue;
+            try {
+                int cTimeout = (i == 0 && "LAN".equals(labels[i])) ? 1800 : 3800;
+                streamUrlToOutput(base + rel, true, cTimeout, 30000, out, maxBytes);
+                activeBaseUrl = base;
+                activeLabel = labels[i];
+                return;
+            } catch (Exception e) {
+                lastErr = e;
+                if (e instanceof HttpStatusException && ((HttpStatusException) e).status >= 400) {
+                    throw e;
+                }
+            }
+        }
+        throw (lastErr != null ? lastErr : new Exception("Bridge unreachable"));
+    }
+
+    private void streamUrlToOutput(String fullUrl, boolean sendAuth, int connectTimeoutMs, int readTimeoutMs,
+                                   OutputStream out, long maxBytes) throws Exception {
+        HttpURLConnection conn = null;
+        try {
+            conn = (HttpURLConnection) new URL(fullUrl).openConnection();
+            conn.setInstanceFollowRedirects(true);
+            conn.setRequestMethod("GET");
+            conn.setConnectTimeout(connectTimeoutMs);
+            conn.setReadTimeout(readTimeoutMs);
+            if (sendAuth && token != null && !token.isEmpty()) {
+                conn.setRequestProperty("Authorization", "Bearer " + token);
+            }
+            int code = conn.getResponseCode();
+            if (code < 200 || code >= 300) {
+                throw new HttpStatusException(code, "HTTP " + code);
+            }
+            try (InputStream is = conn.getInputStream()) {
+                byte[] buf = new byte[32768];
+                int n;
+                long total = 0L;
+                while ((n = is.read(buf)) != -1) {
+                    total += n;
+                    if (maxBytes > 0 && total > maxBytes) {
+                        throw new Exception("File exceeds download size limit");
+                    }
+                    out.write(buf, 0, n);
+                }
+                out.flush();
+            }
+        } catch (Exception e) {
+            if (conn != null) {
+                try { conn.disconnect(); } catch (Exception ignored) {}
+            }
+            throw e;
+        }
+    }
+
     File downloadToCacheFile(Context ctx, String urlPathOrUrl, String preferredName) throws Exception {
         byte[] bytes = fetchRawBytes(urlPathOrUrl);
         File dir = new File(ctx.getCacheDir(), "ag_media");
@@ -529,7 +859,21 @@ final class ApiClient {
         return requestApi(path, method, body, 16000);
     }
 
-    private JSONObject requestApi(String path, String method, JSONObject body, int readTimeoutMs) throws Exception {
+    private static final class RawHttpResp {
+        final boolean notModified;
+        final String etag;
+        final String body;
+        RawHttpResp(boolean notModified, String etag, String body) {
+            this.notModified = notModified;
+            this.etag = etag;
+            this.body = body;
+        }
+        JSONObject json() throws Exception {
+            return (body == null || body.isEmpty()) ? new JSONObject() : new JSONObject(body);
+        }
+    }
+
+    private RawHttpResp requestApiWithEtag(String path, String method, JSONObject body, int readTimeoutMs, String ifNoneMatch) throws Exception {
         String[] urls = orderedUrls();
         String[] labels = orderedLabels();
         Exception lastErr = null;
@@ -539,7 +883,7 @@ final class ApiClient {
             long t0 = System.currentTimeMillis();
             try {
                 int cTimeout = (i == 0 && "LAN".equals(labels[i])) ? 1600 : 3500;
-                JSONObject res = rawRequest(base + path, method, body, cTimeout, readTimeoutMs);
+                RawHttpResp res = rawRequest(base + path, method, body, cTimeout, readTimeoutMs, ifNoneMatch);
                 long dt = System.currentTimeMillis() - t0;
                 activeBaseUrl = base;
                 activeLabel = labels[i];
@@ -558,6 +902,10 @@ final class ApiClient {
         throw (lastErr != null ? lastErr : new Exception("Bridge unreachable"));
     }
 
+    private JSONObject requestApi(String path, String method, JSONObject body, int readTimeoutMs) throws Exception {
+        return requestApiWithEtag(path, method, body, readTimeoutMs, null).json();
+    }
+
     private static final class HttpStatusException extends Exception {
         final int status;
         HttpStatusException(int status, String msg) {
@@ -567,6 +915,10 @@ final class ApiClient {
     }
 
     private JSONObject rawRequest(String fullUrl, String method, JSONObject body, int connectTimeoutMs, int readTimeoutMs) throws Exception {
+        return rawRequest(fullUrl, method, body, connectTimeoutMs, readTimeoutMs, null).json();
+    }
+
+    private RawHttpResp rawRequest(String fullUrl, String method, JSONObject body, int connectTimeoutMs, int readTimeoutMs, String ifNoneMatch) throws Exception {
         HttpURLConnection conn = null;
         try {
             conn = (HttpURLConnection) new URL(fullUrl).openConnection();
@@ -574,6 +926,10 @@ final class ApiClient {
             conn.setConnectTimeout(connectTimeoutMs);
             conn.setReadTimeout(readTimeoutMs);
             conn.setRequestProperty("Accept", "application/json");
+            conn.setRequestProperty("Accept-Encoding", "gzip");
+            if (ifNoneMatch != null && !ifNoneMatch.isEmpty()) {
+                conn.setRequestProperty("If-None-Match", ifNoneMatch);
+            }
             if (token != null && !token.isEmpty()) {
                 conn.setRequestProperty("Authorization", "Bearer " + token);
             }
@@ -587,15 +943,25 @@ final class ApiClient {
                 }
             }
             int code = conn.getResponseCode();
-            InputStream is = (code >= 200 && code < 300) ? conn.getInputStream() : conn.getErrorStream();
-            StringBuilder sb = new StringBuilder();
-            if (is != null) {
-                try (BufferedReader br = new BufferedReader(new InputStreamReader(is, StandardCharsets.UTF_8))) {
-                    String line;
-                    while ((line = br.readLine()) != null) sb.append(line).append('\n');
-                }
+            String respEtag = conn.getHeaderField("ETag");
+            if (code == 304) {
+                InputStream es = conn.getErrorStream();
+                if (es != null) try { es.close(); } catch (Exception ignored) {}
+                return new RawHttpResp(true, respEtag != null ? respEtag : ifNoneMatch, "");
             }
-            String respText = sb.toString().trim();
+            InputStream rawIs = (code >= 200 && code < 300) ? conn.getInputStream() : conn.getErrorStream();
+            String respText = "";
+            if (rawIs != null) {
+                String enc = conn.getContentEncoding();
+                InputStream is = ("gzip".equalsIgnoreCase(enc)) ? new GZIPInputStream(rawIs) : rawIs;
+                StringBuilder sb = new StringBuilder(1024);
+                try (BufferedReader br = new BufferedReader(new InputStreamReader(is, StandardCharsets.UTF_8), 8192)) {
+                    char[] buf = new char[4096];
+                    int n;
+                    while ((n = br.read(buf)) != -1) sb.append(buf, 0, n);
+                }
+                respText = sb.toString().trim();
+            }
             if (code < 200 || code >= 300) {
                 String msg = "HTTP " + code;
                 try {
@@ -604,9 +970,12 @@ final class ApiClient {
                 } catch (Exception ignored) {}
                 throw new HttpStatusException(code, msg);
             }
-            return respText.isEmpty() ? new JSONObject() : new JSONObject(respText);
-        } finally {
-            if (conn != null) conn.disconnect();
+            return new RawHttpResp(false, respEtag, respText);
+        } catch (Exception e) {
+            if (conn != null) {
+                try { conn.disconnect(); } catch (Exception ignored) {}
+            }
+            throw e;
         }
     }
 
@@ -639,8 +1008,11 @@ final class ApiClient {
                 }
                 return bos.toByteArray();
             }
-        } finally {
-            if (conn != null) conn.disconnect();
+        } catch (Exception e) {
+            if (conn != null) {
+                try { conn.disconnect(); } catch (Exception ignored) {}
+            }
+            throw e;
         }
     }
 }

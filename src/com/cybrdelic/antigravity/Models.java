@@ -21,12 +21,36 @@ final class Models {
         String name = "";
         String path = "";
         String mimeType = "image/png";
+        String mediaKind = "image"; // image, video, audio
         long sizeBytes;
         String caption = "";
         String urlPath = "";
+        String thumbUrlPath = "";
+
+        boolean isVideo() {
+            if ("video".equalsIgnoreCase(mediaKind)) return true;
+            if (mimeType != null && mimeType.toLowerCase(Locale.US).startsWith("video/")) return true;
+            return MarkdownRenderer.looksLikeVideo(path)
+                || MarkdownRenderer.looksLikeVideo(name)
+                || MarkdownRenderer.looksLikeVideo(urlPath);
+        }
+
+        boolean isAudio() {
+            if ("audio".equalsIgnoreCase(mediaKind)) return true;
+            if (mimeType != null && mimeType.toLowerCase(Locale.US).startsWith("audio/")) return true;
+            return MarkdownRenderer.looksLikeAudio(path)
+                || MarkdownRenderer.looksLikeAudio(name)
+                || MarkdownRenderer.looksLikeAudio(urlPath);
+        }
+
+        boolean isImage() {
+            return !isVideo() && !isAudio();
+        }
     }
 
     static final class QuestionSpec {
+        String id = "";
+        String header = "";
         String question = "";
         boolean isMultiSelect;
         final List<String> options = new ArrayList<>();
@@ -65,13 +89,14 @@ final class Models {
         String fileName = "";
         String path = "";
         String title = "";
-        String kind = "doc"; // plan, walkthrough, task, doc, image, pdf, html, json
+        String kind = "doc"; // plan, walkthrough, task, doc, image, video, audio, pdf, html, json
         String location = "artifact";
         String mimeType = "text/plain";
         String summary = "";
         long sizeBytes;
         long updatedMs;
         String urlPath = "";
+        String thumbUrlPath = "";
     }
 
     static final class SubagentItem {
@@ -133,6 +158,18 @@ final class Models {
         final List<ModelUsageRow> byModel = new ArrayList<>();
     }
 
+    static final class ProviderUsageEntry {
+        String id = "";
+        String label = "";
+        String plan = "";
+        String quotaNote = "";
+        int conversationCount;
+        int runningCount;
+        final UsageWindow window5h = new UsageWindow();
+        final UsageWindow window7d = new UsageWindow();
+        final UsageWindow allTime = new UsageWindow();
+    }
+
     static final class UsageSummary {
         String generatedAt = "";
         String quotaNote = "";
@@ -141,6 +178,7 @@ final class Models {
         final UsageWindow window5h = new UsageWindow();
         final UsageWindow window7d = new UsageWindow();
         final UsageWindow allTime = new UsageWindow();
+        final List<ProviderUsageEntry> byProvider = new ArrayList<>();
     }
 
     static final class FileEntry {
@@ -159,14 +197,19 @@ final class Models {
         long sizeBytes;
         boolean isImage;
         boolean isPdf;
+        boolean isVideo;
+        boolean isAudio;
         boolean isBinary;
         boolean truncated;
         String urlPath = "";
+        String thumbUrlPath = "";
         String content = "";
     }
 
     static final class GitFileChange {
         String status = "M";
+        boolean staged;
+        boolean unstaged;
         String name = "";
         String path = "";
         String relPath = "";
@@ -175,11 +218,36 @@ final class Models {
         String diff = "";
     }
 
+    static final class GitCommitItem {
+        String hash = "";
+        String message = "";
+        String author = "";
+        String relativeTime = "";
+    }
+
     static final class GitRepoChanges {
         String workspace = "";
         String workspaceName = "";
         String branch = "";
+        int stagedCount;
+        int unstagedCount;
         final List<GitFileChange> files = new ArrayList<>();
+        final List<GitCommitItem> recentCommits = new ArrayList<>();
+    }
+
+    static final class QueuedMessage {
+        String id = "";
+        String text = "";
+        String mode = "send";
+        String model = "";
+        String effort = "";
+        String approvalMode = "";
+        String createdAt = "";
+    }
+
+    static final class QueueState {
+        boolean paused;
+        final List<QueuedMessage> items = new ArrayList<>();
     }
 
     static final class AttachmentDraft {
@@ -221,10 +289,39 @@ final class Models {
 
     static final class PermissionRequestItem {
         String requestId = "";
+        String kind = "approval"; // approval, question
         String title = "";
         String toolName = "";
         String description = "";
         final List<PermissionOption> options = new ArrayList<>();
+        final List<QuestionSpec> questions = new ArrayList<>();
+    }
+
+    static final class ProviderModelSpec {
+        String id = "";
+        String label = "";
+        String description = "";
+        boolean isDefault;
+        final List<String> efforts = new ArrayList<>();
+        String defaultEffort = "";
+    }
+
+    static final class ProviderModelCatalog {
+        String id = ""; // codex, claude-code, gemini, antigravity
+        String status = "unavailable";
+        String reason = "";
+        boolean launchEnabled;
+        String selectionMode = "none";
+        String revision = "";
+        final List<ProviderModelSpec> models = new ArrayList<>();
+    }
+
+    static final class WorkspaceInfo {
+        String path = "";
+        String name = "";
+        final List<String> providers = new ArrayList<>();
+        int sessionCount;
+        String branch = "";
     }
 
     static final class BtwResult {
@@ -238,10 +335,14 @@ final class Models {
 
     static final class ConversationItem {
         String id = "";
+        String provider = "gemini"; // gemini, codex, claude
+        String providerLabel = "Gemini";
         String source = "desktop";
         String title = "";
         String summary = "";
         String projectId = "";
+        String cwd = "";
+        String branch = "";
         String runState = "RUN_STATE_IDLE";
         String createTime = "";
         String updateTime = "";
@@ -259,15 +360,34 @@ final class Models {
         long contextLimitTokens = 524288L;
         double contextPct;
         String activeModel = "";
+        String effort = "";
+        String approvalMode = "";
         String derivedState = "idle"; // running, stopping, stopped, waiting_input, completed, idle
         String statusLabel = "Idle";
         String statusDetail = "";
+        boolean isWorking;
+        long activeSinceMs;
+        int queuedCount;
         String matchSource = "";
         String matchSnippet = "";
+        boolean canSend = true;
+        boolean canStop = true;
+        boolean canFork = true;
+        boolean canRename = true;
+        boolean canArchive = true;
+        boolean canDelete = true;
+        boolean canApprove = true;
+        boolean canUpload = true;
+        boolean canBrowseFiles = true;
+        boolean canGit = true;
         final List<StepItem> activeSteps = new ArrayList<>();
 
+        boolean isCodex() { return "codex".equalsIgnoreCase(provider); }
+        boolean isClaude() { return "claude".equalsIgnoreCase(provider) || "claude-code".equalsIgnoreCase(provider); }
+        boolean isStaticSnapshot() { return id != null && id.startsWith("provider:") && !id.startsWith("provider:native:"); }
+
         boolean isRunning() {
-            return "RUN_STATE_RUNNING".equals(runState) || "running".equals(derivedState);
+            return isWorking || "RUN_STATE_RUNNING".equals(runState) || "running".equals(derivedState);
         }
 
         boolean isStopping() {
@@ -275,11 +395,13 @@ final class Models {
         }
 
         boolean isStopped() {
-            return "stopped".equals(derivedState);
+            return "stopped".equals(derivedState) || "error".equals(derivedState);
         }
 
         boolean isWaiting() {
-            return "waiting_input".equals(derivedState);
+            return "waiting_input".equals(derivedState)
+                || "waiting_permission".equals(derivedState)
+                || "waiting_question".equals(derivedState);
         }
 
         String displayTitle() {
@@ -340,6 +462,11 @@ final class Models {
         String derivedState = "idle";
         String statusLabel = "Idle";
         String statusDetail = "";
+        boolean isWorking;
+        long activeSinceMs;
+        QueueState queue = new QueueState();
+        String nextCursor = "";
+        boolean hasMoreOlder;
         int totalSteps;
     }
 
@@ -348,6 +475,10 @@ final class Models {
         boolean lsConnected;
         boolean agyInstalled;
         boolean agyReady;
+        boolean codexEnabled;
+        boolean claudeEnabled;
+        int codexRunningCount;
+        int claudeRunningCount;
         String endpointLabel = "";
         String baseUrl = "";
         long latencyMs;
@@ -359,12 +490,25 @@ final class Models {
         if (o == null) return c;
         c.id = o.optString("id", "");
         c.source = o.optString("source", c.id.startsWith("acp:") ? "acp" : "desktop");
+        String defaultProv = "gemini";
+        if (c.id.startsWith("provider:native:codex:") || c.id.startsWith("provider:codex:")) defaultProv = "codex";
+        else if (c.id.startsWith("provider:native:claude:") || c.id.startsWith("provider:claude:")) defaultProv = "claude";
+        c.provider = o.optString("provider", defaultProv);
+        if ("claude-code".equalsIgnoreCase(c.provider)) c.provider = "claude";
+        c.providerLabel = o.optString("providerLabel",
+            "codex".equalsIgnoreCase(c.provider) ? "Codex"
+                : ("claude".equalsIgnoreCase(c.provider) ? "Claude"
+                : ("acp".equals(c.source) ? "Gemini ACP" : "Gemini")));
+        c.cwd = o.optString("cwd", "");
+        c.queuedCount = o.optInt("queuedCount", 0);
         c.matchSource = o.optString("matchSource", "");
         c.matchSnippet = o.optString("matchSnippet", "");
         JSONObject meta = o.optJSONObject("metadata");
         if (meta != null) {
             c.projectId = meta.optString("projectId", "");
             c.createTime = meta.optString("createTime", "");
+            if (c.cwd.isEmpty()) c.cwd = meta.optString("cwd", "");
+            c.branch = meta.optString("branch", "");
         }
         JSONObject ann = o.optJSONObject("annotations");
         if (ann != null) {
@@ -372,6 +516,26 @@ final class Models {
             c.pinned = ann.optBoolean("pinned", false);
             c.starred = ann.optBoolean("starred", false);
             c.archived = ann.optBoolean("archived", false);
+            c.effort = ann.optString("effort", "");
+            c.approvalMode = ann.optString("approvalMode", "");
+            if (c.activeModel.isEmpty()) c.activeModel = ann.optString("model", "");
+        }
+        JSONObject caps = o.optJSONObject("capabilities");
+        if (caps != null) {
+            c.canSend = caps.optBoolean("canSend", true);
+            c.canStop = caps.optBoolean("canStop", true);
+            c.canFork = caps.optBoolean("canFork", true);
+            c.canRename = caps.optBoolean("canRename", true);
+            c.canArchive = caps.optBoolean("canArchive", true);
+            c.canDelete = caps.optBoolean("canDelete", true);
+            c.canApprove = caps.optBoolean("canApprove", true);
+            c.canUpload = caps.optBoolean("canUpload", true);
+            c.canBrowseFiles = caps.optBoolean("canBrowseFiles", true);
+            c.canGit = caps.optBoolean("canGit", true);
+        } else if (c.isStaticSnapshot()) {
+            c.canSend = false; c.canStop = false; c.canFork = false;
+            c.canRename = false; c.canArchive = false; c.canDelete = false;
+            c.canApprove = false; c.canUpload = false; c.canBrowseFiles = false; c.canGit = false;
         }
         JSONObject st = o.optJSONObject("state");
         if (st != null) {
@@ -391,14 +555,21 @@ final class Models {
             c.contextUsedTokens = tel.optLong("contextUsedTokens", 0L);
             c.contextLimitTokens = tel.optLong("contextLimitTokens", 524288L);
             c.contextPct = tel.optDouble("contextPct", 0.0);
-            c.activeModel = tel.optString("activeModel", "");
+            String telModel = tel.optString("activeModel", "");
+            if (!telModel.isEmpty()) c.activeModel = telModel;
+            if (c.effort.isEmpty()) c.effort = tel.optString("reasoningEffort", "");
+            if (c.approvalMode.isEmpty()) c.approvalMode = tel.optString("approvalMode", "");
             c.derivedState = tel.optString("derivedState", c.isRunning() ? "running" : "idle");
-            c.statusLabel = tel.optString("statusLabel", c.isRunning() ? "Running" : "Idle");
+            c.isWorking = tel.optBoolean("isWorking", "running".equals(c.derivedState) || "RUN_STATE_RUNNING".equals(c.runState));
+            c.activeSinceMs = tel.optLong("activeSinceMs", 0L);
+            c.statusLabel = tel.optString("statusLabel", c.isRunning() ? "Working" : "Idle");
+            if (c.isRunning() && "Running".equalsIgnoreCase(c.statusLabel)) c.statusLabel = "Working";
             c.statusDetail = tel.optString("statusDetail", "");
             parseStepsInto(tel.optJSONArray("activeSteps"), c.activeSteps);
         } else if (c.isRunning()) {
             c.derivedState = "running";
-            c.statusLabel = "Running";
+            c.isWorking = true;
+            c.statusLabel = "Working";
         }
         return c;
     }
@@ -421,9 +592,21 @@ final class Models {
         mi.name = mo.optString("name", "");
         mi.path = mo.optString("path", "");
         mi.mimeType = mo.optString("mimeType", "image/png");
+        mi.mediaKind = mo.optString("mediaKind", "");
+        if (mi.mediaKind.isEmpty()) {
+            String lowMime = mi.mimeType.toLowerCase(Locale.US);
+            if (lowMime.startsWith("video/") || MarkdownRenderer.looksLikeVideo(mi.path) || MarkdownRenderer.looksLikeVideo(mi.name)) {
+                mi.mediaKind = "video";
+            } else if (lowMime.startsWith("audio/") || MarkdownRenderer.looksLikeAudio(mi.path) || MarkdownRenderer.looksLikeAudio(mi.name)) {
+                mi.mediaKind = "audio";
+            } else {
+                mi.mediaKind = "image";
+            }
+        }
         mi.sizeBytes = mo.optLong("sizeBytes", 0L);
         mi.caption = mo.optString("caption", "");
         mi.urlPath = mo.optString("urlPath", "");
+        mi.thumbUrlPath = mo.optString("thumbUrlPath", "");
         return mi;
     }
 
@@ -440,6 +623,7 @@ final class Models {
         am.sizeBytes = ao.optLong("sizeBytes", 0L);
         am.updatedMs = ao.optLong("updatedMs", 0L);
         am.urlPath = ao.optString("urlPath", "");
+        am.thumbUrlPath = ao.optString("thumbUrlPath", "");
         return am;
     }
 
@@ -465,11 +649,20 @@ final class Models {
         p.conversation = parseConversation(o.optJSONObject("conversation"));
         p.latestFocus = o.optString("latestFocus", "");
         p.totalSteps = o.optInt("totalSteps", 0);
+        p.nextCursor = o.optString("nextCursor", "");
+        p.hasMoreOlder = o.optBoolean("hasMoreOlder", !p.nextCursor.isEmpty());
         p.derivedState = o.optString("derivedState", p.conversation != null ? p.conversation.derivedState : "idle");
+        p.isWorking = o.optBoolean("isWorking", p.conversation != null && p.conversation.isRunning());
+        p.activeSinceMs = o.optLong("activeSinceMs", p.conversation != null ? p.conversation.activeSinceMs : 0L);
         p.statusLabel = o.optString("statusLabel", p.conversation != null ? p.conversation.statusLabel : "Idle");
+        if (p.isWorking && "Running".equalsIgnoreCase(p.statusLabel)) p.statusLabel = "Working";
         p.statusDetail = o.optString("statusDetail", "");
+        p.queue = parseQueueState(o.optJSONObject("queue"));
         if (p.conversation != null) {
             p.conversation.derivedState = p.derivedState;
+            p.conversation.isWorking = p.isWorking || "running".equals(p.derivedState);
+            p.conversation.activeSinceMs = p.activeSinceMs;
+            p.conversation.queuedCount = p.queue.items.size();
             p.conversation.statusLabel = p.statusLabel;
             p.conversation.statusDetail = p.statusDetail;
         }
@@ -609,25 +802,7 @@ final class Models {
                             tc.output = to.optString("output", "");
                             tc.status = to.optString("status", "DONE");
                             tc.subagentConvId = to.optString("subagentConvId", "");
-
-                            JSONArray qs = to.optJSONArray("questions");
-                            if (qs != null) {
-                                for (int qi = 0; qi < qs.length(); qi++) {
-                                    JSONObject qo = qs.optJSONObject(qi);
-                                    if (qo == null) continue;
-                                    QuestionSpec qSpec = new QuestionSpec();
-                                    qSpec.question = qo.optString("question", "");
-                                    qSpec.isMultiSelect = qo.optBoolean("isMultiSelect", false);
-                                    JSONArray opts = qo.optJSONArray("options");
-                                    if (opts != null) {
-                                        for (int oi = 0; oi < opts.length(); oi++) {
-                                            String opt = opts.optString(oi, "");
-                                            if (!opt.isEmpty()) qSpec.options.add(opt);
-                                        }
-                                    }
-                                    if (!qSpec.question.isEmpty()) tc.questions.add(qSpec);
-                                }
-                            }
+                            parseQuestionsInto(to.optJSONArray("questions"), tc.questions);
 
                             JSONArray tMed = to.optJSONArray("media");
                             if (tMed != null) {
@@ -670,9 +845,12 @@ final class Models {
                 if (po == null) continue;
                 PermissionRequestItem pr = new PermissionRequestItem();
                 pr.requestId = po.optString("requestId", "");
+                pr.kind = po.optString("kind", "approval");
                 pr.title = po.optString("title", "Approval Needed");
                 pr.toolName = po.optString("toolName", "tool");
                 pr.description = po.optString("description", "");
+                parseQuestionsInto(po.optJSONArray("questions"), pr.questions);
+                if (!pr.questions.isEmpty() && "approval".equals(pr.kind)) pr.kind = "question";
                 JSONArray opts = po.optJSONArray("options");
                 if (opts != null) {
                     for (int j = 0; j < opts.length(); j++) {
@@ -691,6 +869,125 @@ final class Models {
         return p;
     }
 
+    static QueueState parseQueueState(JSONObject qo) {
+        QueueState q = new QueueState();
+        if (qo == null) return q;
+        q.paused = qo.optBoolean("paused", false);
+        JSONArray items = qo.optJSONArray("items");
+        if (items != null) {
+            for (int i = 0; i < items.length(); i++) {
+                JSONObject io = items.optJSONObject(i);
+                if (io == null) continue;
+                QueuedMessage m = new QueuedMessage();
+                m.id = io.optString("id", "");
+                m.text = io.optString("text", "");
+                m.mode = io.optString("mode", "send");
+                m.model = io.optString("model", "");
+                m.effort = io.optString("effort", "");
+                m.approvalMode = io.optString("approvalMode", "");
+                m.createdAt = io.optString("createdAt", "");
+                if (!m.id.isEmpty()) q.items.add(m);
+            }
+        }
+        return q;
+    }
+
+    private static void parseQuestionsInto(JSONArray qs, List<QuestionSpec> dest) {
+        if (qs == null) return;
+        for (int qi = 0; qi < qs.length(); qi++) {
+            JSONObject qo = qs.optJSONObject(qi);
+            if (qo == null) continue;
+            QuestionSpec qSpec = new QuestionSpec();
+            qSpec.id = qo.optString("id", "");
+            qSpec.header = qo.optString("header", "");
+            qSpec.question = qo.optString("question", "");
+            if (qSpec.id.isEmpty()) qSpec.id = qSpec.question;
+            qSpec.isMultiSelect = qo.optBoolean("isMultiSelect", qo.optBoolean("multiSelect", false));
+            JSONArray opts = qo.optJSONArray("options");
+            if (opts != null) {
+                for (int oi = 0; oi < opts.length(); oi++) {
+                    Object rawOpt = opts.opt(oi);
+                    if (rawOpt instanceof JSONObject) {
+                        String lbl = ((JSONObject) rawOpt).optString("label", "");
+                        if (!lbl.isEmpty()) qSpec.options.add(lbl);
+                    } else {
+                        String opt = opts.optString(oi, "");
+                        if (!opt.isEmpty()) qSpec.options.add(opt);
+                    }
+                }
+            }
+            if (!qSpec.question.isEmpty()) dest.add(qSpec);
+        }
+    }
+
+    static List<ProviderModelCatalog> parseProviderModelsResponse(JSONObject o) {
+        List<ProviderModelCatalog> out = new ArrayList<>();
+        JSONArray arr = o != null ? o.optJSONArray("providers") : null;
+        if (arr == null) return out;
+        for (int i = 0; i < arr.length(); i++) {
+            JSONObject po = arr.optJSONObject(i);
+            if (po == null) continue;
+            ProviderModelCatalog cat = new ProviderModelCatalog();
+            cat.id = po.optString("id", "");
+            cat.status = po.optString("status", "unavailable");
+            cat.reason = po.optString("reason", "");
+            cat.launchEnabled = po.optBoolean("launchEnabled", false);
+            cat.selectionMode = po.optString("selectionMode", "none");
+            cat.revision = po.optString("revision", "");
+            JSONArray ms = po.optJSONArray("models");
+            if (ms != null) {
+                for (int j = 0; j < ms.length(); j++) {
+                    JSONObject mo = ms.optJSONObject(j);
+                    if (mo == null) continue;
+                    ProviderModelSpec spec = new ProviderModelSpec();
+                    spec.id = mo.optString("id", "");
+                    spec.label = mo.optString("label", spec.id);
+                    spec.description = mo.optString("description", "");
+                    spec.isDefault = mo.optBoolean("isDefault", false);
+                    spec.defaultEffort = mo.optString("defaultEffort", "");
+                    JSONArray efs = mo.optJSONArray("efforts");
+                    if (efs != null) {
+                        for (int k = 0; k < efs.length(); k++) {
+                            JSONObject eo = efs.optJSONObject(k);
+                            String eid = eo != null ? eo.optString("id", "") : efs.optString(k, "");
+                            if (!eid.isEmpty()) spec.efforts.add(eid);
+                        }
+                    }
+                    if (!spec.id.isEmpty()) cat.models.add(spec);
+                }
+            }
+            if (!cat.id.isEmpty()) out.add(cat);
+        }
+        return out;
+    }
+
+    static List<WorkspaceInfo> parseWorkspacesResponse(JSONObject o, String[] defaultWsOut) {
+        if (defaultWsOut != null && defaultWsOut.length > 0 && o != null) {
+            defaultWsOut[0] = o.optString("defaultWorkspace", "");
+        }
+        List<WorkspaceInfo> out = new ArrayList<>();
+        JSONArray arr = o != null ? o.optJSONArray("workspaces") : null;
+        if (arr == null) return out;
+        for (int i = 0; i < arr.length(); i++) {
+            JSONObject wo = arr.optJSONObject(i);
+            if (wo == null) continue;
+            WorkspaceInfo wi = new WorkspaceInfo();
+            wi.path = wo.optString("path", "");
+            wi.name = wo.optString("name", wi.path);
+            wi.sessionCount = wo.optInt("sessionCount", 0);
+            wi.branch = wo.optString("branch", "");
+            JSONArray ps = wo.optJSONArray("providers");
+            if (ps != null) {
+                for (int k = 0; k < ps.length(); k++) {
+                    String pv = ps.optString(k, "");
+                    if (!pv.isEmpty()) wi.providers.add(pv);
+                }
+            }
+            if (!wi.path.isEmpty()) out.add(wi);
+        }
+        return out;
+    }
+
     static UsageSummary parseUsageSummary(JSONObject o) {
         UsageSummary us = new UsageSummary();
         if (o == null) return us;
@@ -701,6 +998,24 @@ final class Models {
         parseUsageWindow(o.optJSONObject("window5h"), us.window5h);
         parseUsageWindow(o.optJSONObject("window7d"), us.window7d);
         parseUsageWindow(o.optJSONObject("allTime"), us.allTime);
+        JSONArray bp = o.optJSONArray("byProvider");
+        if (bp != null) {
+            for (int i = 0; i < bp.length(); i++) {
+                JSONObject po = bp.optJSONObject(i);
+                if (po == null) continue;
+                ProviderUsageEntry pe = new ProviderUsageEntry();
+                pe.id = po.optString("id", "");
+                pe.label = po.optString("label", pe.id);
+                pe.plan = po.optString("plan", "");
+                pe.quotaNote = po.optString("quotaNote", "");
+                pe.conversationCount = po.optInt("conversationCount", 0);
+                pe.runningCount = po.optInt("runningCount", 0);
+                parseUsageWindow(po.optJSONObject("window5h"), pe.window5h);
+                parseUsageWindow(po.optJSONObject("window7d"), pe.window7d);
+                parseUsageWindow(po.optJSONObject("allTime"), pe.allTime);
+                if (!pe.id.isEmpty()) us.byProvider.add(pe);
+            }
+        }
         return us;
     }
 
@@ -792,23 +1107,103 @@ final class Models {
     }
 
     static String formatModelHuman(String model) {
-        if (model == null || model.isEmpty()) return "Gemini 4 Neon";
+        if (model == null || model.isEmpty()) return "Gemini 4 Neon (High)";
         String m = model.toLowerCase(Locale.US);
+        if (m.contains("-tiered-")) return "Orchestrator";
+        if (m.contains("orchestrator") && m.contains("neon")) return "Orchestrator (Neon)";
+        if (m.contains("orchestrator") && m.contains("argon")) return "Orchestrator (Argon)";
+        if (m.equals("gemini-pro-orchestrator")) return "Orchestrator (Carbon)";
         if (m.contains("orchestrator")) return "Orchestrator";
-        if (m.contains("neon") && m.contains("xhigh")) return "Gemini 4 Neon Extra";
-        if (m.contains("neon") && m.contains("high")) return "Gemini 4 Neon High";
-        if (m.contains("neon") && m.contains("low")) return "Gemini 4 Neon Low";
-        if (m.contains("neon")) return "Gemini 4 Neon";
-        if (m.contains("carbon") && m.contains("high")) return "Gemini 4 Carbon High";
-        if (m.contains("carbon")) return "Gemini 4 Carbon";
-        if (m.contains("hydrogen") && m.contains("xhigh")) return "Gemini 4 Hydrogen Extra";
-        if (m.contains("hydrogen") && m.contains("high")) return "Gemini 4 Hydrogen High";
-        if (m.contains("hydrogen")) return "Gemini 4 Hydrogen";
-        if (m.contains("argon")) return "Gemini 4 Argon";
+        String m1Suffix = m.contains("[1m]") ? " (1M)" : "";
+        if (m.equals("fable") || m.contains("fable-5-2")) return "Fable 5.2" + m1Suffix;
+        if (m.contains("fable-5-1")) return "Fable 5.1" + m1Suffix;
+        if (m.contains("fable-5")) return "Fable 5" + m1Suffix;
+        String tierSuffix = m.endsWith("-xhigh") ? " (XHigh)"
+            : (m.endsWith("-high") ? " (High)"
+            : (m.endsWith("-medium") ? " (Medium)"
+            : (m.endsWith("-low") ? " (Low)" : "")));
+        if (m.contains("claude-opus-5-5")) return "Claude Opus 5.5" + tierSuffix;
+        if (m.contains("claude-sonnet-5-5")) return "Claude Sonnet 5.5" + tierSuffix;
+        if (m.contains("claude-opus") || m.equals("opus")) return "Opus 5.5" + tierSuffix;
+        if (m.contains("claude-sonnet") || m.equals("sonnet")) return "Sonnet 5.5" + tierSuffix;
+        if (m.contains("claude-haiku") || m.equals("haiku")) return "Haiku 5.5" + m1Suffix;
+        if (m.equals("default")) return "Opus 5.5 (Default)";
+        if (m.equals("claude")) return "Claude Code";
+        if (m.startsWith("gpt-")) {
+            String[] parts = model.split("-");
+            if (parts.length >= 2) {
+                StringBuilder sb = new StringBuilder("GPT-" + parts[1]);
+                for (int i = 2; i < parts.length; i++) {
+                    String part = parts[i];
+                    if (part.isEmpty()) continue;
+                    sb.append(" ");
+                    if ("codex".equalsIgnoreCase(part)) sb.append("Codex");
+                    else sb.append(Character.toUpperCase(part.charAt(0))).append(part.substring(1));
+                }
+                return sb.toString();
+            }
+        }
+        if (m.equals("codex")) return "Codex";
+        if (m.contains("neon")) return "Gemini 4 Neon" + tierSuffix;
+        if (m.contains("carbon")) return "Gemini 4 Carbon" + tierSuffix;
+        if (m.contains("hydrogen")) return "Gemini 4 Hydrogen" + tierSuffix;
+        if (m.contains("argon")) return "Gemini 4 Argon" + tierSuffix;
         if (m.contains("flash_lite") || m.contains("flash-lite")) return "Flash Lite";
         if (m.contains("flash")) return "Flash";
-        if (m.contains("pro")) return "Pro";
+        if (m.equals("pro")) return "Pro";
         return model;
+    }
+
+    static String normalizeProviderKey(String provider) {
+        if (provider == null) return "gemini";
+        String p = provider.trim().toLowerCase(Locale.US);
+        if ("claude".equals(p) || "claude-code".equals(p)) return "claude";
+        if ("codex".equals(p)) return "codex";
+        return "gemini";
+    }
+
+    static String defaultModelIdForProvider(String provider) {
+        String p = normalizeProviderKey(provider);
+        if ("claude".equals(p)) return "opus";
+        if ("codex".equals(p)) return "gpt-6.2-sol";
+        return "gemini-4-neon-high";
+    }
+
+    static boolean isModelCompatibleWithProvider(String modelId, String provider) {
+        if (modelId == null) return false;
+        String trimmed = modelId.trim();
+        if (trimmed.isEmpty() || "<synthetic>".equals(trimmed)) return false;
+        String low = trimmed.toLowerCase(Locale.US);
+        String p = normalizeProviderKey(provider);
+        if ("claude".equals(p)) {
+            if ("claude".equals(low)) return false;
+            if (low.matches("^claude-(?:opus|sonnet|haiku)-[\\d-]+-(?:low|medium|high|xhigh)$")) return false;
+            if (low.startsWith("gemini-") || low.startsWith("gpt-") || low.startsWith("codex")
+                    || low.contains("orchestrator") || "pro".equals(low) || "flash".equals(low)
+                    || "flash_lite".equals(low) || "flash-lite".equals(low)
+                    || low.matches("^o[134](?:-.*)?$")) {
+                return false;
+            }
+            return "default".equals(low) || "opus".equals(low) || "sonnet".equals(low)
+                || "haiku".equals(low) || "fable".equals(low) || low.startsWith("claude-");
+        }
+        if ("codex".equals(p)) {
+            if ("codex".equals(low)) return false;
+            if (low.startsWith("claude-") || low.startsWith("gemini-") || low.contains("orchestrator")
+                    || "default".equals(low) || "opus".equals(low) || "sonnet".equals(low)
+                    || "haiku".equals(low) || "fable".equals(low) || "pro".equals(low) || "flash".equals(low)
+                    || "flash_lite".equals(low) || "flash-lite".equals(low)) {
+                return false;
+            }
+            return low.startsWith("gpt-") || low.contains("codex") || low.matches("^o[134](?:-.*)?$");
+        }
+        // gemini / antigravity
+        if (low.startsWith("gpt-") || low.contains("codex") || "default".equals(low)
+                || "opus".equals(low) || "sonnet".equals(low) || "haiku".equals(low) || "fable".equals(low)
+                || low.matches("^o[134](?:-.*)?$")) {
+            return false;
+        }
+        return true;
     }
 
     static String formatTokensCompact(long tokens) {
@@ -822,5 +1217,17 @@ final class Models {
         if (bytes < 1024) return bytes + " B";
         if (bytes < 1024 * 1024) return Math.max(1, bytes / 1024) + " KB";
         return String.format(Locale.US, "%.1f MB", bytes / (1024.0 * 1024.0));
+    }
+
+    static String formatMediaTimeMs(int ms) {
+        if (ms <= 0) return "0:00";
+        int totalSec = ms / 1000;
+        int sec = totalSec % 60;
+        int min = (totalSec / 60) % 60;
+        int hr = totalSec / 3600;
+        if (hr > 0) {
+            return String.format(Locale.US, "%d:%02d:%02d", hr, min, sec);
+        }
+        return String.format(Locale.US, "%d:%02d", min, sec);
     }
 }

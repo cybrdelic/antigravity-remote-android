@@ -110,7 +110,7 @@ final class GiBackdropView extends View {
     private final Runnable tickRunnable = new Runnable() {
         @Override
         public void run() {
-            if (paused || !isAttachedToWindow()) return;
+            if (paused || !isAttachedToWindow() || !isShown()) return;
             invalidate();
         }
     };
@@ -225,9 +225,9 @@ final class GiBackdropView extends View {
 
         renderLayer(canvas, w, h, now, effectiveIntensity);
 
-        if (!paused) {
-            // 20-30fps gentle cadence saves power while keeping volumetric drift buttery
-            postDelayed(tickRunnable, touchStrength > 0.02f ? 16L : 42L);
+        if (!paused && isShown()) {
+            // 15fps gentle ambient drift when static, 60fps during interactive touch glow
+            postDelayed(tickRunnable, touchStrength > 0.02f ? 16L : 66L);
         }
     }
 

@@ -36,6 +36,7 @@ import android.widget.ImageView;
 import android.widget.LinearLayout;
 import android.widget.TextView;
 import android.widget.Toast;
+import java.net.URLDecoder;
 import java.net.URLEncoder;
 import java.util.ArrayList;
 import java.util.List;
@@ -61,7 +62,7 @@ final class MarkdownRenderer {
     private static final Pattern RX_NUMBERED = Pattern.compile("^(\\d+)\\.\\s+(.*)$");
     private static final Pattern RX_CHECKBOX = Pattern.compile("^[-*]\\s+\\[([ xX])\\]\\s+(.*)$");
 
-    private static final ExecutorService IMG_EXEC = Executors.newFixedThreadPool(3);
+    private static final ExecutorService IMG_EXEC = Executors.newFixedThreadPool(5);
     private static final Handler MAIN_HANDLER = new Handler(Looper.getMainLooper());
 
     private MarkdownRenderer() {}
@@ -129,13 +130,28 @@ final class MarkdownRenderer {
                 continue;
             }
 
-            // Standalone image line: ![alt](src)
+            // Standalone image / video / audio line: ![alt](src) or standalone [label](video/audio)
             Matcher imgM = RX_LINK_OR_IMG.matcher(t);
-            if (imgM.matches() && "!".equals(imgM.group(1))) {
-                flushProse(ctx, target, convId, api, proseBuf.toString(), theme, density, callbacks);
-                proseBuf.setLength(0);
-                addImageCard(ctx, target, convId, api, imgM.group(2), imgM.group(3), theme, density, haptics, callbacks, false);
-                continue;
+            if (imgM.matches()) {
+                boolean isBang = "!".equals(imgM.group(1));
+                String altOrLabel = imgM.group(2);
+                String mediaSrc = imgM.group(3);
+                if (looksLikeVideo(mediaSrc)) {
+                    flushProse(ctx, target, convId, api, proseBuf.toString(), theme, density, callbacks);
+                    proseBuf.setLength(0);
+                    addVideoCard(ctx, target, convId, api, altOrLabel, mediaSrc, theme, density, haptics, callbacks, false);
+                    continue;
+                } else if (looksLikeAudio(mediaSrc)) {
+                    flushProse(ctx, target, convId, api, proseBuf.toString(), theme, density, callbacks);
+                    proseBuf.setLength(0);
+                    addAudioCard(ctx, target, convId, altOrLabel, mediaSrc, theme, density, haptics, callbacks);
+                    continue;
+                } else if (isBang) {
+                    flushProse(ctx, target, convId, api, proseBuf.toString(), theme, density, callbacks);
+                    proseBuf.setLength(0);
+                    addImageCard(ctx, target, convId, api, altOrLabel, mediaSrc, theme, density, haptics, callbacks, false);
+                    continue;
+                }
             }
 
             // Blockquote or GitHub Alert group (> ...)
@@ -317,6 +333,189 @@ final class MarkdownRenderer {
                 }
             });
         }
+    }
+
+    private static void addVideoCard(Context ctx, LinearLayout target, String convId, ApiClient api,
+                                     String alt, String src, Theme theme, float density, Haptics haptics,
+                                     RichCallbacks callbacks, boolean compact) {
+        final String resolvedUrl = resolveImageUrl(convId, src);
+        final String thumbUrl = resolveVideoThumbUrl(convId, src);
+        final String title = (alt != null && !alt.trim().isEmpty()) ? alt.trim() : basename(src);
+        String ext = extUpper(src, "VID");
+
+        LinearLayout card = new LinearLayout(ctx);
+        card.setOrientation(LinearLayout.VERTICAL);
+        card.setBackground(Theme.rect(theme.SURFACE_ALT, theme.BORDER, Math.max(1, dp(density, 1f)), dp(density, 10)));
+        card.setClipToOutline(true);
+
+        final FrameLayout stage = new FrameLayout(ctx);
+        stage.setBackgroundColor(0xFF0E1015);
+        int phH = dp(density, compact ? 136 : 188);
+        LinearLayout.LayoutParams stLp = new LinearLayout.LayoutParams(
+            ViewGroup.LayoutParams.MATCH_PARENT, phH);
+
+        final ImageView iv = new ImageView(ctx);
+        iv.setScaleType(ImageView.ScaleType.CENTER_CROP);
+        iv.setVisibility(View.GONE);
+        stage.addView(iv, new FrameLayout.LayoutParams(
+            ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
+
+        final ImageView fallbackIcon = new ImageView(ctx);
+        fallbackIcon.setImageDrawable(new AgIcons("video", Theme.withAlpha(theme.MUTED, 140)).size(dp(density, 34)));
+        stage.addView(fallbackIcon, new FrameLayout.LayoutParams(
+            dp(density, 34), dp(density, 34), Gravity.CENTER));
+
+        // Centered translucent Play button
+        FrameLayout playRing = new FrameLayout(ctx);
+        playRing.setBackground(Theme.circle(0xB80A0B0E, 0x66FFFFFF, Math.max(1, dp(density, 1f))));
+        ImageView playIv = new ImageView(ctx);
+        playIv.setImageDrawable(new AgIcons("play", 0xFFFFFFFF).size(dp(density, 20)));
+        playRing.addView(playIv, new FrameLayout.LayoutParams(dp(density, 20), dp(density, 20), Gravity.CENTER));
+        stage.addView(playRing, new FrameLayout.LayoutParams(
+            dp(density, 48), dp(density, 48), Gravity.CENTER));
+
+        // Top-right format pill
+        TextView badge = new TextView(ctx);
+        badge.setText(ext);
+        badge.setTextColor(0xFFF4F4F5);
+        badge.setTextSize(TypedValue.COMPLEX_UNIT_SP, 10f);
+        badge.setTypeface(Typeface.DEFAULT_BOLD);
+        badge.setPadding(dp(density, 7), dp(density, 3), dp(density, 7), dp(density, 3));
+        badge.setBackground(Theme.rect(0xC00A0B0E, 0x44FFFFFF, Math.max(1, dp(density, 0.8f)), dp(density, 6)));
+        FrameLayout.LayoutParams bLp = new FrameLayout.LayoutParams(
+            ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT, Gravity.TOP | Gravity.END);
+        bLp.topMargin = dp(density, 8);
+        bLp.rightMargin = dp(density, 8);
+        stage.addView(badge, bLp);
+
+        card.addView(stage, stLp);
+
+        LinearLayout capRow = new LinearLayout(ctx);
+        capRow.setOrientation(LinearLayout.HORIZONTAL);
+        capRow.setGravity(Gravity.CENTER_VERTICAL);
+        capRow.setPadding(dp(density, 10), dp(density, 7), dp(density, 10), dp(density, 8));
+        ImageView vIc = new ImageView(ctx);
+        vIc.setImageDrawable(new AgIcons("video", theme.PURPLE).size(dp(density, 14)));
+        capRow.addView(vIc, new LinearLayout.LayoutParams(dp(density, 14), dp(density, 14)));
+        TextView cap = new TextView(ctx);
+        cap.setText(title);
+        cap.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12.5f);
+        cap.setTextColor(theme.INK);
+        cap.setMaxLines(1);
+        cap.setEllipsize(TextUtils.TruncateAt.MIDDLE);
+        LinearLayout.LayoutParams cpLp = new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f);
+        cpLp.leftMargin = dp(density, 7);
+        capRow.addView(cap, cpLp);
+        TextView tapHint = new TextView(ctx);
+        tapHint.setText("Play");
+        tapHint.setTextSize(TypedValue.COMPLEX_UNIT_SP, 11.5f);
+        tapHint.setTypeface(Typeface.DEFAULT_BOLD);
+        tapHint.setTextColor(theme.BLUE_TEXT);
+        capRow.addView(tapHint);
+        card.addView(capRow);
+
+        if (callbacks != null && !resolvedUrl.isEmpty()) {
+            card.setClickable(true);
+            Spring.attachPressSpring(card, 0.985f);
+            card.setOnClickListener(v -> {
+                if (haptics != null) haptics.tick(v);
+                callbacks.onImageClick(resolvedUrl, title);
+            });
+        }
+
+        LinearLayout.LayoutParams cLp = new LinearLayout.LayoutParams(
+            ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        cLp.topMargin = dp(density, 4);
+        cLp.bottomMargin = dp(density, 8);
+        target.addView(card, cLp);
+
+        if (api != null && !thumbUrl.isEmpty()) {
+            IMG_EXEC.execute(() -> {
+                try {
+                    Bitmap bmp = api.fetchBitmap(thumbUrl, 720);
+                    MAIN_HANDLER.post(() -> {
+                        fallbackIcon.setVisibility(View.GONE);
+                        iv.setAlpha(0f);
+                        iv.setVisibility(View.VISIBLE);
+                        iv.setImageBitmap(bmp);
+                        Spring.springAlpha(iv, 1f, 640f, 34f, null);
+                    });
+                } catch (Exception ignored) {}
+            });
+        }
+    }
+
+    private static void addAudioCard(Context ctx, LinearLayout target, String convId,
+                                     String alt, String src, Theme theme, float density, Haptics haptics,
+                                     RichCallbacks callbacks) {
+        final String resolvedUrl = resolveImageUrl(convId, src);
+        final String title = (alt != null && !alt.trim().isEmpty()) ? alt.trim() : basename(src);
+        String ext = extUpper(src, "AUD");
+
+        LinearLayout card = new LinearLayout(ctx);
+        card.setOrientation(LinearLayout.HORIZONTAL);
+        card.setGravity(Gravity.CENTER_VERTICAL);
+        card.setPadding(dp(density, 12), dp(density, 10), dp(density, 12), dp(density, 10));
+        card.setBackground(Theme.rect(theme.SURFACE_ALT, theme.BORDER, Math.max(1, dp(density, 1f)), dp(density, 10)));
+
+        FrameLayout playDot = new FrameLayout(ctx);
+        playDot.setBackground(Theme.circle(theme.BLUE_SUBTLE, Theme.withAlpha(theme.BLUE, 120), Math.max(1, dp(density, 1f))));
+        ImageView playIv = new ImageView(ctx);
+        playIv.setImageDrawable(new AgIcons("play", theme.BLUE_TEXT).size(dp(density, 16)));
+        playDot.addView(playIv, new FrameLayout.LayoutParams(dp(density, 16), dp(density, 16), Gravity.CENTER));
+        card.addView(playDot, new LinearLayout.LayoutParams(dp(density, 36), dp(density, 36)));
+
+        LinearLayout col = new LinearLayout(ctx);
+        col.setOrientation(LinearLayout.VERTICAL);
+        LinearLayout.LayoutParams colLp = new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f);
+        colLp.leftMargin = dp(density, 10);
+        colLp.rightMargin = dp(density, 8);
+        col.setLayoutParams(colLp);
+
+        TextView tTv = new TextView(ctx);
+        tTv.setText(title);
+        tTv.setTextSize(TypedValue.COMPLEX_UNIT_SP, 13.5f);
+        tTv.setTypeface(Typeface.DEFAULT_BOLD);
+        tTv.setTextColor(theme.INK);
+        tTv.setSingleLine(true);
+        tTv.setEllipsize(TextUtils.TruncateAt.MIDDLE);
+        col.addView(tTv);
+
+        TextView sTv = new TextView(ctx);
+        sTv.setText("AUDIO \u00b7 " + ext);
+        sTv.setTextSize(TypedValue.COMPLEX_UNIT_SP, 11f);
+        sTv.setTextColor(theme.MUTED);
+        col.addView(sTv);
+        card.addView(col);
+
+        ImageView eqIv = new ImageView(ctx);
+        eqIv.setImageDrawable(new AgIcons("audio", theme.GREEN).size(dp(density, 18)));
+        card.addView(eqIv, new LinearLayout.LayoutParams(dp(density, 18), dp(density, 18)));
+
+        if (callbacks != null && !resolvedUrl.isEmpty()) {
+            card.setClickable(true);
+            Spring.attachPressSpring(card, 0.985f);
+            card.setOnClickListener(v -> {
+                if (haptics != null) haptics.tick(v);
+                callbacks.onImageClick(resolvedUrl, title);
+            });
+        }
+
+        LinearLayout.LayoutParams cLp = new LinearLayout.LayoutParams(
+            ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        cLp.topMargin = dp(density, 4);
+        cLp.bottomMargin = dp(density, 8);
+        target.addView(card, cLp);
+    }
+
+    private static String extUpper(String path, String fallback) {
+        String low = extractExtPath(path);
+        int dot = low.lastIndexOf('.');
+        if (dot >= 0 && dot + 1 < low.length()) {
+            String ext = low.substring(dot + 1).toUpperCase(Locale.US);
+            if (!ext.isEmpty() && ext.length() <= 5) return ext;
+        }
+        return fallback;
     }
 
     private static void addBlockquoteOrAlert(Context ctx, LinearLayout target, String convId,
@@ -705,7 +904,7 @@ final class MarkdownRenderer {
                         String display = label.isEmpty() ? basename(href) : label;
                         ssb.append(display);
                         if (callbacks != null) {
-                            if (isImg || looksLikeImage(href)) {
+                            if (isImg || looksLikeImage(href) || looksLikeVideo(href) || looksLikeAudio(href)) {
                                 String imgUrl = resolveImageUrl(convId, href);
                                 attachActionSpan(ssb, start, ssb.length(), true, theme.BLUE_TEXT,
                                     () -> callbacks.onImageClick(imgUrl, display));
@@ -870,6 +1069,14 @@ final class MarkdownRenderer {
         return clean;
     }
 
+    static String resolveVideoThumbUrl(String convId, String rawSrc) {
+        String url = resolveImageUrl(convId, rawSrc);
+        if (url == null || url.isEmpty()) return "";
+        if (url.contains("&raw=1")) return url.replace("&raw=1", "&thumb=1");
+        if (url.contains("/file?path=") && !url.contains("&thumb=1")) return url + "&thumb=1";
+        return url;
+    }
+
     static String stripFileScheme(String raw) {
         if (raw == null) return "";
         String s = raw.trim();
@@ -886,15 +1093,45 @@ final class MarkdownRenderer {
         return s;
     }
 
-    static boolean looksLikeImage(String path) {
-        if (path == null) return false;
-        String low = path.toLowerCase(Locale.US);
+    private static String extractExtPath(String path) {
+        if (path == null) return "";
+        String s = path.trim();
+        int pIdx = s.indexOf("path=");
+        if (pIdx >= 0) {
+            String sub = s.substring(pIdx + 5);
+            int amp = sub.indexOf('&');
+            if (amp >= 0) sub = sub.substring(0, amp);
+            try {
+                s = URLDecoder.decode(sub, "UTF-8");
+            } catch (Exception ignored) {
+                s = sub;
+            }
+        }
+        String low = s.toLowerCase(Locale.US);
         int q = low.indexOf('?');
         if (q >= 0) low = low.substring(0, q);
         int h = low.indexOf('#');
         if (h >= 0) low = low.substring(0, h);
+        return low;
+    }
+
+    static boolean looksLikeImage(String path) {
+        String low = extractExtPath(path);
         return low.endsWith(".png") || low.endsWith(".jpg") || low.endsWith(".jpeg")
             || low.endsWith(".webp") || low.endsWith(".gif") || low.endsWith(".bmp");
+    }
+
+    static boolean looksLikeVideo(String path) {
+        String low = extractExtPath(path);
+        return low.endsWith(".mp4") || low.endsWith(".webm") || low.endsWith(".mov")
+            || low.endsWith(".m4v") || low.endsWith(".mkv") || low.endsWith(".avi") || low.endsWith(".3gp");
+    }
+
+    static boolean looksLikeAudio(String path) {
+        String low = extractExtPath(path);
+        return low.endsWith(".mp3") || low.endsWith(".wav") || low.endsWith(".m4a")
+            || low.endsWith(".ogg") || low.endsWith(".oga") || low.endsWith(".aac")
+            || low.endsWith(".flac") || low.endsWith(".opus");
     }
 
     static boolean looksLikeLocalPath(String token) {
@@ -925,6 +1162,8 @@ final class MarkdownRenderer {
         if (low.endsWith(".css") || low.endsWith(".html") || low.endsWith(".xml")) return "<>";
         if (low.endsWith(".ps1") || low.endsWith(".sh")) return "$_";
         if (low.endsWith(".png") || low.endsWith(".jpg") || low.endsWith(".webp") || low.endsWith(".gif")) return "IMG";
+        if (looksLikeVideo(low)) return "VID";
+        if (looksLikeAudio(low)) return "AUD";
         if (low.endsWith(".pdf")) return "PDF";
         return null;
     }
@@ -932,8 +1171,9 @@ final class MarkdownRenderer {
     static int badgeColorFor(String tag, Theme theme) {
         if ("JS".equals(tag) || "{}".equals(tag)) return theme.AMBER;
         if ("TS".equals(tag) || "M\u2193".equals(tag) || "IMG".equals(tag)) return theme.BLUE_TEXT;
+        if ("VID".equals(tag)) return theme.PURPLE;
         if ("JV".equals(tag) || "<>".equals(tag) || "PDF".equals(tag)) return theme.ORANGE;
-        if ("PY".equals(tag) || "$_".equals(tag)) return theme.GREEN;
+        if ("PY".equals(tag) || "$_".equals(tag) || "AUD".equals(tag)) return theme.GREEN;
         return theme.MUTED;
     }
 

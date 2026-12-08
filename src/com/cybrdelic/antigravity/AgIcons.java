@@ -509,6 +509,107 @@ final class AgIcons extends Drawable {
                 c.drawPath(pl, fillP);
                 break;
             }
+            case "pause": {
+                float r = s * 0.04f;
+                c.drawRoundRect(new RectF(s * 0.27f, s * 0.22f, s * 0.43f, s * 0.78f), r, r, fillP);
+                c.drawRoundRect(new RectF(s * 0.57f, s * 0.22f, s * 0.73f, s * 0.78f), r, r, fillP);
+                break;
+            }
+            case "video": {
+                c.drawRoundRect(new RectF(s * 0.14f, s * 0.26f, s * 0.64f, s * 0.74f), s * 0.09f, s * 0.09f, p);
+                Path cam = new Path();
+                cam.moveTo(s * 0.64f, s * 0.40f);
+                cam.lineTo(s * 0.86f, s * 0.29f);
+                cam.lineTo(s * 0.86f, s * 0.71f);
+                cam.lineTo(s * 0.64f, s * 0.60f);
+                cam.close();
+                c.drawPath(cam, p);
+                break;
+            }
+            case "audio": {
+                c.drawLine(s * 0.20f, s * 0.42f, s * 0.20f, s * 0.58f, p);
+                c.drawLine(s * 0.40f, s * 0.24f, s * 0.40f, s * 0.76f, p);
+                c.drawLine(s * 0.60f, s * 0.34f, s * 0.60f, s * 0.66f, p);
+                c.drawLine(s * 0.80f, s * 0.20f, s * 0.80f, s * 0.80f, p);
+                break;
+            }
+            case "volume_on": {
+                Path spk = new Path();
+                spk.moveTo(s * 0.18f, s * 0.39f);
+                spk.lineTo(s * 0.34f, s * 0.39f);
+                spk.lineTo(s * 0.52f, s * 0.22f);
+                spk.lineTo(s * 0.52f, s * 0.78f);
+                spk.lineTo(s * 0.34f, s * 0.61f);
+                spk.lineTo(s * 0.18f, s * 0.61f);
+                spk.close();
+                c.drawPath(spk, p);
+                c.drawArc(new RectF(s * 0.52f, s * 0.34f, s * 0.70f, s * 0.66f), -55f, 110f, false, p);
+                c.drawArc(new RectF(s * 0.56f, s * 0.20f, s * 0.86f, s * 0.80f), -55f, 110f, false, p);
+                break;
+            }
+            case "volume_off": {
+                Path spk = new Path();
+                spk.moveTo(s * 0.16f, s * 0.39f);
+                spk.lineTo(s * 0.32f, s * 0.39f);
+                spk.lineTo(s * 0.50f, s * 0.22f);
+                spk.lineTo(s * 0.50f, s * 0.78f);
+                spk.lineTo(s * 0.32f, s * 0.61f);
+                spk.lineTo(s * 0.16f, s * 0.61f);
+                spk.close();
+                c.drawPath(spk, p);
+                c.drawLine(s * 0.62f, s * 0.38f, s * 0.84f, s * 0.62f, p);
+                c.drawLine(s * 0.84f, s * 0.38f, s * 0.62f, s * 0.62f, p);
+                break;
+            }
+            case "rewind": {
+                Path a1 = new Path();
+                a1.moveTo(s * 0.48f, s * 0.26f);
+                a1.lineTo(s * 0.22f, s * 0.50f);
+                a1.lineTo(s * 0.48f, s * 0.74f);
+                c.drawPath(a1, p);
+                Path a2 = new Path();
+                a2.moveTo(s * 0.78f, s * 0.26f);
+                a2.lineTo(s * 0.52f, s * 0.50f);
+                a2.lineTo(s * 0.78f, s * 0.74f);
+                c.drawPath(a2, p);
+                break;
+            }
+            case "fast_forward": {
+                Path a1 = new Path();
+                a1.moveTo(s * 0.22f, s * 0.26f);
+                a1.lineTo(s * 0.48f, s * 0.50f);
+                a1.lineTo(s * 0.22f, s * 0.74f);
+                c.drawPath(a1, p);
+                Path a2 = new Path();
+                a2.moveTo(s * 0.52f, s * 0.26f);
+                a2.lineTo(s * 0.78f, s * 0.50f);
+                a2.lineTo(s * 0.52f, s * 0.74f);
+                c.drawPath(a2, p);
+                break;
+            }
+            case "repeat": {
+                Path r1 = new Path();
+                r1.moveTo(s * 0.20f, s * 0.46f);
+                r1.lineTo(s * 0.20f, s * 0.30f);
+                r1.lineTo(s * 0.78f, s * 0.30f);
+                c.drawPath(r1, p);
+                Path ar1 = new Path();
+                ar1.moveTo(s * 0.66f, s * 0.18f);
+                ar1.lineTo(s * 0.80f, s * 0.30f);
+                ar1.lineTo(s * 0.66f, s * 0.42f);
+                c.drawPath(ar1, p);
+                Path r2 = new Path();
+                r2.moveTo(s * 0.80f, s * 0.54f);
+                r2.lineTo(s * 0.80f, s * 0.70f);
+                r2.lineTo(s * 0.22f, s * 0.70f);
+                c.drawPath(r2, p);
+                Path ar2 = new Path();
+                ar2.moveTo(s * 0.34f, s * 0.58f);
+                ar2.lineTo(s * 0.20f, s * 0.70f);
+                ar2.lineTo(s * 0.34f, s * 0.82f);
+                c.drawPath(ar2, p);
+                break;
+            }
             case "palette": {
                 Path pal = new Path();
                 pal.moveTo(s * 0.50f, s * 0.14f);
@@ -544,6 +645,58 @@ final class AgIcons extends Drawable {
                 wf.lineTo(s * 0.29f, s * 0.70f);
                 wf.lineTo(s * 0.58f, s * 0.70f);
                 c.drawPath(wf, p);
+                break;
+            }
+            case "codex": {
+                Path hex = new Path();
+                hex.moveTo(s * 0.50f, s * 0.14f);
+                hex.lineTo(s * 0.82f, s * 0.32f);
+                hex.lineTo(s * 0.82f, s * 0.68f);
+                hex.lineTo(s * 0.50f, s * 0.86f);
+                hex.lineTo(s * 0.18f, s * 0.68f);
+                hex.lineTo(s * 0.18f, s * 0.32f);
+                hex.close();
+                c.drawPath(hex, p);
+                Path ch = new Path();
+                ch.moveTo(s * 0.38f, s * 0.42f);
+                ch.lineTo(s * 0.50f, s * 0.52f);
+                ch.lineTo(s * 0.38f, s * 0.62f);
+                c.drawPath(ch, p);
+                c.drawLine(s * 0.54f, s * 0.62f, s * 0.66f, s * 0.62f, p);
+                break;
+            }
+            case "claude": {
+                for (int i = 0; i < 6; i++) {
+                    double ang = i * Math.PI / 3.0;
+                    float x1 = s * (0.50f + 0.12f * (float) Math.cos(ang));
+                    float y1 = s * (0.50f + 0.12f * (float) Math.sin(ang));
+                    float x2 = s * (0.50f + 0.35f * (float) Math.cos(ang));
+                    float y2 = s * (0.50f + 0.35f * (float) Math.sin(ang));
+                    c.drawLine(x1, y1, x2, y2, p);
+                }
+                c.drawCircle(s * 0.50f, s * 0.50f, s * 0.08f, fillP);
+                break;
+            }
+            case "gemini": {
+                Path gem = new Path();
+                gem.moveTo(s * 0.50f, s * 0.14f);
+                gem.quadTo(s * 0.54f, s * 0.46f, s * 0.86f, s * 0.50f);
+                gem.quadTo(s * 0.54f, s * 0.54f, s * 0.50f, s * 0.86f);
+                gem.quadTo(s * 0.46f, s * 0.54f, s * 0.14f, s * 0.50f);
+                gem.quadTo(s * 0.46f, s * 0.46f, s * 0.50f, s * 0.14f);
+                gem.close();
+                c.drawPath(gem, p);
+                break;
+            }
+            case "fork": {
+                c.drawCircle(s * 0.32f, s * 0.24f, s * 0.09f, p);
+                c.drawCircle(s * 0.68f, s * 0.24f, s * 0.09f, p);
+                c.drawCircle(s * 0.32f, s * 0.76f, s * 0.09f, p);
+                c.drawLine(s * 0.32f, s * 0.33f, s * 0.32f, s * 0.67f, p);
+                Path fp = new Path();
+                fp.moveTo(s * 0.68f, s * 0.33f);
+                fp.quadTo(s * 0.68f, s * 0.54f, s * 0.32f, s * 0.54f);
+                c.drawPath(fp, p);
                 break;
             }
             default: {

@@ -28,6 +28,7 @@ import android.widget.TextView;
 import android.widget.Toast;
 
 import java.util.ArrayList;
+import java.util.LinkedHashMap;
 import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Locale;
@@ -62,7 +63,7 @@ final class UiWidgets {
     }
 
     interface PermissionActionListener {
-        void onResolvePermission(String requestId, String optionId, boolean cancelled);
+        void onResolvePermission(String requestId, String optionId, boolean cancelled, Map<String, String> answers);
     }
 
     interface QuoteClickListener {
@@ -573,24 +574,67 @@ final class UiWidgets {
         return card;
     }
 
+    static LinearLayout buildProviderChip(Context ctx, Theme theme, String provider, boolean compact) {
+        String p = provider != null ? provider.toLowerCase(Locale.US) : "gemini";
+        String label = "codex".equals(p) ? "Codex" : (("claude".equals(p) || "claude-code".equals(p)) ? "Claude" : "Gemini");
+        String icon = "codex".equals(p) ? "codex" : (("claude".equals(p) || "claude-code".equals(p)) ? "claude" : "gemini");
+        int fg = "codex".equals(p) ? theme.GREEN : (("claude".equals(p) || "claude-code".equals(p)) ? theme.AMBER : theme.BLUE_TEXT);
+        int bg = "codex".equals(p) ? theme.GREEN_BG : (("claude".equals(p) || "claude-code".equals(p)) ? theme.AMBER_BG : theme.BLUE_SUBTLE);
+
+        LinearLayout chip = new LinearLayout(ctx);
+        chip.setOrientation(LinearLayout.HORIZONTAL);
+        chip.setGravity(Gravity.CENTER_VERTICAL);
+        chip.setPadding(Theme.dp(ctx, compact ? 5 : 7), Theme.dp(ctx, compact ? 1.5f : 2.5f),
+            Theme.dp(ctx, compact ? 6 : 8), Theme.dp(ctx, compact ? 1.5f : 2.5f));
+        chip.setBackground(Theme.rect(bg, Theme.withAlpha(fg, 55), Math.max(1, Theme.dp(ctx, 0.75f)), Theme.dp(ctx, 99)));
+
+        ImageView iv = new ImageView(ctx);
+        iv.setImageDrawable(new AgIcons(icon, fg).size(Theme.dp(ctx, compact ? 10 : 12)));
+        LinearLayout.LayoutParams iLp = new LinearLayout.LayoutParams(Theme.dp(ctx, compact ? 10 : 12), Theme.dp(ctx, compact ? 10 : 12));
+        iLp.rightMargin = Theme.dp(ctx, 4);
+        chip.addView(iv, iLp);
+        chip.addView(boldText(ctx, label, compact ? 9.5f : 10.5f, fg));
+        return chip;
+    }
+
+    static TextView buildLoadEarlierPill(Context ctx, Theme theme, View.OnClickListener onClick) {
+        TextView btn = text(ctx, "Load earlier turns", 12f, theme.BLUE_TEXT, true);
+        btn.setGravity(Gravity.CENTER);
+        btn.setPadding(Theme.dp(ctx, 16), Theme.dp(ctx, 7), Theme.dp(ctx, 16), Theme.dp(ctx, 7));
+        btn.setBackground(Theme.hoverBorderedBg(theme.SURFACE, theme.SURFACE_HOVER,
+            theme.BORDER, Math.max(1, Theme.dp(ctx, 1f)), Theme.dp(ctx, 99)));
+        btn.setClickable(true);
+        Spring.attachPressSpring(btn, 0.95f);
+        btn.setOnClickListener(onClick);
+        LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(
+            ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        lp.gravity = Gravity.CENTER_HORIZONTAL;
+        lp.topMargin = Theme.dp(ctx, 6);
+        lp.bottomMargin = Theme.dp(ctx, 14);
+        btn.setLayoutParams(lp);
+        return btn;
+    }
+
     static View buildPermissionCard(final Context ctx, final Theme theme,
                                     final Models.PermissionRequestItem perm,
                                     final PermissionActionListener listener,
                                     final Haptics haptics) {
         if (perm == null || perm.requestId.isEmpty()) return null;
+        final boolean isQuestion = !perm.questions.isEmpty() || "question".equalsIgnoreCase(perm.kind);
+        int accentFg = isQuestion ? theme.BLUE_TEXT : theme.AMBER;
         LinearLayout card = new LinearLayout(ctx);
         card.setOrientation(LinearLayout.VERTICAL);
         card.setPadding(Theme.dp(ctx, 14), Theme.dp(ctx, 12), Theme.dp(ctx, 14), Theme.dp(ctx, 12));
-        card.setBackground(Theme.rect(theme.SURFACE, Theme.withAlpha(theme.AMBER, 130),
+        card.setBackground(Theme.rect(theme.SURFACE, Theme.withAlpha(accentFg, 130),
             Math.max(1, Theme.dp(ctx, 1f)), Theme.dp(ctx, 12)));
 
         LinearLayout hdr = new LinearLayout(ctx);
         hdr.setOrientation(LinearLayout.HORIZONTAL);
         hdr.setGravity(Gravity.CENTER_VERTICAL);
         ImageView icon = new ImageView(ctx);
-        icon.setImageDrawable(new AgIcons("warning", theme.AMBER).size(Theme.dp(ctx, 15)));
+        icon.setImageDrawable(new AgIcons(isQuestion ? "info" : "warning", accentFg).size(Theme.dp(ctx, 15)));
         hdr.addView(icon, new LinearLayout.LayoutParams(Theme.dp(ctx, 15), Theme.dp(ctx, 15)));
-        TextView ht = boldText(ctx, "ACP approval needed", 13f, theme.AMBER);
+        TextView ht = boldText(ctx, isQuestion ? "Input requested" : "Approval needed", 13f, accentFg);
         LinearLayout.LayoutParams hLp = new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f);
         hLp.leftMargin = Theme.dp(ctx, 7);
         hdr.addView(ht, hLp);
@@ -602,7 +646,7 @@ final class UiWidgets {
         tLp.topMargin = Theme.dp(ctx, 6);
         card.addView(titleTv, tLp);
 
-        if (perm.description != null && !perm.description.isEmpty()) {
+        if (perm.description != null && !perm.description.isEmpty() && !isQuestion) {
             TextView descTv = text(ctx, perm.description, 11.5f, theme.MUTED, false);
             descTv.setMaxLines(4);
             descTv.setEllipsize(TextUtils.TruncateAt.END);
@@ -610,6 +654,142 @@ final class UiWidgets {
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
             dLp.topMargin = Theme.dp(ctx, 4);
             card.addView(descTv, dLp);
+        }
+
+        if (isQuestion && !perm.questions.isEmpty()) {
+            final List<Set<String>> selections = new ArrayList<>();
+            final List<EditText> otherInputs = new ArrayList<>();
+            for (int qIdx = 0; qIdx < perm.questions.size(); qIdx++) {
+                final Models.QuestionSpec q = perm.questions.get(qIdx);
+                final Set<String> chosen = new LinkedHashSet<>();
+                selections.add(chosen);
+
+                TextView qTv = text(ctx, (q.header.isEmpty() ? "" : (q.header + ": ")) + q.question, 13f, theme.INK, false);
+                qTv.setPadding(0, Theme.dp(ctx, qIdx == 0 ? 6 : 10), 0, Theme.dp(ctx, 6));
+                card.addView(qTv);
+
+                final List<LinearLayout> optRows = new ArrayList<>();
+                final List<ImageView> optIcons = new ArrayList<>();
+                for (int oIdx = 0; oIdx < q.options.size(); oIdx++) {
+                    final String opt = q.options.get(oIdx);
+                    final LinearLayout optRow = new LinearLayout(ctx);
+                    optRow.setOrientation(LinearLayout.HORIZONTAL);
+                    optRow.setGravity(Gravity.CENTER_VERTICAL);
+                    optRow.setPadding(Theme.dp(ctx, 10), Theme.dp(ctx, 7), Theme.dp(ctx, 10), Theme.dp(ctx, 7));
+                    optRow.setBackground(Theme.rect(theme.BG, theme.BORDER, Math.max(1, Theme.dp(ctx, 1f)), Theme.dp(ctx, 9)));
+                    LinearLayout.LayoutParams orLp = new LinearLayout.LayoutParams(
+                        ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+                    orLp.bottomMargin = Theme.dp(ctx, 5);
+                    optRow.setLayoutParams(orLp);
+
+                    final ImageView ic = new ImageView(ctx);
+                    ic.setImageDrawable(new AgIcons("circle_outline", theme.FAINT).size(Theme.dp(ctx, 14)));
+                    optRow.addView(ic, new LinearLayout.LayoutParams(Theme.dp(ctx, 14), Theme.dp(ctx, 14)));
+                    TextView oTv = text(ctx, opt, 12.5f, theme.INK, false);
+                    LinearLayout.LayoutParams otLp = new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f);
+                    otLp.leftMargin = Theme.dp(ctx, 8);
+                    optRow.addView(oTv, otLp);
+
+                    optRows.add(optRow);
+                    optIcons.add(ic);
+                    optRow.setClickable(true);
+                    Spring.attachPressSpring(optRow, 0.975f);
+                    optRow.setOnClickListener(v -> {
+                        if (haptics != null) haptics.tick(v);
+                        if (!q.isMultiSelect) {
+                            chosen.clear();
+                            chosen.add(opt);
+                        } else {
+                            if (chosen.contains(opt)) chosen.remove(opt);
+                            else chosen.add(opt);
+                        }
+                        for (int k = 0; k < optRows.size(); k++) {
+                            boolean sel = chosen.contains(q.options.get(k));
+                            optRows.get(k).setBackground(Theme.rect(
+                                sel ? theme.BLUE_SUBTLE : theme.BG,
+                                sel ? theme.BLUE : theme.BORDER,
+                                Math.max(1, Theme.dp(ctx, 1f)), Theme.dp(ctx, 9)));
+                            optIcons.get(k).setImageDrawable(new AgIcons(
+                                sel ? "check_circle" : "circle_outline",
+                                sel ? theme.BLUE_TEXT : theme.FAINT).size(Theme.dp(ctx, 14)));
+                        }
+                    });
+                    card.addView(optRow);
+                }
+
+                EditText otherEt = new EditText(ctx);
+                otherEt.setHint("Or type an answer\u2026");
+                otherEt.setHintTextColor(theme.FAINT);
+                otherEt.setTextColor(theme.INK);
+                otherEt.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12.5f);
+                otherEt.setPadding(Theme.dp(ctx, 10), Theme.dp(ctx, 7), Theme.dp(ctx, 10), Theme.dp(ctx, 7));
+                otherEt.setBackground(Theme.rect(theme.BG, theme.BORDER, Math.max(1, Theme.dp(ctx, 1f)), Theme.dp(ctx, 8)));
+                otherEt.setSingleLine(true);
+                card.addView(otherEt);
+                otherInputs.add(otherEt);
+            }
+
+            LinearLayout qBtnRow = new LinearLayout(ctx);
+            qBtnRow.setOrientation(LinearLayout.HORIZONTAL);
+            LinearLayout.LayoutParams qbrLp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+            qbrLp.topMargin = Theme.dp(ctx, 10);
+
+            final boolean[] acted = { false };
+            TextView dismissBtn = boldText(ctx, "Dismiss", 12.5f, theme.RED);
+            dismissBtn.setGravity(Gravity.CENTER);
+            dismissBtn.setPadding(Theme.dp(ctx, 12), Theme.dp(ctx, 8), Theme.dp(ctx, 12), Theme.dp(ctx, 8));
+            dismissBtn.setBackground(Theme.rect(theme.RED_BG, Color.TRANSPARENT, 0, Theme.dp(ctx, 8)));
+            dismissBtn.setClickable(true);
+            Spring.attachPressSpring(dismissBtn, 0.95f);
+            LinearLayout.LayoutParams dbLp = new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 0.4f);
+            dbLp.rightMargin = Theme.dp(ctx, 8);
+            dismissBtn.setOnClickListener(v -> {
+                if (acted[0]) return;
+                acted[0] = true;
+                dismissBtn.setAlpha(0.6f);
+                if (haptics != null) haptics.dismiss(v);
+                if (listener != null) listener.onResolvePermission(perm.requestId, "decline", true, null);
+            });
+            qBtnRow.addView(dismissBtn, dbLp);
+
+            TextView submitBtn = boldText(ctx, "Submit Answer", 12.5f, theme.ON_BLUE);
+            submitBtn.setGravity(Gravity.CENTER);
+            submitBtn.setPadding(Theme.dp(ctx, 12), Theme.dp(ctx, 8), Theme.dp(ctx, 12), Theme.dp(ctx, 8));
+            submitBtn.setBackground(Theme.rect(theme.BLUE, Color.TRANSPARENT, 0, Theme.dp(ctx, 8)));
+            submitBtn.setClickable(true);
+            Spring.attachPressSpring(submitBtn, 0.95f);
+            submitBtn.setOnClickListener(v -> {
+                if (acted[0]) return;
+                Map<String, String> ansMap = new LinkedHashMap<>();
+                for (int qIdx = 0; qIdx < perm.questions.size(); qIdx++) {
+                    Models.QuestionSpec q = perm.questions.get(qIdx);
+                    List<String> parts = new ArrayList<>(selections.get(qIdx));
+                    String custom = otherInputs.get(qIdx).getText().toString().trim();
+                    if (!custom.isEmpty()) parts.add(custom);
+                    if (!parts.isEmpty()) {
+                        ansMap.put(!q.id.isEmpty() ? q.id : q.question, TextUtils.join(", ", parts));
+                    }
+                }
+                if (ansMap.isEmpty()) {
+                    Toast.makeText(ctx, "Select an option or type a response", Toast.LENGTH_SHORT).show();
+                    return;
+                }
+                acted[0] = true;
+                submitBtn.setText("Submitted \u2713");
+                submitBtn.setAlpha(0.7f);
+                if (haptics != null) haptics.confirm(v);
+                if (listener != null) listener.onResolvePermission(perm.requestId, "accept", false, ansMap);
+            });
+            qBtnRow.addView(submitBtn, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 0.6f));
+            card.addView(qBtnRow, qbrLp);
+
+            LinearLayout.LayoutParams cLp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+            cLp.topMargin = Theme.dp(ctx, 6);
+            cLp.bottomMargin = Theme.dp(ctx, 10);
+            card.setLayoutParams(cLp);
+            return card;
         }
 
         LinearLayout btnRow = new LinearLayout(ctx);
@@ -624,7 +804,7 @@ final class UiWidgets {
             final Models.PermissionOption opt = perm.options.get(i);
             String kLower = opt.kind != null ? opt.kind.toLowerCase(Locale.US) : "";
             String idLower = opt.optionId.toLowerCase(Locale.US);
-            final boolean isReject = kLower.contains("reject") || idLower.contains("reject") || idLower.contains("deny");
+            final boolean isReject = kLower.contains("reject") || idLower.contains("reject") || idLower.contains("decline") || idLower.contains("deny");
             boolean isPrimary = !isReject && (i == 0 || kLower.contains("allow_once"));
 
             int fg = isPrimary ? theme.ON_BLUE : (isReject ? theme.RED : theme.BLUE_TEXT);
@@ -650,7 +830,7 @@ final class UiWidgets {
                     else haptics.confirm(v);
                 }
                 if (listener != null) {
-                    listener.onResolvePermission(perm.requestId, opt.optionId, isReject && opt.optionId.equals("cancelled"));
+                    listener.onResolvePermission(perm.requestId, opt.optionId, isReject, null);
                 }
             });
             btns.add(btn);
@@ -971,9 +1151,11 @@ final class UiWidgets {
         for (int i = 0; i < mediaList.size(); i++) {
             final Models.MediaItem mi = mediaList.get(i);
             final int idx = i;
+            final boolean isVid = mi.isVideo();
+            final boolean isAud = !isVid && mi.isAudio();
 
             FrameLayout tile = new FrameLayout(ctx);
-            tile.setBackground(Theme.rect(theme.SURFACE, theme.BORDER,
+            tile.setBackground(Theme.rect(isVid ? 0xFF0E1015 : theme.SURFACE, theme.BORDER,
                 Math.max(1, Theme.dp(ctx, 1f)), Theme.dp(ctx, 8)));
             tile.setClipToOutline(true);
             LinearLayout.LayoutParams tLp = new LinearLayout.LayoutParams(
@@ -982,10 +1164,47 @@ final class UiWidgets {
             tile.setLayoutParams(tLp);
 
             final ImageView iv = new ImageView(ctx);
-            iv.setScaleType(ImageView.ScaleType.CENTER_CROP);
-            iv.setImageDrawable(new AgIcons("image", theme.FAINT).size(Theme.dp(ctx, 18)));
+            iv.setScaleType(isAud ? ImageView.ScaleType.CENTER : ImageView.ScaleType.CENTER_CROP);
+            iv.setImageDrawable(new AgIcons(isVid ? "video" : (isAud ? "audio" : "image"),
+                isAud ? theme.GREEN : theme.FAINT).size(Theme.dp(ctx, isAud ? 22 : 18)));
             tile.addView(iv, new FrameLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
+
+            if (isVid) {
+                FrameLayout playRing = new FrameLayout(ctx);
+                playRing.setBackground(Theme.circle(0xB80A0B0E, 0x66FFFFFF, Math.max(1, Theme.dp(ctx, 1f))));
+                ImageView playIc = new ImageView(ctx);
+                playIc.setImageDrawable(new AgIcons("play", 0xFFFFFFFF).size(Theme.dp(ctx, 14)));
+                playRing.addView(playIc, new FrameLayout.LayoutParams(Theme.dp(ctx, 14), Theme.dp(ctx, 14), Gravity.CENTER));
+                tile.addView(playRing, new FrameLayout.LayoutParams(
+                    Theme.dp(ctx, 30), Theme.dp(ctx, 30), Gravity.CENTER));
+
+                TextView vidPill = boldText(ctx, "VID", 8.5f, 0xFFF4F4F5);
+                vidPill.setPadding(Theme.dp(ctx, 5), Theme.dp(ctx, 1.5f), Theme.dp(ctx, 5), Theme.dp(ctx, 1.5f));
+                vidPill.setBackground(Theme.rect(0xC00A0B0E, Color.TRANSPARENT, 0, Theme.dp(ctx, 4)));
+                FrameLayout.LayoutParams vLp = new FrameLayout.LayoutParams(
+                    ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT, Gravity.TOP | Gravity.END);
+                vLp.topMargin = Theme.dp(ctx, 4);
+                vLp.rightMargin = Theme.dp(ctx, 4);
+                tile.addView(vidPill, vLp);
+            } else if (isAud) {
+                TextView audPill = boldText(ctx, "AUD", 8.5f, theme.GREEN);
+                audPill.setPadding(Theme.dp(ctx, 5), Theme.dp(ctx, 1.5f), Theme.dp(ctx, 5), Theme.dp(ctx, 1.5f));
+                audPill.setBackground(Theme.rect(theme.GREEN_BG, Color.TRANSPARENT, 0, Theme.dp(ctx, 4)));
+                FrameLayout.LayoutParams aLp = new FrameLayout.LayoutParams(
+                    ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT, Gravity.TOP | Gravity.END);
+                aLp.topMargin = Theme.dp(ctx, 4);
+                aLp.rightMargin = Theme.dp(ctx, 4);
+                tile.addView(audPill, aLp);
+
+                TextView fnTv = text(ctx, mi.name, 9.5f, theme.MUTED, false);
+                fnTv.setSingleLine(true);
+                fnTv.setEllipsize(TextUtils.TruncateAt.MIDDLE);
+                fnTv.setGravity(Gravity.CENTER_HORIZONTAL);
+                fnTv.setPadding(Theme.dp(ctx, 4), 0, Theme.dp(ctx, 4), Theme.dp(ctx, 4));
+                tile.addView(fnTv, new FrameLayout.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT, Gravity.BOTTOM));
+            }
 
             tile.setClickable(true);
             Spring.attachPressSpring(tile, 0.96f);
@@ -996,16 +1215,20 @@ final class UiWidgets {
 
             strip.addView(tile);
 
-            final String url = (mi.urlPath != null && !mi.urlPath.isEmpty())
-                ? mi.urlPath
-                : MarkdownRenderer.resolveImageUrl(convId, mi.path);
-            if (api != null && !url.isEmpty()) {
-                iv.setTag(url);
+            final String thumbUrl = isVid
+                ? ((mi.thumbUrlPath != null && !mi.thumbUrlPath.isEmpty())
+                    ? mi.thumbUrlPath
+                    : MarkdownRenderer.resolveVideoThumbUrl(convId, !mi.path.isEmpty() ? mi.path : mi.urlPath))
+                : (isAud ? "" : ((mi.urlPath != null && !mi.urlPath.isEmpty())
+                    ? mi.urlPath
+                    : MarkdownRenderer.resolveImageUrl(convId, mi.path)));
+            if (api != null && !thumbUrl.isEmpty()) {
+                iv.setTag(thumbUrl);
                 THUMB_EXEC.execute(() -> {
                     try {
-                        Bitmap bmp = api.fetchBitmap(url, 360);
+                        Bitmap bmp = api.fetchBitmap(thumbUrl, 360);
                         MAIN_HANDLER.post(() -> {
-                            if (url.equals(iv.getTag())) {
+                            if (thumbUrl.equals(iv.getTag())) {
                                 iv.setScaleType(ImageView.ScaleType.CENTER_CROP);
                                 iv.setAlpha(0f);
                                 iv.setImageBitmap(bmp);
@@ -1300,12 +1523,14 @@ final class UiWidgets {
         card.addView(top);
 
         String iconName = "doc";
+        int iconCol = theme.INK;
         if ("walkthrough".equals(am.kind)) iconName = "book";
-        else if ("image".equals(am.kind)) iconName = "image";
+        else if ("image".equals(am.kind)) { iconName = "image"; iconCol = theme.BLUE_TEXT; }
+        else if ("video".equals(am.kind)) { iconName = "video"; iconCol = theme.PURPLE; }
+        else if ("audio".equals(am.kind)) { iconName = "audio"; iconCol = theme.GREEN; }
         else if ("task".equals(am.kind)) iconName = "check_circle";
         ImageView iv = new ImageView(ctx);
-        iv.setImageDrawable(new AgIcons(iconName, "image".equals(am.kind) ? theme.BLUE_TEXT : theme.INK)
-            .size(Theme.dp(ctx, 16)));
+        iv.setImageDrawable(new AgIcons(iconName, iconCol).size(Theme.dp(ctx, 16)));
         top.addView(iv, new LinearLayout.LayoutParams(Theme.dp(ctx, 16), Theme.dp(ctx, 16)));
 
         String title = (am.title != null && !am.title.isEmpty()) ? am.title : am.name;
@@ -1317,11 +1542,19 @@ final class UiWidgets {
         tLp.rightMargin = Theme.dp(ctx, 6);
         top.addView(titleTv, tLp);
 
-        if ("image".equals(am.kind) || "pdf".equals(am.kind) || "plan".equals(am.kind)) {
-            String badge = "image".equals(am.kind) ? "IMG" : ("pdf".equals(am.kind) ? "PDF" : "PLAN");
-            TextView bTv = boldText(ctx, badge, 10f, theme.BLUE_TEXT);
+        if ("image".equals(am.kind) || "video".equals(am.kind) || "audio".equals(am.kind)
+                || "pdf".equals(am.kind) || "plan".equals(am.kind)) {
+            String badge = "image".equals(am.kind) ? "IMG"
+                : ("video".equals(am.kind) ? "VID"
+                : ("audio".equals(am.kind) ? "AUD"
+                : ("pdf".equals(am.kind) ? "PDF" : "PLAN")));
+            int bFg = "video".equals(am.kind) ? theme.PURPLE
+                : ("audio".equals(am.kind) ? theme.GREEN : theme.BLUE_TEXT);
+            int bBg = "video".equals(am.kind) ? theme.PURPLE_BG
+                : ("audio".equals(am.kind) ? theme.GREEN_BG : theme.BLUE_SUBTLE);
+            TextView bTv = boldText(ctx, badge, 10f, bFg);
             bTv.setPadding(Theme.dp(ctx, 6), Theme.dp(ctx, 2), Theme.dp(ctx, 6), Theme.dp(ctx, 2));
-            bTv.setBackground(Theme.rect(theme.BLUE_SUBTLE, Color.TRANSPARENT, 0, Theme.dp(ctx, 5)));
+            bTv.setBackground(Theme.rect(bBg, Color.TRANSPARENT, 0, Theme.dp(ctx, 5)));
             LinearLayout.LayoutParams bLp = new LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
             bLp.rightMargin = Theme.dp(ctx, 6);

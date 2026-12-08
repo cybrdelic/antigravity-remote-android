@@ -52,21 +52,81 @@ final class LiveBlurBackdropView extends View {
     private int lastShaderH = -1;
     private int lastDrawnScrollY = Integer.MIN_VALUE;
     private int lastDrawnWinY = Integer.MIN_VALUE;
+    private int lastDrawnContentH = Integer.MIN_VALUE;
     private boolean preDrawAttached = false;
+
+    static boolean hasBackdropMoved(View hostView, View scrollSource, int[] srcLoc,
+                                    int lastScrollY, int lastWinY, int lastContentH) {
+        if (!hostView.isShown() || scrollSource == null || !scrollSource.isShown()) return false;
+        View target = (scrollSource instanceof ScrollView && ((ViewGroup) scrollSource).getChildCount() > 0)
+            ? ((ViewGroup) scrollSource).getChildAt(0)
+            : scrollSource;
+        target.getLocationInWindow(srcLoc);
+        int sy = scrollSource.getScrollY();
+        int wy = srcLoc[1];
+        int ch = target.getHeight();
+        return sy != lastScrollY || wy != lastWinY || ch != lastContentH;
+    }
+
+    static void drawBackdropSlice(Canvas canvas, View hostView, int viewW, int viewH,
+                                  int[] selfLoc, View backdropSource, int[] vpLoc, int[] srcLoc,
+                                  int[] drawnStateOut) {
+        if (backdropSource == null || !backdropSource.isShown()
+                || backdropSource.getWidth() <= 0 || backdropSource.getHeight() <= 0) {
+            return;
+        }
+        View content = (backdropSource instanceof ScrollView && ((ViewGroup) backdropSource).getChildCount() > 0)
+            ? ((ViewGroup) backdropSource).getChildAt(0)
+            : backdropSource;
+        backdropSource.getLocationInWindow(vpLoc);
+        content.getLocationInWindow(srcLoc);
+        drawnStateOut[0] = backdropSource.getScrollY();
+        drawnStateOut[1] = srcLoc[1];
+        drawnStateOut[2] = content.getHeight();
+
+        int vpL = vpLoc[0] - selfLoc[0];
+        int vpT = vpLoc[1] - selfLoc[1];
+        int vpR = vpL + backdropSource.getWidth();
+        int vpB = vpT + backdropSource.getHeight();
+        int clipL = Math.max(0, vpL);
+        int clipT = Math.max(0, vpT);
+        int clipR = Math.min(viewW, vpR);
+        int clipB = Math.min(viewH, vpB);
+        if (clipR <= clipL || clipB <= clipT) return;
+
+        int originX = srcLoc[0] - selfLoc[0];
+        int originY = srcLoc[1] - selfLoc[1];
+        int save = canvas.save();
+        canvas.clipRect(clipL, clipT, clipR, clipB);
+        canvas.translate(originX, originY);
+
+        if (backdropSource instanceof ScrollView && content instanceof ViewGroup) {
+            ViewGroup vg = (ViewGroup) content;
+            int localTop = (clipT - originY) - 64;
+            int localBot = (clipB - originY) + 64;
+            for (int i = 0; i < vg.getChildCount(); i++) {
+                View child = vg.getChildAt(i);
+                if (child.getVisibility() != VISIBLE) continue;
+                float cTop = child.getTop() + child.getTranslationY();
+                float cBot = child.getBottom() + child.getTranslationY();
+                if (cBot < localTop || cTop > localBot) continue;
+                int cs = canvas.save();
+                canvas.translate(child.getLeft() + child.getTranslationX(), child.getTop() + child.getTranslationY());
+                child.draw(canvas);
+                canvas.restoreToCount(cs);
+            }
+        } else {
+            content.draw(canvas);
+        }
+        canvas.restoreToCount(save);
+    }
 
     private final ViewTreeObserver.OnPreDrawListener preDrawListener = new ViewTreeObserver.OnPreDrawListener() {
         @Override
         public boolean onPreDraw() {
-            if (!drawing && getVisibility() == VISIBLE && scrollSource != null && scrollSource.getVisibility() == VISIBLE) {
-                View target = (scrollSource instanceof ScrollView && ((ViewGroup) scrollSource).getChildCount() > 0)
-                    ? ((ViewGroup) scrollSource).getChildAt(0)
-                    : scrollSource;
-                target.getLocationInWindow(srcLoc);
-                int sy = scrollSource.getScrollY();
-                int wy = srcLoc[1];
-                if (sy != lastDrawnScrollY || wy != lastDrawnWinY) {
-                    invalidate();
-                }
+            if (!drawing && hasBackdropMoved(LiveBlurBackdropView.this, scrollSource, srcLoc,
+                    lastDrawnScrollY, lastDrawnWinY, lastDrawnContentH)) {
+                invalidate();
             }
             return true;
         }
@@ -196,23 +256,12 @@ final class LiveBlurBackdropView extends View {
                 canvas.restoreToCount(save);
             }
 
-            if (scrollSource != null && scrollSource.getVisibility() == VISIBLE
-                    && scrollSource.getWidth() > 0 && scrollSource.getHeight() > 0) {
-                View content = (scrollSource instanceof ScrollView && ((ViewGroup) scrollSource).getChildCount() > 0)
-                    ? ((ViewGroup) scrollSource).getChildAt(0)
-                    : scrollSource;
-                scrollSource.getLocationInWindow(vpLoc);
-                content.getLocationInWindow(srcLoc);
-                lastDrawnScrollY = scrollSource.getScrollY();
-                lastDrawnWinY = srcLoc[1];
-                int save = canvas.save();
-                canvas.clipRect(
-                    vpLoc[0] - selfLoc[0], vpLoc[1] - selfLoc[1],
-                    vpLoc[0] - selfLoc[0] + scrollSource.getWidth(),
-                    vpLoc[1] - selfLoc[1] + scrollSource.getHeight());
-                canvas.translate(srcLoc[0] - selfLoc[0], srcLoc[1] - selfLoc[1]);
-                content.draw(canvas);
-                canvas.restoreToCount(save);
+            if (scrollSource != null) {
+                int[] stateOut = new int[3];
+                drawBackdropSlice(canvas, this, w, h, selfLoc, scrollSource, vpLoc, srcLoc, stateOut);
+                lastDrawnScrollY = stateOut[0];
+                lastDrawnWinY = stateOut[1];
+                lastDrawnContentH = stateOut[2];
             }
         } finally {
             drawing = false;

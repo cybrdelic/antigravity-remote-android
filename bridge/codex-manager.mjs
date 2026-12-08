@@ -1,0 +1,1749 @@
+import { spawn } from "node:child_process";
+import { createHash } from "node:crypto";
+import fs from "node:fs";
+import fsp from "node:fs/promises";
+import os from "node:os";
+import path from "node:path";
+import { codexUsage } from "./provider-usage.mjs";
+
+const CLIENT_INFO = {
+  name: "cybrremote",
+  title: "CYBR Remote",
+  version: "2.5.0",
+};
+
+const MAX_LINE_BUFFER_BYTES = 32 * 1024 * 1024;
+
+function sha32(value) {
+  return createHash("sha256").update(String(value || "")).digest("hex").slice(0, 32);
+}
+
+export function isValidCodexModelId(model) {
+  const m = String(model || "").trim();
+  if (!m || m === "<synthetic>") return false;
+  const low = m.toLowerCase();
+  if (low === "codex") return false;
+  if (
+    low.startsWith("claude-")
+    || low.startsWith("gemini-")
+    || low.includes("orchestrator")
+    || low === "opus"
+    || low === "sonnet"
+    || low === "haiku"
+    || low === "default"
+    || low === "pro"
+    || low === "flash"
+    || low === "flash_lite"
+    || low === "flash-lite"
+  ) {
+    return false;
+  }
+  return low.startsWith("gpt-") || low.includes("codex") || /^o[134](?:-|$)/.test(low);
+}
+
+export function sanitizeCodexModel(candidate, fallback = "") {
+  if (isValidCodexModelId(candidate)) return String(candidate).trim();
+  if (isValidCodexModelId(fallback)) return String(fallback).trim();
+  return "";
+}
+
+export function codexConvId(rawThreadId) {
+  return `provider:native:codex:${sha32(rawThreadId)}`;
+}
+
+function clip(text, maxLen = 180) {
+  const s = typeof text === "string" ? text : String(text ?? "");
+  return s.length > maxLen ? `${s.slice(0, maxLen)}…` : s;
+}
+
+function stringifyCompact(value, maxLen = 1400) {
+  if (value === undefined || value === null) return "";
+  if (typeof value === "string") return clip(value, maxLen);
+  try {
+    return clip(JSON.stringify(value, null, 2), maxLen);
+  } catch {
+    return clip(String(value), maxLen);
+  }
+}
+
+function toIsoFromSeconds(sec) {
+  if (typeof sec !== "number" || !Number.isFinite(sec) || sec <= 0) return "";
+  return new Date(sec * 1000).toISOString();
+}
+
+function toIsoFromMs(ms) {
+  if (typeof ms !== "number" || !Number.isFinite(ms) || ms <= 0) return "";
+  return new Date(ms).toISOString();
+}
+
+function cleanTitle(raw, fallback = "Codex session") {
+  let s = typeof raw === "string" ? raw : "";
+  s = s.replace(/<environment_context>[\s\S]*?<\/environment_context>/gi, " ")
+    .replace(/<user_instructions>[\s\S]*?<\/user_instructions>/gi, " ")
+    .replace(/[\x00-\x1f\x7f]+/g, " ")
+    .replace(/\s+/g, " ")
+    .trim();
+  if (!s) return fallback;
+  return s.length > 88 ? `${s.slice(0, 88)}…` : s;
+}
+
+function inferCodexContextLimit(model) {
+  const m = String(model || "").toLowerCase();
+  if (m.includes("5.3") || m.includes("5.4")) return 272000;
+  if (m.includes("5.2") || m.includes("5.1")) return 258400;
+  if (m.includes("codex") || m.includes("gpt-5")) return 258400;
+  if (m.includes("o3") || m.includes("o4")) return 200000;
+  return 258400;
+}
+
+function countDiffLines(diff) {
+  let added = 0;
+  let removed = 0;
+  if (typeof diff !== "string") return { added, removed };
+  for (const line of diff.split(/\r?\n/)) {
+    if (line.startsWith("+++") || line.startsWith("---")) continue;
+    if (line.startsWith("+")) added++;
+    else if (line.startsWith("-")) removed++;
+  }
+  return { added, removed };
+}
+
+function approvalToCodex(mode) {
+  const m = String(mode || "").toLowerCase().trim();
+  if (m === "yolo" || m === "danger" || m === "danger-full-access") {
+    return { approvalPolicy: "never", sandbox: "danger-full-access" };
+  }
+  if (m === "auto" || m === "full_auto" || m === "never") {
+    return { approvalPolicy: "never", sandbox: "workspace-write" };
+  }
+  if (m === "read_only" || m === "read-only" || m === "plan") {
+    return { approvalPolicy: "on-request", sandbox: "read-only" };
+  }
+  return { approvalPolicy: "on-request", sandbox: "workspace-write" };
+}
+
+function mapCommandStepMeta(item) {
+  const actions = Array.isArray(item.commandActions) ? item.commandActions : [];
+  let kind = "command";
+  let label = item.status === "inProgress" ? "Running" : "Ran";
+  let isReadOnly = false;
+
+  if (actions.length > 0 && actions.every((a) => a && (a.type === "read" || a.type === "listFiles" || a.type === "search"))) {
+    isReadOnly = true;
+    if (actions.some((a) => a.type === "search")) {
+      kind = "search";
+      label = item.status === "inProgress" ? "Searching" : "Searched";
+    } else {
+      kind = "read";
+      label = item.status === "inProgress" ? "Reading" : "Read";
+    }
+  }
+  const status = item.status === "inProgress"
+    ? "RUNNING"
+    : (item.status === "completed" ? "DONE" : "ERROR");
+  const cmdSummary = clip(String(item.command || "").replace(/\s+/g, " ").trim() || "Shell command", 120);
+  const exitSuffix = item.status === "failed" && typeof item.exitCode === "number" ? ` (exit ${item.exitCode})` : "";
+  const out = item.aggregatedOutput ? clip(item.aggregatedOutput, 4000) : (exitSuffix ? `Exited with code ${item.exitCode}` : "");
+
+  return {
+    name: `cmd:${item.id}`,
+    kind,
+    label,
+    summary: cmdSummary + exitSuffix,
+    filePath: "",
+    fileName: "",
+    isReadOnly,
+    isDaemon: false,
+    addedLines: 0,
+    removedLines: 0,
+    diffSnippet: "",
+    args: [item.command, item.cwd ? `cwd: ${item.cwd}` : ""].filter(Boolean).join("\n"),
+    output: out,
+    status,
+    subagentConvId: "",
+    questions: [],
+    media: [],
+  };
+}
+
+function parseUserMessageItem(item, convId, mediaGallery, referencedPaths, ts) {
+  const parts = [];
+  const media = [];
+  for (const part of Array.isArray(item.content) ? item.content : []) {
+    if (!part || typeof part !== "object") continue;
+    if (part.type === "text" && typeof part.text === "string" && part.text.trim()) {
+      parts.push(part.text);
+    } else if ((part.type === "localImage" || part.type === "image") && typeof part.path === "string" && part.path) {
+      referencedPaths.add(path.normalize(part.path));
+      const urlPath = `/api/conversations/${encodeURIComponent(convId)}/file?path=${encodeURIComponent(part.path)}&raw=1`;
+      const m = {
+        name: path.basename(part.path) || "image",
+        path: part.path,
+        mimeType: "image/png",
+        urlPath,
+        thumbUrlPath: urlPath,
+      };
+      media.push(m);
+      mediaGallery.push(m);
+    } else if (part.type === "mention" && part.name) {
+      parts.push(`@${part.name}`);
+    }
+  }
+  return {
+    kind: "user",
+    timestamp: toIsoFromMs(item.startedAtMs) || ts || "",
+    model: "",
+    text: parts.join("\n").trim(),
+    isLive: false,
+    wasStopped: false,
+    activity: null,
+    filesChanged: [],
+    artifacts: [],
+    media,
+  };
+}
+
+function ensureAssistantTurnState(convModel, ts) {
+  return {
+    kind: "assistant",
+    timestamp: ts || "",
+    model: convModel || "codex",
+    text: "",
+    textParts: [],
+    isLive: false,
+    wasStopped: false,
+    activity: {
+      durationSec: 0,
+      exploredCount: 0,
+      thoughts: [],
+      steps: [],
+    },
+    filesChanged: [],
+    artifacts: [],
+    media: [],
+    _stepsById: new Map(),
+  };
+}
+
+function applyCodexItemToAssistantTurn(item, turn, ctx) {
+  const { convId, mediaGallery, artifactsGallery, filesChangedMap, subagentsMap, referencedPaths, activeSteps } = ctx;
+  const type = item?.type;
+  if (!type) return;
+
+  if (item.completedAtMs) turn.timestamp = toIsoFromMs(item.completedAtMs) || turn.timestamp;
+  else if (item.startedAtMs && !turn.timestamp) turn.timestamp = toIsoFromMs(item.startedAtMs);
+
+  if (type === "reasoning") {
+    const segs = [
+      ...(Array.isArray(item.summary) ? item.summary : []),
+      ...(Array.isArray(item.content) ? item.content : []),
+    ].map((s) => String(s || "").trim()).filter(Boolean);
+    if (segs.length) {
+      turn.activity.thoughts.push(segs.join("\n\n"));
+    }
+    return;
+  }
+
+  if (type === "agentMessage") {
+    const txt = String(item.text || "").trim();
+    if (txt) {
+      turn.textParts.push(txt);
+      turn.text = turn.textParts.join("\n\n");
+    }
+    if (Array.isArray(item.questions) && item.questions.length) {
+      turn.activity.steps.push({
+        name: `q:${item.id}`,
+        kind: "question",
+        label: "Asked question",
+        summary: clip(item.questions[0]?.question || "Input requested", 100),
+        filePath: "",
+        fileName: "",
+        isReadOnly: true,
+        isDaemon: false,
+        addedLines: 0,
+        removedLines: 0,
+        diffSnippet: "",
+        args: "",
+        output: "",
+        status: "DONE",
+        subagentConvId: "",
+        questions: item.questions.map((q) => ({
+          id: q.id || "",
+          header: q.header || "",
+          question: q.question || "",
+          options: Array.isArray(q.options) ? q.options : [],
+        })),
+        media: [],
+      });
+    }
+    return;
+  }
+
+  if (type === "plan") {
+    const txt = String(item.text || "").trim();
+    if (txt) {
+      const art = {
+        name: "Implementation Plan",
+        title: "Implementation Plan",
+        kind: "plan",
+        path: `plan://${item.id}`,
+        uri: `plan://${item.id}`,
+        sizeBytes: Buffer.byteLength(txt, "utf8"),
+        content: txt,
+        snippet: clip(txt, 200),
+      };
+      turn.artifacts.push(art);
+      artifactsGallery.push(art);
+      turn.activity.steps.push({
+        name: `plan:${item.id}`,
+        kind: "plan",
+        label: "Plan",
+        summary: cleanTitle(txt.split(/\r?\n/)[0] || "Execution plan", "Execution plan"),
+        filePath: "",
+        fileName: "",
+        isReadOnly: true,
+        isDaemon: false,
+        addedLines: 0,
+        removedLines: 0,
+        diffSnippet: "",
+        args: "",
+        output: clip(txt, 4000),
+        status: "DONE",
+        subagentConvId: "",
+        questions: [],
+        media: [],
+      });
+      if (!activeSteps.length) {
+        const bullets = txt.split(/\r?\n/).filter((l) => /^\s*(?:[-*]|\d+\.)\s+/.test(l)).slice(0, 12);
+        for (const b of bullets) {
+          activeSteps.push({
+            title: b.replace(/^\s*(?:[-*]|\d+\.)\s+/, "").trim(),
+            status: "completed",
+          });
+        }
+      }
+    }
+    return;
+  }
+
+  if (type === "commandExecution") {
+    const step = mapCommandStepMeta(item);
+    turn.activity.steps.push(step);
+    if (step.isReadOnly) turn.activity.exploredCount++;
+    return;
+  }
+
+  if (type === "fileChange") {
+    const status = item.status === "inProgress" ? "RUNNING" : (item.status === "completed" ? "DONE" : "ERROR");
+    for (const chg of Array.isArray(item.changes) ? item.changes : []) {
+      const filePath = String(chg.path || "");
+      if (!filePath) continue;
+      referencedPaths.add(path.normalize(filePath));
+      const { added, removed } = countDiffLines(chg.diff || "");
+      const fileName = path.basename(filePath);
+      const existing = filesChangedMap.get(filePath) || {
+        path: filePath,
+        name: fileName,
+        addedLines: 0,
+        removedLines: 0,
+        action: chg.kind === "add" ? "created" : (chg.kind === "delete" ? "deleted" : "edited"),
+      };
+      existing.addedLines += added;
+      existing.removedLines += removed;
+      filesChangedMap.set(filePath, existing);
+      if (!turn.filesChanged.includes(filePath)) turn.filesChanged.push(filePath);
+      turn.activity.steps.push({
+        name: `edit:${item.id}:${fileName}`,
+        kind: "edit",
+        label: chg.kind === "add" ? "Created" : (chg.kind === "delete" ? "Deleted" : "Edited"),
+        summary: fileName,
+        filePath,
+        fileName,
+        isReadOnly: false,
+        isDaemon: false,
+        addedLines: added,
+        removedLines: removed,
+        diffSnippet: clip(chg.diff || "", 2600),
+        args: filePath,
+        output: "",
+        status,
+        subagentConvId: "",
+        questions: [],
+        media: [],
+      });
+    }
+    return;
+  }
+
+  if (type === "webSearch") {
+    turn.activity.exploredCount++;
+    turn.activity.steps.push({
+      name: `web:${item.id}`,
+      kind: "search",
+      label: "Web search",
+      summary: clip(item.query || "Web lookup", 120),
+      filePath: "",
+      fileName: "",
+      isReadOnly: true,
+      isDaemon: false,
+      addedLines: 0,
+      removedLines: 0,
+      diffSnippet: "",
+      args: stringifyCompact(item.action, 800),
+      output: "",
+      status: "DONE",
+      subagentConvId: "",
+      questions: [],
+      media: [],
+    });
+    return;
+  }
+
+  if (type === "mcpToolCall") {
+    const isReadOnly = Boolean(item.readOnlyHint);
+    if (isReadOnly) turn.activity.exploredCount++;
+    const status = item.status === "inProgress" ? "RUNNING" : (item.status === "completed" ? "DONE" : "ERROR");
+    turn.activity.steps.push({
+      name: `mcp:${item.id}`,
+      kind: isReadOnly ? "read" : "tool",
+      label: `MCP · ${item.server || "server"}`,
+      summary: item.tool || "tool",
+      filePath: "",
+      fileName: "",
+      isReadOnly,
+      isDaemon: false,
+      addedLines: 0,
+      removedLines: 0,
+      diffSnippet: "",
+      args: stringifyCompact(item.arguments, 1200),
+      output: stringifyCompact(item.error || item.result, 2400),
+      status,
+      subagentConvId: "",
+      questions: [],
+      media: [],
+    });
+    return;
+  }
+
+  if (type === "dynamicToolCall" || type === "functionCallOutput") {
+    const name = item.tool || item.name || "tool";
+    const status = item.status === "inProgress" ? "RUNNING" : (item.status === "failed" ? "ERROR" : "DONE");
+    turn.activity.steps.push({
+      name: `dyn:${item.id}`,
+      kind: "tool",
+      label: item.namespace ? `${item.namespace}.${name}` : name,
+      summary: name,
+      filePath: "",
+      fileName: "",
+      isReadOnly: false,
+      isDaemon: false,
+      addedLines: 0,
+      removedLines: 0,
+      diffSnippet: "",
+      args: stringifyCompact(item.arguments, 1200),
+      output: stringifyCompact(item.contentItems ?? item.output, 2400),
+      status,
+      subagentConvId: "",
+      questions: [],
+      media: [],
+    });
+    return;
+  }
+
+  if (type === "collabAgentToolCall" || type === "subAgentActivity") {
+    const targetRaw = type === "subAgentActivity"
+      ? item.agentThreadId
+      : (Array.isArray(item.receiverThreadIds) ? item.receiverThreadIds[0] : "");
+    const targetConvId = targetRaw ? codexConvId(targetRaw) : "";
+    const role = type === "subAgentActivity"
+      ? `${item.kind || "subagent"}${item.model ? ` (${item.model})` : ""}`
+      : `${item.tool || "subagent"}${item.model ? ` (${item.model})` : ""}`;
+    const summary = clip(item.prompt || item.agentPath || role, 100);
+    const status = item.status === "inProgress" ? "RUNNING" : (item.status === "failed" ? "ERROR" : "DONE");
+    turn.activity.steps.push({
+      name: `sub:${item.id}`,
+      kind: "subagent",
+      label: "Subagent",
+      summary,
+      filePath: item.agentPath || "",
+      fileName: item.agentPath ? path.basename(item.agentPath) : "",
+      isReadOnly: true,
+      isDaemon: false,
+      addedLines: 0,
+      removedLines: 0,
+      diffSnippet: "",
+      args: stringifyCompact({ model: item.model, effort: item.reasoningEffort, target: targetRaw }, 600),
+      output: stringifyCompact(item.agentsStates, 1200),
+      status,
+      subagentConvId: targetConvId,
+      questions: [],
+      media: [],
+    });
+    if (targetConvId) {
+      subagentsMap.set(targetConvId, {
+        id: targetConvId,
+        rawThreadId: targetRaw,
+        role,
+        status: status === "RUNNING" ? "Running" : "Completed",
+        derivedState: status === "RUNNING" ? "running" : "idle",
+        focus: summary,
+        stepCount: 0,
+        updateTime: turn.timestamp,
+      });
+    }
+    return;
+  }
+
+  if (type === "imageView" && item.path) {
+    referencedPaths.add(path.normalize(item.path));
+    const urlPath = `/api/conversations/${encodeURIComponent(convId)}/file?path=${encodeURIComponent(item.path)}&raw=1`;
+    const m = {
+      name: path.basename(item.path),
+      path: item.path,
+      mimeType: "image/png",
+      urlPath,
+      thumbUrlPath: urlPath,
+    };
+    turn.media.push(m);
+    mediaGallery.push(m);
+    turn.activity.exploredCount++;
+    turn.activity.steps.push({
+      name: `img:${item.id}`,
+      kind: "read",
+      label: "Viewed image",
+      summary: m.name,
+      filePath: item.path,
+      fileName: m.name,
+      isReadOnly: true,
+      isDaemon: false,
+      addedLines: 0,
+      removedLines: 0,
+      diffSnippet: "",
+      args: item.path,
+      output: "",
+      status: "DONE",
+      subagentConvId: "",
+      questions: [],
+      media: [m],
+    });
+    return;
+  }
+
+  if (type === "contextCompaction") {
+    turn.activity.steps.push({
+      name: `cmp:${item.id}`,
+      kind: "status",
+      label: "Compacted context",
+      summary: "Conversation history compacted",
+      filePath: "",
+      fileName: "",
+      isReadOnly: true,
+      isDaemon: false,
+      addedLines: 0,
+      removedLines: 0,
+      diffSnippet: "",
+      args: "",
+      output: "",
+      status: "DONE",
+      subagentConvId: "",
+      questions: [],
+      media: [],
+    });
+  }
+}
+
+async function readTokenUsageFromRollout(filePath) {
+  if (!filePath || !fs.existsSync(filePath)) return null;
+  let fh;
+  try {
+    fh = await fsp.open(filePath, "r");
+    const st = await fh.stat();
+    const tailBytes = Math.min(st.size, 256 * 1024);
+    if (tailBytes <= 0) return null;
+    const buf = Buffer.allocUnsafe(tailBytes);
+    await fh.read(buf, 0, tailBytes, st.size - tailBytes);
+    const lines = buf.toString("utf8").split(/\r?\n/);
+    for (let i = lines.length - 1; i >= 0; i--) {
+      const line = lines[i].trim();
+      if (!line || !line.includes("token_count")) continue;
+      try {
+        const rec = JSON.parse(line);
+        const info = rec?.payload?.type === "token_count" ? rec.payload.info : null;
+        if (!info) continue;
+        return {
+          total: info.total_token_usage || {},
+          last: info.last_token_usage || {},
+          modelContextWindow: Number(info.model_context_window || 0),
+        };
+      } catch {}
+    }
+  } catch {} finally {
+    try { await fh?.close(); } catch {}
+  }
+  return null;
+}
+
+export class CodexManager {
+  constructor({
+    exe = "",
+    timeoutMs = 18000,
+    annotations = null,
+    onRateLimits = null,
+    onTurnCompleted = null,
+    spawnProcess = spawn,
+  } = {}) {
+    this.exe = String(exe || "").trim();
+    this.timeoutMs = timeoutMs;
+    this.annotations = annotations;
+    this.onRateLimits = onRateLimits;
+    this.onTurnCompleted = onTurnCompleted;
+    this.spawnProcess = spawnProcess;
+
+    this.proc = null;
+    this.initialized = false;
+    this.initPromise = null;
+    this.nextRpcId = 1;
+    this.pending = new Map();
+    this.buffer = Buffer.alloc(0);
+
+    // rawId -> meta record & live overlay
+    this.rawByConvId = new Map();
+    this.metaByRawId = new Map();
+    this.liveByRawId = new Map();
+    this.tokenUsageByRawId = new Map();
+    this.lastRateLimits = null;
+  }
+
+  isConfigured() {
+    if (!this.exe) return false;
+    if (path.isAbsolute(this.exe)) return fs.existsSync(this.exe);
+    return true;
+  }
+
+  stopClient() {
+    if (this.proc) {
+      try { this.proc.kill(); } catch {}
+    }
+    this.cleanupProc(new Error("Codex app-server stopped"));
+  }
+
+  cleanupProc(err) {
+    this.proc = null;
+    this.initialized = false;
+    this.initPromise = null;
+    this.buffer = Buffer.alloc(0);
+    for (const [, p] of this.pending.entries()) {
+      clearTimeout(p.timer);
+      p.reject(err || new Error("Codex app-server disconnected"));
+    }
+    this.pending.clear();
+  }
+
+  async ensureInitialized() {
+    if (!this.isConfigured()) throw new Error("Codex executable is not configured or missing");
+    if (this.initialized && this.proc && !this.proc.killed) return;
+    if (this.initPromise) return this.initPromise;
+
+    this.initPromise = (async () => {
+      const child = this.spawnProcess(this.exe, ["app-server", "--listen", "stdio://"], {
+        stdio: ["pipe", "pipe", "ignore"],
+        shell: false,
+        windowsHide: true,
+      });
+      this.proc = child;
+      this.buffer = Buffer.alloc(0);
+
+      child.on("error", (e) => {
+        if (this.proc === child) this.cleanupProc(e);
+      });
+      child.on("close", (code) => {
+        if (this.proc === child) this.cleanupProc(new Error(`Codex app-server exited (${code})`));
+      });
+      child.stdin.on("error", (e) => {
+        if (this.proc === child) this.cleanupProc(e);
+      });
+      child.stdout.on("data", (chunk) => {
+        if (this.proc !== child) return;
+        this.buffer = Buffer.concat([this.buffer, chunk]);
+        if (this.buffer.length > MAX_LINE_BUFFER_BYTES) {
+          this.buffer = Buffer.alloc(0);
+          return;
+        }
+        let eol;
+        while ((eol = this.buffer.indexOf(10)) !== -1) {
+          const line = this.buffer.subarray(0, eol).toString("utf8").trim();
+          this.buffer = this.buffer.subarray(eol + 1);
+          if (!line) continue;
+          let msg;
+          try {
+            msg = JSON.parse(line);
+          } catch {
+            continue;
+          }
+          this.handleMessage(msg);
+        }
+      });
+
+      await this.sendRequestRaw("initialize", {
+        clientInfo: CLIENT_INFO,
+        capabilities: { experimentalApi: true },
+      }, Math.min(this.timeoutMs, 10000));
+      this.sendRaw({ jsonrpc: "2.0", method: "initialized", params: {} });
+      this.initialized = true;
+    })();
+
+    try {
+      await this.initPromise;
+    } catch (e) {
+      this.cleanupProc(e);
+      throw e;
+    } finally {
+      this.initPromise = null;
+    }
+  }
+
+  sendRaw(obj) {
+    if (!this.proc || !this.proc.stdin || this.proc.stdin.destroyed) {
+      throw new Error("Codex app-server process is not running");
+    }
+    this.proc.stdin.write(`${JSON.stringify(obj)}\n`);
+  }
+
+  sendRequestRaw(method, params, timeoutMs = this.timeoutMs) {
+    const id = this.nextRpcId++;
+    return new Promise((resolve, reject) => {
+      const timer = timeoutMs > 0
+        ? setTimeout(() => {
+            this.pending.delete(id);
+            reject(new Error(`Codex RPC timeout: ${method}`));
+          }, timeoutMs)
+        : null;
+      this.pending.set(id, { resolve, reject, timer, method });
+      try {
+        this.sendRaw({ jsonrpc: "2.0", id, method, params });
+      } catch (e) {
+        if (timer) clearTimeout(timer);
+        this.pending.delete(id);
+        reject(e);
+      }
+    });
+  }
+
+  async sendRequest(method, params, timeoutMs = this.timeoutMs) {
+    await this.ensureInitialized();
+    return this.sendRequestRaw(method, params, timeoutMs);
+  }
+
+  handleMessage(msg) {
+    if (msg.id !== undefined && !msg.method) {
+      const rec = this.pending.get(msg.id);
+      if (!rec) return;
+      this.pending.delete(msg.id);
+      if (rec.timer) clearTimeout(rec.timer);
+      if (msg.error) {
+        const err = new Error(msg.error.message || `Codex error on ${rec.method}`);
+        err.code = msg.error.code;
+        err.data = msg.error.data;
+        rec.reject(err);
+      } else {
+        rec.resolve(msg.result);
+      }
+      return;
+    }
+
+    if (msg.id !== undefined && msg.method) {
+      this.handleServerRequest(msg);
+      return;
+    }
+
+    if (msg.method) {
+      this.handleNotification(msg.method, msg.params || {});
+    }
+  }
+
+  ensureLiveSession(rawId) {
+    let live = this.liveByRawId.get(rawId);
+    if (!live) {
+      const meta = this.metaByRawId.get(rawId) || {};
+      live = {
+        rawId,
+        convId: codexConvId(rawId),
+        cwd: meta.cwd || "",
+        model: meta.model || "",
+        reasoningEffort: meta.reasoningEffort || "",
+        approvalPolicy: meta.approvalPolicy || "on-request",
+        sandbox: meta.sandbox || "workspace-write",
+        activeTurnId: "",
+        running: false,
+        currentFocus: "",
+        lastReplySnippet: "",
+        stoppedMidTurn: false,
+        stopReason: "",
+        activeSteps: [],
+        pendingPermissions: new Map(),
+        liveTurn: null,
+        updateTime: new Date().toISOString(),
+      };
+      this.liveByRawId.set(rawId, live);
+      this.rawByConvId.set(live.convId, rawId);
+    }
+    return live;
+  }
+
+  ensureLiveTurn(live) {
+    if (live.liveTurn) return live.liveTurn;
+    const t = {
+      id: live.activeTurnId || `live_${Date.now()}`,
+      startedMs: Date.now(),
+      itemsById: new Map(),
+      orderedIds: [],
+      pendingUserText: "",
+      thoughtsText: "",
+      agentText: "",
+    };
+    live.liveTurn = t;
+    return t;
+  }
+
+  handleServerRequest(msg) {
+    const method = String(msg.method || "");
+    const params = msg.params || {};
+    const rawId = params.threadId || "";
+    const live = rawId ? this.ensureLiveSession(rawId) : null;
+
+    if ((method === "item/commandExecution/requestApproval" || method === "item/fileChange/requestApproval") && live) {
+      const requestId = String(msg.id);
+      const isCmd = method === "item/commandExecution/requestApproval";
+      const title = isCmd
+        ? `Approve command: ${clip(params.command || "shell", 72)}`
+        : "Approve file modifications";
+      const descParts = [];
+      if (isCmd && params.command) descParts.push(String(params.command));
+      if (params.cwd) descParts.push(`Directory: ${params.cwd}`);
+      if (params.grantRoot) descParts.push(`Write access root: ${params.grantRoot}`);
+      if (params.reason) descParts.push(String(params.reason));
+      live.pendingPermissions.set(requestId, {
+        requestId,
+        rawRpcId: msg.id,
+        kind: "approval",
+        requestMethod: method,
+        title,
+        toolName: isCmd ? "bash" : "edit",
+        description: descParts.join("\n"),
+        questions: [],
+        options: [
+          { optionId: "accept", name: "Allow once", kind: "allow_once" },
+          { optionId: "acceptForSession", name: "Allow for session", kind: "allow_always" },
+          { optionId: "decline", name: "Deny", kind: "reject_once" },
+        ],
+      });
+      live.currentFocus = `Approval needed: ${title}`;
+      live.updateTime = new Date().toISOString();
+      return;
+    }
+
+    if (method === "item/tool/requestUserInput" && live) {
+      const requestId = String(msg.id);
+      const qs = Array.isArray(params.questions) ? params.questions : [];
+      const firstQ = qs[0]?.question || "Input requested";
+      live.pendingPermissions.set(requestId, {
+        requestId,
+        rawRpcId: msg.id,
+        kind: "question",
+        requestMethod: method,
+        title: qs[0]?.header || "Question from Codex",
+        toolName: "requestUserInput",
+        description: firstQ,
+        questions: qs.map((q) => ({
+          id: String(q.id || ""),
+          header: String(q.header || ""),
+          question: String(q.question || ""),
+          isOther: Boolean(q.isOther),
+          isSecret: Boolean(q.isSecret),
+          options: Array.isArray(q.options)
+            ? q.options.map((o) => ({ label: String(o.label || ""), description: String(o.description || "") }))
+            : [],
+        })),
+        options: [],
+      });
+      live.currentFocus = `Question: ${clip(firstQ, 70)}`;
+      live.updateTime = new Date().toISOString();
+      return;
+    }
+
+    try {
+      this.sendRaw({
+        jsonrpc: "2.0",
+        id: msg.id,
+        error: { code: -32601, message: `Unsupported client RPC: ${method}` },
+      });
+    } catch {}
+  }
+
+  handleNotification(method, params) {
+    if (method === "account/rateLimits/updated") {
+      this.lastRateLimits = { data: params, observedAt: Date.now() };
+      if (this.onRateLimits) {
+        try { this.onRateLimits(params); } catch {}
+      }
+      return;
+    }
+
+    const rawId = params.threadId || "";
+    if (!rawId) return;
+    const live = this.ensureLiveSession(rawId);
+    live.updateTime = new Date().toISOString();
+
+    if (method === "thread/name/updated" && params.threadName) {
+      const meta = this.metaByRawId.get(rawId) || {};
+      meta.name = String(params.threadName);
+      this.metaByRawId.set(rawId, meta);
+      return;
+    }
+
+    if (method === "thread/tokenUsage/updated" && params.tokenUsage) {
+      const u = params.tokenUsage;
+      this.tokenUsageByRawId.set(rawId, {
+        total: u.total || {},
+        last: u.last || {},
+        modelContextWindow: Number(u.modelContextWindow || 0),
+      });
+      return;
+    }
+
+    if (method === "thread/status/changed" && params.status) {
+      const wasRunning = live.running;
+      live.running = params.status.type === "active";
+      if (wasRunning && !live.running && !live.activeTurnId && this.onTurnCompleted) {
+        try { this.onTurnCompleted(live.convId, "idle"); } catch {}
+      }
+      return;
+    }
+
+    if (method === "turn/started") {
+      live.activeTurnId = String(params.turn?.id || "");
+      live.running = true;
+      live.activeStartedMs = Date.now();
+      live.stoppedMidTurn = false;
+      live.stopReason = "";
+      live.currentFocus = "Thinking…";
+      const lt = this.ensureLiveTurn(live);
+      lt.id = live.activeTurnId || lt.id;
+      return;
+    }
+
+    if (method === "turn/completed") {
+      const status = params.turn?.status || "completed";
+      live.running = false;
+      live.activeTurnId = "";
+      live.activeStartedMs = 0;
+      live.liveTurn = null;
+      live.pendingPermissions.clear();
+      live.currentFocus = "";
+      if (status === "interrupted" || status === "failed") {
+        live.stoppedMidTurn = true;
+        live.stopReason = params.turn?.error?.message || (status === "interrupted" ? "Stopped by user" : "Turn failed");
+      }
+      if (this.onTurnCompleted) {
+        try { this.onTurnCompleted(live.convId, status); } catch {}
+      }
+      return;
+    }
+
+    if (method === "turn/plan/updated" && Array.isArray(params.plan)) {
+      live.activeSteps = params.plan.map((p) => ({
+        title: String(p.step || ""),
+        status: p.status === "completed" ? "completed" : (p.status === "inProgress" ? "running" : "pending"),
+      }));
+      return;
+    }
+
+    if (method === "item/started" && params.item) {
+      const lt = this.ensureLiveTurn(live);
+      const item = params.item;
+      lt.itemsById.set(item.id, item);
+      if (!lt.orderedIds.includes(item.id)) lt.orderedIds.push(item.id);
+      if (item.type === "commandExecution") live.currentFocus = `Running ${clip(item.command, 60)}`;
+      else if (item.type === "fileChange") live.currentFocus = "Editing files…";
+      else if (item.type === "webSearch") live.currentFocus = `Searching ${clip(item.query, 60)}`;
+      return;
+    }
+
+    if (method === "item/completed" && params.item) {
+      const lt = this.ensureLiveTurn(live);
+      const item = params.item;
+      lt.itemsById.set(item.id, item);
+      if (!lt.orderedIds.includes(item.id)) lt.orderedIds.push(item.id);
+      if (item.type === "agentMessage" && item.text) {
+        live.lastReplySnippet = cleanTitle(item.text, "");
+      }
+      return;
+    }
+
+    if (method === "item/agentMessage/delta" && params.itemId) {
+      const lt = this.ensureLiveTurn(live);
+      let existing = lt.itemsById.get(params.itemId);
+      if (!existing) {
+        existing = { id: params.itemId, type: "agentMessage", text: "", startedAtMs: Date.now() };
+        lt.itemsById.set(params.itemId, existing);
+        lt.orderedIds.push(params.itemId);
+      }
+      existing.text = `${existing.text || ""}${params.delta || ""}`;
+      live.lastReplySnippet = cleanTitle(existing.text, "");
+      live.currentFocus = "Writing response…";
+      return;
+    }
+
+    if ((method === "item/reasoning/summaryTextDelta" || method === "item/reasoning/textDelta") && params.itemId) {
+      const lt = this.ensureLiveTurn(live);
+      let existing = lt.itemsById.get(params.itemId);
+      if (!existing) {
+        existing = { id: params.itemId, type: "reasoning", summary: [], content: [], startedAtMs: Date.now() };
+        lt.itemsById.set(params.itemId, existing);
+        lt.orderedIds.push(params.itemId);
+      }
+      const targetArr = method === "item/reasoning/summaryTextDelta" ? existing.summary : existing.content;
+      if (!targetArr.length) targetArr.push("");
+      targetArr[0] += params.delta || "";
+      live.currentFocus = "Reasoning…";
+      return;
+    }
+
+    if (method === "item/commandExecution/outputDelta" && params.itemId) {
+      const lt = this.ensureLiveTurn(live);
+      const existing = lt.itemsById.get(params.itemId);
+      if (existing && existing.type === "commandExecution") {
+        existing.aggregatedOutput = clip(`${existing.aggregatedOutput || ""}${params.delta || ""}`, 6000);
+      }
+    }
+  }
+
+  registerThreadMeta(thread) {
+    if (!thread?.id) return "";
+    const convId = codexConvId(thread.id);
+    this.rawByConvId.set(convId, thread.id);
+    this.metaByRawId.set(thread.id, thread);
+    return convId;
+  }
+
+  async resolveRawId(convId) {
+    if (this.rawByConvId.has(convId)) return this.rawByConvId.get(convId);
+    // Warm up thread index across active & archived if unknown (e.g. direct deep link / cold restart)
+    await this.listThreads({ limit: 50, archived: false }).catch(() => {});
+    if (this.rawByConvId.has(convId)) return this.rawByConvId.get(convId);
+    await this.listThreads({ limit: 40, archived: true }).catch(() => {});
+    return this.rawByConvId.get(convId) || "";
+  }
+
+  serializeConversation(thread, archivedOverride = null) {
+    const rawId = thread.id;
+    const convId = codexConvId(rawId);
+    const live = this.liveByRawId.get(rawId);
+    const ann = this.annotations?.get(convId) || {};
+
+    const title = cleanTitle(ann.title) !== "Codex session" && ann.title
+      ? ann.title
+      : (cleanTitle(thread.name, "") || cleanTitle(thread.preview, "") || "Codex session");
+
+    const cwd = live?.cwd || thread.cwd || "";
+    const model = ann.model || live?.model || thread.model || "";
+    const effort = ann.effort || live?.reasoningEffort || thread.reasoningEffort || "";
+    const approvalMode = ann.approvalMode || (live?.approvalPolicy === "never" ? "auto" : "ask");
+    const isArchived = archivedOverride !== null
+      ? Boolean(archivedOverride)
+      : (ann.archived !== undefined ? Boolean(ann.archived) : false);
+
+    const statusType = thread.status?.type || "";
+    const flags = Array.isArray(thread.status?.activeFlags) ? thread.status.activeFlags : [];
+    const hasPendingPerm = live ? live.pendingPermissions.size > 0 : false;
+    const isRunning = Boolean(live?.running || statusType === "active");
+
+    let derivedState = "idle";
+    let statusLabel = "Ready";
+    let statusDetail = "";
+    if (hasPendingPerm || flags.includes("waitingOnApproval")) {
+      derivedState = "waiting_permission";
+      statusLabel = "Approval needed";
+    } else if (flags.includes("waitingOnUserInput")) {
+      derivedState = "waiting_question";
+      statusLabel = "Input requested";
+    } else if (isRunning) {
+      derivedState = "running";
+      statusLabel = "Working";
+      statusDetail = live?.currentFocus || "Active turn";
+    } else if (statusType === "systemError" || live?.stoppedMidTurn) {
+      derivedState = live?.stoppedMidTurn ? "stopped" : "error";
+      statusLabel = live?.stoppedMidTurn ? "Stopped" : "Error";
+      statusDetail = live?.stopReason || "";
+    }
+
+    const tok = this.tokenUsageByRawId.get(rawId);
+    const lastUsage = tok?.last || {};
+    const totalUsage = tok?.total || {};
+    const contextUsedTokens = Number(lastUsage.input_tokens || 0) + Number(lastUsage.output_tokens || 0);
+    const contextLimitTokens = Number(tok?.modelContextWindow || inferCodexContextLimit(model));
+    const contextPct = contextLimitTokens > 0 && contextUsedTokens > 0
+      ? Math.min(100, Math.round((contextUsedTokens / contextLimitTokens) * 1000) / 10)
+      : 0;
+    const totalTokens = Number(totalUsage.total_tokens || (Number(totalUsage.input_tokens || 0) + Number(totalUsage.output_tokens || 0)));
+
+    const createTime = toIsoFromSeconds(thread.createdAt) || live?.updateTime || new Date().toISOString();
+    const updateTime = live?.updateTime && (!thread.updatedAt || live.updateTime > toIsoFromSeconds(thread.updatedAt))
+      ? live.updateTime
+      : (toIsoFromSeconds(thread.updatedAt) || createTime);
+
+    return {
+      id: convId,
+      rawId,
+      provider: "codex",
+      providerLabel: "Codex",
+      source: "codex_app_server",
+      cwd,
+      metadata: {
+        projectId: cwd ? path.basename(cwd) : "codex",
+        cwd,
+        branch: thread.gitInfo?.branch || "",
+        createTime,
+      },
+      annotations: {
+        title,
+        pinned: Boolean(ann.pinned),
+        starred: Boolean(ann.starred),
+        archived: isArchived,
+        model,
+        effort,
+        approvalMode,
+      },
+      state: {
+        summary: cleanTitle(thread.preview, "") || (isArchived ? "Archived Codex session" : "Codex session"),
+        runState: isRunning ? "RUN_STATE_RUNNING" : "RUN_STATE_IDLE",
+        updateTime,
+      },
+      capabilities: {
+        canSend: true,
+        canStop: true,
+        canResume: true,
+        canFork: true,
+        canRename: true,
+        canArchive: true,
+        canDelete: true,
+        canApprove: true,
+        canUpload: true,
+        canBrowseFiles: Boolean(cwd),
+        canGit: Boolean(cwd),
+      },
+      telemetry: {
+        currentFocus: live?.currentFocus || "",
+        lastTool: "",
+        stepCount: 0,
+        activeSteps: live?.activeSteps || [],
+        artifactCount: 0,
+        mediaCount: 0,
+        lastReplySnippet: live?.lastReplySnippet || cleanTitle(thread.preview, ""),
+        totalTokens,
+        contextUsedTokens,
+        contextLimitTokens,
+        contextPct,
+        activeModel: model || "codex",
+        reasoningEffort: effort || "",
+        approvalMode,
+        statusLabel,
+        statusDetail,
+        derivedState,
+        pendingPermissionCount: live ? live.pendingPermissions.size : 0,
+        stoppedMidTurn: Boolean(live?.stoppedMidTurn),
+        stopReason: live?.stopReason || "",
+        hasCompletedTurn: Boolean(thread.preview),
+        lastDurationSec: 0,
+      },
+    };
+  }
+
+  async listThreads({ cursor = "", limit = 30, archived = false, searchTerm = "" } = {}) {
+    const res = await this.sendRequest("thread/list", {
+      limit: Math.max(1, Math.min(Number(limit) || 30, 60)),
+      ...(cursor ? { cursor } : {}),
+      archived: Boolean(archived),
+      sortKey: "updated_at",
+      sourceKinds: ["cli", "vscode", "exec", "appServer", "unknown"],
+      modelProviders: [],
+      useStateDbOnly: true,
+      ...(searchTerm ? { searchTerm } : {}),
+    });
+    const list = Array.isArray(res?.data) ? res.data : [];
+    const rows = [];
+    for (const thread of list) {
+      if (!thread?.id || thread.ephemeral) continue;
+      this.registerThreadMeta(thread);
+      rows.push(this.serializeConversation(thread, archived));
+    }
+    return {
+      rows,
+      nextCursor: typeof res?.nextCursor === "string" ? res.nextCursor : "",
+    };
+  }
+
+  async getTranscriptPayload(convId, { limit = 15, cursor = "" } = {}) {
+    const rawId = await this.resolveRawId(convId);
+    if (!rawId) throw Object.assign(new Error("Codex conversation not found"), { statusCode: 404 });
+
+    const [threadResp, turnsResp] = await Promise.all([
+      this.sendRequest("thread/read", { threadId: rawId, includeTurns: false }),
+      this.sendRequest("thread/turns/list", {
+        threadId: rawId,
+        limit: Math.max(1, Math.min(Number(limit) || 15, 50)),
+        sortDirection: "desc",
+        itemsView: "full",
+        ...(cursor ? { cursor } : {}),
+      }).catch(() => this.sendRequest("thread/turns/list", {
+        threadId: rawId,
+        limit: Math.max(1, Math.min(Number(limit) || 25, 50)),
+        sortDirection: "desc",
+        itemsView: "summary",
+        ...(cursor ? { cursor } : {}),
+      })),
+    ]);
+
+    const thread = threadResp?.thread || this.metaByRawId.get(rawId) || { id: rawId };
+    this.registerThreadMeta(thread);
+    const live = this.liveByRawId.get(rawId);
+
+    // Rollout token usage if not yet populated by live notifications
+    if (!this.tokenUsageByRawId.has(rawId) && thread.path) {
+      const diskUsage = await readTokenUsageFromRollout(thread.path);
+      if (diskUsage) this.tokenUsageByRawId.set(rawId, diskUsage);
+    }
+
+    const rawTurnsDesc = Array.isArray(turnsResp?.data) ? turnsResp.data : [];
+    const turns = [...rawTurnsDesc].reverse(); // oldest-in-page -> newest-in-page
+
+    const mediaGallery = [];
+    const artifactsGallery = [];
+    const filesChangedMap = new Map();
+    const subagentsMap = new Map();
+    const referencedPaths = new Set();
+    const activeSteps = [...(live?.activeSteps || [])];
+    const items = [];
+    const convModel = live?.model || thread.model || "codex";
+
+    const ctx = {
+      convId,
+      mediaGallery,
+      artifactsGallery,
+      filesChangedMap,
+      subagentsMap,
+      referencedPaths,
+      activeSteps,
+    };
+
+    let totalDurationSec = 0;
+    const persistedTurnIds = new Set();
+
+    for (const turn of turns) {
+      if (turn.id) persistedTurnIds.add(turn.id);
+      const turnTs = toIsoFromSeconds(turn.startedAt) || toIsoFromSeconds(turn.completedAt) || "";
+      let assistantTurn = null;
+      const flushAssistant = () => {
+        if (!assistantTurn) return;
+        const { textParts, _stepsById, ...clean } = assistantTurn;
+        if (turn.status === "inProgress") {
+          clean.isLive = true;
+          clean.activity.durationSec = turn.startedAt
+            ? Math.max(1, Math.round(Date.now() / 1000 - turn.startedAt))
+            : Math.max(1, clean.activity.durationSec);
+        } else if (turn.durationMs) {
+          clean.activity.durationSec = Math.max(1, Math.round(turn.durationMs / 1000));
+          totalDurationSec += clean.activity.durationSec;
+        }
+        if (turn.status === "interrupted" || turn.status === "failed") {
+          clean.wasStopped = true;
+        }
+        if (clean.text || clean.activity.steps.length || clean.activity.thoughts.length || clean.filesChanged.length || clean.artifacts.length || clean.media.length || clean.isLive) {
+          items.push(clean);
+        }
+        assistantTurn = null;
+      };
+
+      for (const rawItem of Array.isArray(turn.items) ? turn.items : []) {
+        if (rawItem?.type === "userMessage") {
+          flushAssistant();
+          items.push(parseUserMessageItem(rawItem, convId, mediaGallery, referencedPaths, turnTs));
+          continue;
+        }
+        if (rawItem?.type === "hookPrompt") continue;
+        if (!assistantTurn) assistantTurn = ensureAssistantTurnState(convModel, turnTs);
+        applyCodexItemToAssistantTurn(rawItem, assistantTurn, ctx);
+      }
+      flushAssistant();
+    }
+
+    // Merge active live turn if not yet flushed into persisted turns (only on newest page i.e. !cursor)
+    if (!cursor && live?.liveTurn && !persistedTurnIds.has(live.liveTurn.id)) {
+      const lt = live.liveTurn;
+      const liveItems = lt.orderedIds.map((id) => lt.itemsById.get(id)).filter(Boolean);
+      let assistantTurn = null;
+      for (const rawItem of liveItems) {
+        if (rawItem.type === "userMessage") {
+          items.push(parseUserMessageItem(rawItem, convId, mediaGallery, referencedPaths, live.updateTime));
+          continue;
+        }
+        if (!assistantTurn) {
+          assistantTurn = ensureAssistantTurnState(live.model || convModel, live.updateTime);
+          assistantTurn.isLive = true;
+          assistantTurn.activity.durationSec = Math.max(1, Math.round((Date.now() - lt.startedMs) / 1000));
+        }
+        applyCodexItemToAssistantTurn(rawItem, assistantTurn, ctx);
+      }
+      if (assistantTurn) {
+        const { textParts, _stepsById, ...clean } = assistantTurn;
+        items.push(clean);
+      }
+    }
+
+    items.forEach((it, idx) => { it.stepIndex = idx; });
+
+    // Reconcile persisted turns against live session status cleanly in BOTH directions
+    const lastTurn = turns.length ? turns[turns.length - 1] : null;
+    let derivedFocus = live?.currentFocus || "";
+    if (!cursor && lastTurn) {
+      const lastTurnRunning = lastTurn.status === "inProgress"
+        || (Array.isArray(lastTurn.items) && lastTurn.items.some((x) => x?.status === "inProgress"));
+      if (lastTurnRunning) {
+        if (thread.status?.type !== "active") {
+          thread.status = { type: "active", activeFlags: thread.status?.activeFlags || [] };
+        }
+        const liveStep = Array.isArray(lastTurn.items) ? [...lastTurn.items].reverse().find((x) => x?.status === "inProgress") : null;
+        if (!derivedFocus && liveStep) {
+          derivedFocus = liveStep.type === "commandExecution"
+            ? `Running ${clip(liveStep.command || "command", 56)}`
+            : (liveStep.type === "fileChange" ? "Editing files…" : `Working (${liveStep.type})…`);
+        }
+      } else if (live?.running && !live.liveTurn && thread.status?.type !== "active" && (!live.activeTurnId || lastTurn.id === live.activeTurnId)) {
+        live.running = false;
+        live.activeTurnId = "";
+        live.activeStartedMs = 0;
+        live.currentFocus = "";
+      }
+    }
+
+    const conv = this.serializeConversation(thread);
+    if (derivedFocus && conv.telemetry) {
+      conv.telemetry.currentFocus = derivedFocus;
+    }
+    const pendingPermissions = live
+      ? Array.from(live.pendingPermissions.values()).map((p) => ({
+          requestId: p.requestId,
+          kind: p.kind,
+          title: p.title,
+          toolName: p.toolName,
+          description: p.description,
+          questions: p.questions,
+          options: p.options,
+        }))
+      : [];
+
+    const tok = this.tokenUsageByRawId.get(rawId);
+    const lastU = tok?.last || {};
+    const totalU = tok?.total || {};
+    const limitTok = Number(tok?.modelContextWindow || conv.telemetry.contextLimitTokens);
+    const usedTok = Number(lastU.input_tokens || 0) + Number(lastU.output_tokens || 0);
+    const contextPct = limitTok > 0 && usedTok > 0
+      ? Math.min(100, Math.round((usedTok / limitTok) * 1000) / 10)
+      : conv.telemetry.contextPct;
+
+    const subagents = Array.from(subagentsMap.values());
+    for (const s of subagents) {
+      if (s.rawThreadId && s.id) this.rawByConvId.set(s.id, s.rawThreadId);
+    }
+
+    return {
+      conversation: conv,
+      items,
+      latestFocus: derivedFocus || conv.telemetry.currentFocus,
+      isWorking: conv.telemetry.derivedState === "running",
+      activeSinceMs: live?.activeStartedMs || (lastTurn?.status === "inProgress" && lastTurn?.startedAt ? lastTurn.startedAt * 1000 : 0),
+      activeSteps,
+      artifacts: artifactsGallery,
+      media: mediaGallery,
+      links: [],
+      filesChanged: Array.from(filesChangedMap.values()),
+      backgroundTasks: [],
+      subagents,
+      pendingPermissions,
+      referencedPaths: Array.from(referencedPaths),
+      context: {
+        activeModel: conv.telemetry.activeModel,
+        contextUsedTokens: usedTok,
+        contextLimitTokens: limitTok,
+        contextPct,
+        inputTokens: Number(lastU.input_tokens || 0),
+        cacheReadTokens: Number(lastU.cached_input_tokens || 0),
+        outputTokens: Number(lastU.output_tokens || 0),
+        cumulativeInputTokens: Number(totalU.input_tokens || 0),
+        cumulativeOutputTokens: Number(totalU.output_tokens || 0),
+        cumulativeCacheTokens: Number(totalU.cached_input_tokens || 0),
+        userPromptTokens: 0,
+        toolPayloadTokens: 0,
+        turnCount: turns.length,
+        totalDurationSec,
+      },
+      statusLabel: conv.telemetry.statusLabel,
+      statusDetail: conv.telemetry.statusDetail,
+      derivedState: conv.telemetry.derivedState,
+      stoppedMidTurn: conv.telemetry.stoppedMidTurn,
+      stopReason: conv.telemetry.stopReason,
+      hasCompletedTurn: items.some((x) => x.kind === "assistant" && !x.isLive),
+      lastDurationSec: items.length ? (items[items.length - 1]?.activity?.durationSec || 0) : 0,
+      totalSteps: items.length,
+      nextCursor: typeof turnsResp?.nextCursor === "string" ? turnsResp.nextCursor : "",
+      hasMoreOlder: Boolean(turnsResp?.nextCursor),
+    };
+  }
+
+  async createSession({ cwd, title, prompt, model, reasoningEffort, approvalMode, images } = {}) {
+    const resolvedCwd = cwd && fs.existsSync(cwd) ? cwd : os.homedir();
+    const { approvalPolicy, sandbox } = approvalToCodex(approvalMode);
+    const safeModel = sanitizeCodexModel(model);
+    const params = {
+      cwd: resolvedCwd,
+      approvalPolicy,
+      sandbox,
+      ...(safeModel ? { model: safeModel } : {}),
+      ...(reasoningEffort ? { config: { model_reasoning_effort: reasoningEffort } } : {}),
+    };
+    const res = await this.sendRequest("thread/start", params);
+    const thread = res?.thread;
+    if (!thread?.id) throw new Error("Codex thread/start returned no thread id");
+    const convId = this.registerThreadMeta(thread);
+    const live = this.ensureLiveSession(thread.id);
+    live.cwd = resolvedCwd;
+    live.model = res.model || safeModel || thread.model || "";
+    live.reasoningEffort = res.reasoningEffort || reasoningEffort || "";
+    live.approvalPolicy = approvalPolicy;
+    live.sandbox = sandbox;
+
+    if (title && String(title).trim()) {
+      await this.sendRequest("thread/name/set", { threadId: thread.id, name: String(title).trim() }).catch(() => {});
+      thread.name = String(title).trim();
+    }
+    if (this.annotations) {
+      this.annotations.update(convId, {
+        ...(safeModel ? { model: safeModel } : {}),
+        ...(reasoningEffort ? { effort: reasoningEffort } : {}),
+        ...(approvalMode ? { approvalMode } : {}),
+        ...(title ? { title: String(title).trim() } : {}),
+      });
+    }
+
+    if ((prompt && String(prompt).trim()) || (Array.isArray(images) && images.length)) {
+      await this.sendMessage(convId, {
+        text: String(prompt || ""),
+        model: safeModel,
+        reasoningEffort,
+        approvalMode,
+        images,
+      });
+    }
+
+    return {
+      conversationId: convId,
+      conversation: this.serializeConversation(thread),
+    };
+  }
+
+  async sendMessage(convId, { text = "", model = "", reasoningEffort = "", approvalMode = "", images = [], mode = "send" } = {}) {
+    const rawId = await this.resolveRawId(convId);
+    if (!rawId) throw Object.assign(new Error("Codex conversation not found"), { statusCode: 404 });
+
+    const live = this.ensureLiveSession(rawId);
+    const meta = this.metaByRawId.get(rawId) || {};
+    const safeModel = sanitizeCodexModel(model);
+    const effectiveModel = safeModel || sanitizeCodexModel(live.model);
+    const { approvalPolicy, sandbox } = approvalMode
+      ? approvalToCodex(approvalMode)
+      : { approvalPolicy: live.approvalPolicy || "on-request", sandbox: live.sandbox || "workspace-write" };
+
+    if (!live.loadedOnServer) {
+      await this.sendRequest("thread/resume", {
+        threadId: rawId,
+        excludeTurns: true,
+        ...(live.cwd || meta.cwd ? { cwd: live.cwd || meta.cwd } : {}),
+        ...(effectiveModel ? { model: effectiveModel } : {}),
+        approvalPolicy,
+        sandbox,
+      });
+      live.loadedOnServer = true;
+    }
+
+    if (safeModel) live.model = safeModel;
+    if (reasoningEffort) live.reasoningEffort = reasoningEffort;
+    if (approvalMode) {
+      live.approvalPolicy = approvalPolicy;
+      live.sandbox = sandbox;
+    }
+    if (this.annotations && (safeModel || reasoningEffort || approvalMode)) {
+      this.annotations.update(convId, {
+        ...(safeModel ? { model: safeModel } : {}),
+        ...(reasoningEffort ? { effort: reasoningEffort } : {}),
+        ...(approvalMode ? { approvalMode } : {}),
+      });
+    }
+
+    const input = [];
+    if (String(text).trim()) {
+      input.push({ type: "text", text: String(text), text_elements: [] });
+    }
+    for (const imgPath of Array.isArray(images) ? images : []) {
+      if (typeof imgPath === "string" && imgPath && fs.existsSync(imgPath)) {
+        input.push({ type: "localImage", path: imgPath });
+      }
+    }
+    if (!input.length) throw new Error("Empty Codex prompt");
+
+    const lt = this.ensureLiveTurn(live);
+    const tempUserItem = {
+      id: `user_tmp_${Date.now()}`,
+      type: "userMessage",
+      content: input.map((p) => (p.type === "text" ? { type: "text", text: p.text } : { type: "localImage", path: p.path })),
+      startedAtMs: Date.now(),
+    };
+    lt.itemsById.set(tempUserItem.id, tempUserItem);
+    if (!lt.orderedIds.includes(tempUserItem.id)) lt.orderedIds.push(tempUserItem.id);
+    live.running = true;
+    live.currentFocus = "Sending to Codex…";
+    live.updateTime = new Date().toISOString();
+
+    if (mode === "steer" && live.activeTurnId) {
+      try {
+        await this.sendRequest("turn/steer", {
+          threadId: rawId,
+          input,
+          expectedTurnId: live.activeTurnId,
+        });
+        return { ok: true, mode: "steered", turnId: live.activeTurnId };
+      } catch {
+        // Fall through to turn/start if active turn just completed
+      }
+    }
+
+    const res = await this.sendRequest("turn/start", {
+      threadId: rawId,
+      input,
+      ...(live.cwd || meta.cwd ? { cwd: live.cwd || meta.cwd } : {}),
+      ...(live.model ? { model: live.model } : {}),
+      ...(live.reasoningEffort ? { effort: live.reasoningEffort } : {}),
+      approvalPolicy,
+    });
+    if (res?.turn?.id) {
+      live.activeTurnId = res.turn.id;
+      lt.id = res.turn.id;
+    }
+    return { ok: true, mode: "started", turnId: live.activeTurnId };
+  }
+
+  async stopTurn(convId) {
+    const rawId = await this.resolveRawId(convId);
+    if (!rawId) throw Object.assign(new Error("Codex conversation not found"), { statusCode: 404 });
+    const live = this.ensureLiveSession(rawId);
+    if (live.activeTurnId) {
+      await this.sendRequest("turn/interrupt", {
+        threadId: rawId,
+        turnId: live.activeTurnId,
+      });
+    }
+    live.running = false;
+    live.stoppedMidTurn = true;
+    live.stopReason = "Stopped by user";
+    live.currentFocus = "";
+    live.pendingPermissions.clear();
+    return { ok: true };
+  }
+
+  resolvePermission(convId, requestId, { optionId = "", cancelled = false, answers = null } = {}) {
+    const rawId = this.rawByConvId.get(convId);
+    if (!rawId) throw new Error("Codex conversation not found");
+    const live = this.liveByRawId.get(rawId);
+    if (!live) throw new Error("Codex session has no active requests");
+    const rec = live.pendingPermissions.get(String(requestId));
+    if (!rec) throw new Error("Approval/input request already resolved or expired");
+    live.pendingPermissions.delete(String(requestId));
+
+    if (rec.requestMethod === "item/tool/requestUserInput") {
+      const formatted = {};
+      if (!cancelled && answers && typeof answers === "object") {
+        for (const [qId, val] of Object.entries(answers)) {
+          const list = Array.isArray(val) ? val.map(String) : [String(val ?? "")];
+          formatted[qId] = { answers: list.filter(Boolean) };
+        }
+      }
+      this.sendRaw({
+        jsonrpc: "2.0",
+        id: rec.rawRpcId,
+        result: { answers: formatted },
+      });
+      live.currentFocus = cancelled ? "Input cancelled" : "Resuming after input…";
+      live.updateTime = new Date().toISOString();
+      return { ok: true };
+    }
+
+    const decision = cancelled ? "decline" : (optionId || "accept");
+    this.sendRaw({
+      jsonrpc: "2.0",
+      id: rec.rawRpcId,
+      result: { decision },
+    });
+    live.currentFocus = cancelled ? "Permission denied" : "Resuming after approval…";
+    live.updateTime = new Date().toISOString();
+    return { ok: true };
+  }
+
+  async renameThread(convId, name) {
+    const rawId = await this.resolveRawId(convId);
+    if (!rawId) throw Object.assign(new Error("Codex conversation not found"), { statusCode: 404 });
+    const clean = String(name || "").trim();
+    if (clean) {
+      await this.sendRequest("thread/name/set", { threadId: rawId, name: clean });
+      const meta = this.metaByRawId.get(rawId);
+      if (meta) meta.name = clean;
+    }
+    this.annotations?.update(convId, { title: clean });
+    return { ok: true };
+  }
+
+  async setSessionConfig(convId, { model, effort, approvalMode } = {}) {
+    const rawId = await this.resolveRawId(convId);
+    if (!rawId) throw Object.assign(new Error("Codex conversation not found"), { statusCode: 404 });
+    const live = this.liveByRawId.get(rawId);
+    const patch = {};
+    if (typeof model === "string" && model.trim()) {
+      const safe = sanitizeCodexModel(model);
+      if (!safe) {
+        throw Object.assign(new Error(`Model "${model.trim()}" is not a Codex model.`), { statusCode: 400 });
+      }
+      patch.model = safe;
+      if (live) live.model = patch.model;
+    }
+    if (typeof effort === "string") {
+      patch.effort = effort.trim();
+      if (live) live.effort = patch.effort;
+    }
+    if (typeof approvalMode === "string" && approvalMode.trim()) {
+      patch.approvalMode = approvalMode.trim();
+      if (live) live.approvalMode = patch.approvalMode;
+    }
+    const saved = this.annotations?.update(convId, patch) || patch;
+    return { ok: true, annotations: saved };
+  }
+
+  async setArchived(convId, archived) {
+    const rawId = await this.resolveRawId(convId);
+    if (!rawId) throw Object.assign(new Error("Codex conversation not found"), { statusCode: 404 });
+    await this.sendRequest(archived ? "thread/archive" : "thread/unarchive", { threadId: rawId });
+    this.annotations?.update(convId, { archived: Boolean(archived) });
+    return { ok: true };
+  }
+
+  async deleteThread(convId) {
+    const rawId = await this.resolveRawId(convId);
+    if (!rawId) throw Object.assign(new Error("Codex conversation not found"), { statusCode: 404 });
+    await this.sendRequest("thread/delete", { threadId: rawId });
+    this.rawByConvId.delete(convId);
+    this.metaByRawId.delete(rawId);
+    this.liveByRawId.delete(rawId);
+    this.tokenUsageByRawId.delete(rawId);
+    this.annotations?.remove(convId);
+    return { ok: true };
+  }
+
+  async compactThread(convId) {
+    const rawId = await this.resolveRawId(convId);
+    if (!rawId) throw Object.assign(new Error("Codex conversation not found"), { statusCode: 404 });
+    await this.sendRequest("thread/compact/start", { threadId: rawId });
+    return { ok: true, command: "compact", action: "compact_started" };
+  }
+
+  async reviewThread(convId, { delivery = "inline" } = {}) {
+    const rawId = await this.resolveRawId(convId);
+    if (!rawId) throw Object.assign(new Error("Codex conversation not found"), { statusCode: 404 });
+    await this.sendRequest("review/start", {
+      threadId: rawId,
+      target: { type: "uncommittedChanges" },
+      ...(delivery ? { delivery } : {}),
+    });
+    return { ok: true, command: "review", action: "review_started" };
+  }
+
+  async revertThread(convId, arg = "") {
+    const rawId = await this.resolveRawId(convId);
+    if (!rawId) throw Object.assign(new Error("Codex conversation not found"), { statusCode: 404 });
+    const beforeTurnId = typeof arg === "string" ? arg : (arg?.beforeTurnId || arg?.turnId || "");
+    if (!beforeTurnId) throw Object.assign(new Error("beforeTurnId is required for revert"), { statusCode: 400 });
+    await this.sendRequest("thread/revert", { threadId: rawId, beforeTurnId: String(beforeTurnId) });
+    return { ok: true, command: "revert", action: "reverted", beforeTurnId: String(beforeTurnId) };
+  }
+
+  async forkThread(convId, { model = "", cwd = "" } = {}) {
+    const rawId = await this.resolveRawId(convId);
+    if (!rawId) throw Object.assign(new Error("Codex conversation not found"), { statusCode: 404 });
+    const res = await this.sendRequest("thread/fork", {
+      threadId: rawId,
+      excludeTurns: true,
+      ...(model ? { model } : {}),
+      ...(cwd ? { cwd } : {}),
+    });
+    const thread = res?.thread;
+    if (!thread?.id) throw new Error("Codex thread/fork did not return a thread");
+    const newConvId = this.registerThreadMeta(thread);
+    return {
+      conversationId: newConvId,
+      conversation: this.serializeConversation(thread),
+    };
+  }
+
+  async getWorkspaceRoot(convId) {
+    const rawId = await this.resolveRawId(convId);
+    if (!rawId) return "";
+    const live = this.liveByRawId.get(rawId);
+    if (live?.cwd) return live.cwd;
+    const meta = this.metaByRawId.get(rawId);
+    if (meta?.cwd) return meta.cwd;
+    try {
+      const resp = await this.sendRequest("thread/read", { threadId: rawId, includeTurns: false });
+      if (resp?.thread) this.registerThreadMeta(resp.thread);
+      return resp?.thread?.cwd || "";
+    } catch {
+      return "";
+    }
+  }
+
+  async readRateLimits() {
+    const res = await this.sendRequest("account/rateLimits/read", {});
+    this.lastRateLimits = { data: res, observedAt: Date.now() };
+    return codexUsage(res, this.lastRateLimits.observedAt);
+  }
+
+  listKnownWorkspaces() {
+    const counts = new Map();
+    for (const meta of this.metaByRawId.values()) {
+      const cwd = meta?.cwd;
+      if (!cwd) continue;
+      const cur = counts.get(cwd) || { path: cwd, name: path.basename(cwd), provider: "codex", sessionCount: 0, branch: "" };
+      cur.sessionCount++;
+      if (!cur.branch && meta.gitInfo?.branch) cur.branch = meta.gitInfo.branch;
+      counts.set(cwd, cur);
+    }
+    return Array.from(counts.values());
+  }
+
+  async search(query, limit = 20) {
+    const q = String(query || "").trim();
+    if (!q) return [];
+    const { rows } = await this.listThreads({ limit: Math.min(limit, 30), archived: false, searchTerm: q });
+    const qLower = q.toLowerCase();
+    return rows.map((row) => ({
+      ...row,
+      matchSource: row.annotations.title.toLowerCase().includes(qLower) ? "title" : "prompt",
+      matchSnippet: row.telemetry.lastReplySnippet || row.state.summary || row.cwd,
+    }));
+  }
+}

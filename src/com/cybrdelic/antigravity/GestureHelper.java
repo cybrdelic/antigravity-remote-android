@@ -11,8 +11,7 @@ import android.widget.ScrollView;
 /**
  * Unified physical gesture helpers with VelocityTracker + Spring snapping:
  * - Drag-to-dismiss bottom sheets (with live backdrop blur scrubbing)
- * - Swipe-to-close left sidebar drawer (with live blur scrubbing)
- * - Edge swipe-back navigation from Chat to Home (with parallax reveal)
+ * - Edge & chat-body swipe-back navigation from Chat to Home (with parallax reveal)
  * - Horizontal row swipe shortcuts on Home feed (Pin / Star)
  * - Pull-to-refresh floating Liquid Glass orb on Home
  */
@@ -22,11 +21,6 @@ final class GestureHelper {
     interface SheetDragListener {
         void onDragProgress(float openFraction);
         void onDismiss();
-    }
-
-    interface SidebarDragListener {
-        void onDragProgress(float openFraction);
-        void onClose();
     }
 
     interface SwipeBackListener {
@@ -47,67 +41,143 @@ final class GestureHelper {
         final int slop = ViewConfiguration.get(sheetCard.getContext()).getScaledTouchSlop();
         final float maxDim = Theme.dp(sheetCard.getContext(), 280);
 
-        final View.OnTouchListener dragTouch = new View.OnTouchListener() {
-            float downY = 0f;
-            float downX = 0f;
-            boolean dragging = false;
-            boolean headerOriginated = false;
-            VelocityTracker vt;
-
-            private boolean startedInHeader(MotionEvent ev) {
-                if (dragHandleHeader == null) return true;
-                int[] loc = new int[2];
-                dragHandleHeader.getLocationOnScreen(loc);
-                return ev.getRawY() <= loc[1] + dragHandleHeader.getHeight() + Theme.dp(sheetCard.getContext(), 12);
-            }
-
-            @Override
-            public boolean onTouch(View v, MotionEvent ev) {
+        if (dragHandleHeader != null) {
+            final float[] hDown = new float[2];
+            final boolean[] hHasDown = {false};
+            final boolean[] hDragging = {false};
+            final VelocityTracker[] hVt = {null};
+            dragHandleHeader.setOnTouchListener((v, ev) -> {
                 switch (ev.getActionMasked()) {
                     case MotionEvent.ACTION_DOWN:
-                        downX = ev.getRawX();
-                        downY = ev.getRawY();
-                        dragging = false;
-                        headerOriginated = startedInHeader(ev);
-                        if (vt != null) vt.recycle();
-                        vt = VelocityTracker.obtain();
-                        vt.addMovement(ev);
-                        return headerOriginated;
+                        hDown[0] = ev.getRawX();
+                        hDown[1] = ev.getRawY();
+                        hHasDown[0] = true;
+                        hDragging[0] = false;
+                        if (hVt[0] != null) hVt[0].recycle();
+                        hVt[0] = VelocityTracker.obtain();
+                        hVt[0].addMovement(ev);
+                        return true;
                     case MotionEvent.ACTION_MOVE:
-                        if (vt != null) vt.addMovement(ev);
-                        float dy = ev.getRawY() - downY;
-                        float dx = ev.getRawX() - downX;
-                        if (!dragging) {
-                            boolean scrollAtTop = innerScroll == null || innerScroll.getScrollY() <= 0;
-                            if (Math.abs(dy) > slop && Math.abs(dy) > Math.abs(dx) * 1.2f) {
-                                if (headerOriginated || (scrollAtTop && dy > 0f)) {
-                                    dragging = true;
-                                    Spring.cancelAll(sheetCard);
-                                    if (v.getParent() != null) v.getParent().requestDisallowInterceptTouchEvent(true);
-                                }
+                        if (!hHasDown[0]) {
+                            hDown[0] = ev.getRawX();
+                            hDown[1] = ev.getRawY();
+                            hHasDown[0] = true;
+                            if (hVt[0] != null) hVt[0].recycle();
+                            hVt[0] = VelocityTracker.obtain();
+                        }
+                        if (hVt[0] != null) hVt[0].addMovement(ev);
+                        float dy = ev.getRawY() - hDown[1];
+                        float dx = ev.getRawX() - hDown[0];
+                        if (!hDragging[0] && Math.abs(dy) > slop && Math.abs(dy) > Math.abs(dx) * 1.2f) {
+                            hDragging[0] = true;
+                            Spring.cancelAll(sheetCard);
+                            if (v.getParent() != null) v.getParent().requestDisallowInterceptTouchEvent(true);
+                        }
+                        if (hDragging[0]) {
+                            float ty = dy >= 0f ? dy : dy * 0.14f;
+                            sheetCard.setTranslationY(ty);
+                            float frac = 1f - Math.max(0f, Math.min(1f, ty / maxDim));
+                            if (listener != null) listener.onDragProgress(frac);
+                        }
+                        return true;
+                    case MotionEvent.ACTION_UP:
+                    case MotionEvent.ACTION_CANCEL:
+                        float curY = sheetCard.getTranslationY();
+                        float vy = 0f;
+                        if (hVt[0] != null) {
+                            hVt[0].addMovement(ev);
+                            hVt[0].computeCurrentVelocity(1000);
+                            vy = hVt[0].getYVelocity();
+                            hVt[0].recycle();
+                            hVt[0] = null;
+                        }
+                        boolean wasDrag = hDragging[0];
+                        hHasDown[0] = false;
+                        hDragging[0] = false;
+                        if (wasDrag) {
+                            if (ev.getActionMasked() == MotionEvent.ACTION_UP
+                                    && (curY > Theme.dp(sheetCard.getContext(), 110) || vy > 950f)) {
+                                if (haptics != null) haptics.dismiss(sheetCard);
+                                if (listener != null) listener.onDismiss();
+                            } else {
+                                Spring.springTranslate(sheetCard, 0f, 0f, 780f, 34f);
+                                if (listener != null) listener.onDragProgress(1f);
                             }
                         }
-                        if (dragging) {
+                        return wasDrag;
+                }
+                return false;
+            });
+        }
+
+        if (innerScroll != null) {
+            final float[] sDown = new float[2];
+            final int[] sStartY = {0};
+            final boolean[] sHasDown = {false};
+            final boolean[] sDragging = {false};
+            final VelocityTracker[] sVt = {null};
+            innerScroll.setOnTouchListener((v, ev) -> {
+                switch (ev.getActionMasked()) {
+                    case MotionEvent.ACTION_DOWN:
+                        sDown[0] = ev.getRawX();
+                        sDown[1] = ev.getRawY();
+                        sStartY[0] = innerScroll.getScrollY();
+                        sHasDown[0] = true;
+                        sDragging[0] = false;
+                        if (sVt[0] != null) sVt[0].recycle();
+                        sVt[0] = VelocityTracker.obtain();
+                        sVt[0].addMovement(ev);
+                        return false; // Let ScrollView & child rows handle tap/scroll normally
+                    case MotionEvent.ACTION_MOVE:
+                        // Clickable rows inside ScrollView consume ACTION_DOWN before innerScroll.onTouch runs;
+                        // initialize anchor cleanly on first MOVE so dy never computes against 0f.
+                        if (!sHasDown[0]) {
+                            sDown[0] = ev.getRawX();
+                            sDown[1] = ev.getRawY();
+                            sStartY[0] = innerScroll.getScrollY();
+                            sHasDown[0] = true;
+                            sDragging[0] = false;
+                            if (sVt[0] != null) sVt[0].recycle();
+                            sVt[0] = VelocityTracker.obtain();
+                            sVt[0].addMovement(ev);
+                            return false;
+                        }
+                        if (sVt[0] != null) sVt[0].addMovement(ev);
+                        float dy = ev.getRawY() - sDown[1];
+                        float dx = ev.getRawX() - sDown[0];
+                        if (!sDragging[0]) {
+                            if (sStartY[0] <= 0 && innerScroll.getScrollY() <= 0
+                                    && dy > slop && dy > Math.abs(dx) * 1.35f) {
+                                sDragging[0] = true;
+                                Spring.cancelAll(sheetCard);
+                                if (v.getParent() != null) v.getParent().requestDisallowInterceptTouchEvent(true);
+                            } else {
+                                return false;
+                            }
+                        }
+                        if (sDragging[0]) {
                             float ty = dy >= 0f ? dy : dy * 0.14f;
                             sheetCard.setTranslationY(ty);
                             float frac = 1f - Math.max(0f, Math.min(1f, ty / maxDim));
                             if (listener != null) listener.onDragProgress(frac);
                             return true;
                         }
-                        return headerOriginated;
+                        return false;
                     case MotionEvent.ACTION_UP:
                     case MotionEvent.ACTION_CANCEL:
                         float curY = sheetCard.getTranslationY();
                         float vy = 0f;
-                        if (vt != null) {
-                            vt.addMovement(ev);
-                            vt.computeCurrentVelocity(1000);
-                            vy = vt.getYVelocity();
-                            vt.recycle();
-                            vt = null;
+                        if (sVt[0] != null) {
+                            sVt[0].addMovement(ev);
+                            sVt[0].computeCurrentVelocity(1000);
+                            vy = sVt[0].getYVelocity();
+                            sVt[0].recycle();
+                            sVt[0] = null;
                         }
-                        if (dragging) {
-                            dragging = false;
+                        boolean wasDrag = sDragging[0];
+                        sHasDown[0] = false;
+                        sDragging[0] = false;
+                        if (wasDrag) {
                             if (ev.getActionMasked() == MotionEvent.ACTION_UP
                                     && (curY > Theme.dp(sheetCard.getContext(), 110) || vy > 950f)) {
                                 if (haptics != null) haptics.dismiss(sheetCard);
@@ -121,88 +191,8 @@ final class GestureHelper {
                         return false;
                 }
                 return false;
-            }
-        };
-
-        if (dragHandleHeader != null) {
-            dragHandleHeader.setOnTouchListener(dragTouch);
+            });
         }
-        if (innerScroll != null) {
-            innerScroll.setOnTouchListener(dragTouch);
-        }
-    }
-
-    static void attachSidebarDragClose(final View sidebarPanel,
-                                       final View overlay,
-                                       final int panelWidthPx,
-                                       final Haptics haptics,
-                                       final SidebarDragListener listener) {
-        if (sidebarPanel == null || overlay == null) return;
-        final int slop = ViewConfiguration.get(sidebarPanel.getContext()).getScaledTouchSlop();
-        View.OnTouchListener tl = new View.OnTouchListener() {
-            float downX = 0f;
-            float downY = 0f;
-            boolean dragging = false;
-            VelocityTracker vt;
-
-            @Override
-            public boolean onTouch(View v, MotionEvent ev) {
-                if (overlay.getVisibility() != View.VISIBLE) return false;
-                switch (ev.getActionMasked()) {
-                    case MotionEvent.ACTION_DOWN:
-                        downX = ev.getRawX();
-                        downY = ev.getRawY();
-                        dragging = false;
-                        if (vt != null) vt.recycle();
-                        vt = VelocityTracker.obtain();
-                        vt.addMovement(ev);
-                        return false;
-                    case MotionEvent.ACTION_MOVE:
-                        if (vt != null) vt.addMovement(ev);
-                        float dx = ev.getRawX() - downX;
-                        float dy = ev.getRawY() - downY;
-                        if (!dragging && dx < -slop && Math.abs(dx) > Math.abs(dy) * 1.4f) {
-                            dragging = true;
-                            Spring.cancelAll(sidebarPanel);
-                            v.getParent().requestDisallowInterceptTouchEvent(true);
-                        }
-                        if (dragging) {
-                            float tx = Math.max(-panelWidthPx, Math.min(0f, dx));
-                            sidebarPanel.setTranslationX(tx);
-                            float frac = 1f - Math.abs(tx) / Math.max(1f, panelWidthPx);
-                            if (listener != null) listener.onDragProgress(frac);
-                            return true;
-                        }
-                        return false;
-                    case MotionEvent.ACTION_UP:
-                    case MotionEvent.ACTION_CANCEL:
-                        float vx = 0f;
-                        if (vt != null) {
-                            vt.addMovement(ev);
-                            vt.computeCurrentVelocity(1000);
-                            vx = vt.getXVelocity();
-                            vt.recycle();
-                            vt = null;
-                        }
-                        if (dragging) {
-                            dragging = false;
-                            float curX = sidebarPanel.getTranslationX();
-                            if (ev.getActionMasked() == MotionEvent.ACTION_UP
-                                    && (Math.abs(curX) > panelWidthPx * 0.32f || vx < -800f)) {
-                                if (haptics != null) haptics.dismiss(sidebarPanel);
-                                if (listener != null) listener.onClose();
-                            } else {
-                                Spring.springTranslate(sidebarPanel, 0f, 0f, 820f, 36f);
-                                if (listener != null) listener.onDragProgress(1f);
-                            }
-                            return true;
-                        }
-                        return false;
-                }
-                return false;
-            }
-        };
-        sidebarPanel.setOnTouchListener(tl);
     }
 
     static boolean handleEdgeSwipeBackTouch(MotionEvent ev,
@@ -314,9 +304,9 @@ final class GestureHelper {
 
     static boolean handleChatBodySwipe(MotionEvent ev,
                                          View root,
-                                         float[] state, // [0]=downX, [1]=downY, [2]=armed(0/1)
+                                         float[] state, // [0]=downX, [1]=downY, [2]=0 idle / 1 armed / 2 triggered
                                          Haptics haptics,
-                                         Runnable onSwipeRightChats,
+                                         Runnable onSwipeRightHome,
                                          Runnable onSwipeLeftOverview) {
         if (root == null) return false;
         int slop = ViewConfiguration.get(root.getContext()).getScaledTouchSlop();
@@ -336,6 +326,7 @@ final class GestureHelper {
                 state[2] = eligible ? 1f : 0f;
                 return false;
             case MotionEvent.ACTION_MOVE:
+                if (state[2] > 1.5f) return true;
                 if (state[2] < 0.5f) return false;
                 float dx = ev.getRawX() - state[0];
                 float dy = ev.getRawY() - state[1];
@@ -344,13 +335,13 @@ final class GestureHelper {
                     return false;
                 }
                 if (dx > rightThresh && dx > Math.abs(dy) * 1.85f) {
-                    state[2] = 0f;
+                    state[2] = 2f;
                     if (haptics != null) haptics.tick(root);
-                    if (onSwipeRightChats != null) onSwipeRightChats.run();
+                    if (onSwipeRightHome != null) onSwipeRightHome.run();
                     return true;
                 }
                 if (dx < -leftThresh && Math.abs(dx) > Math.abs(dy) * 1.85f) {
-                    state[2] = 0f;
+                    state[2] = 2f;
                     if (haptics != null) haptics.tick(root);
                     if (onSwipeLeftOverview != null) onSwipeLeftOverview.run();
                     return true;
@@ -358,8 +349,9 @@ final class GestureHelper {
                 return false;
             case MotionEvent.ACTION_UP:
             case MotionEvent.ACTION_CANCEL:
+                boolean wasConsumed = state[2] > 1.5f;
                 state[2] = 0f;
-                return false;
+                return wasConsumed;
         }
         return false;
     }

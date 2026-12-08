@@ -3,10 +3,21 @@ import fs from "node:fs";
 import path from "node:path";
 import os from "node:os";
 import crypto from "node:crypto";
+import zlib from "node:zlib";
 import { execFile } from "node:child_process";
 import { promisify } from "node:util";
 import { fileURLToPath } from "node:url";
+import { antigravityRead, codexRead, createUsageService, readClaudeAccountMeta, readUsageCapture, resolveCodexExecutable } from "./provider-usage.mjs";
+import { aggregateAllProvidersUsage, modelFamilyLabel } from "./usage-aggregator.mjs";
+import { ProviderHistory } from "./provider-history.mjs";
+import { NativeProviderHistory, codexStdio, loadClaudeDiscovery } from "./native-provider-history.mjs";
+import { createProviderModelService, readCodexModels, readLocalClaudeModelCatalogue } from "./provider-models.mjs";
+import { ProviderAnnotations } from "./provider-annotations.mjs";
+import { CodexManager } from "./codex-manager.mjs";
+import { ClaudeManager } from "./claude-manager.mjs";
 import { AcpManager } from "./acp-manager.mjs";
+import { MessageQueueManager } from "./message-queue.mjs";
+import { executeGitAction, inspectGitRepos } from "./git-workspace.mjs";
 
 const execFileAsync = promisify(execFile);
 const acpManager = new AcpManager();
@@ -42,6 +53,8 @@ function lruSet(map, key, val, limit = 64) {
 }
 
 const IMAGE_EXTS = new Set([".png", ".jpg", ".jpeg", ".webp", ".gif", ".bmp"]);
+const VIDEO_EXTS = new Set([".mp4", ".webm", ".mov", ".m4v", ".mkv", ".avi", ".3gp"]);
+const AUDIO_EXTS = new Set([".mp3", ".wav", ".m4a", ".ogg", ".oga", ".aac", ".flac", ".opus"]);
 const PREVIEWABLE_DOC_EXTS = new Set([".md", ".txt", ".pdf", ".html", ".htm", ".json", ".csv", ".svg"]);
 const TEXT_EXTS = new Set([
   ".md", ".txt", ".json", ".js", ".mjs", ".cjs", ".ts", ".tsx", ".jsx",
@@ -59,6 +72,21 @@ const MIME_BY_EXT = {
   ".gif": "image/gif",
   ".bmp": "image/bmp",
   ".svg": "image/svg+xml",
+  ".mp4": "video/mp4",
+  ".m4v": "video/mp4",
+  ".webm": "video/webm",
+  ".mov": "video/quicktime",
+  ".mkv": "video/x-matroska",
+  ".avi": "video/x-msvideo",
+  ".3gp": "video/3gpp",
+  ".mp3": "audio/mpeg",
+  ".wav": "audio/wav",
+  ".m4a": "audio/mp4",
+  ".ogg": "audio/ogg",
+  ".oga": "audio/ogg",
+  ".aac": "audio/aac",
+  ".flac": "audio/flac",
+  ".opus": "audio/opus",
   ".pdf": "application/pdf",
   ".html": "text/html; charset=utf-8",
   ".htm": "text/html; charset=utf-8",
@@ -67,6 +95,62 @@ const MIME_BY_EXT = {
   ".txt": "text/plain; charset=utf-8",
   ".csv": "text/csv; charset=utf-8",
 };
+
+const THUMB_CACHE_DIR = path.join(os.tmpdir(), "antigravity-video-thumbs");
+const thumbInFlight = new Map();
+
+function mediaKindFor(ext, mimeType = "") {
+  const lowExt = String(ext || "").toLowerCase();
+  const lowMime = String(mimeType || "").toLowerCase();
+  if (VIDEO_EXTS.has(lowExt) || lowMime.startsWith("video/")) return "video";
+  if (AUDIO_EXTS.has(lowExt) || lowMime.startsWith("audio/")) return "audio";
+  if (IMAGE_EXTS.has(lowExt) || lowExt === ".svg" || lowMime.startsWith("image/")) return "image";
+  return "";
+}
+
+async function getOrCreateVideoThumb(resolvedPath, st) {
+  const key = crypto.createHash("sha1")
+    .update(`${resolvedPath}|${Math.round(st.mtimeMs)}|${st.size}`)
+    .digest("hex")
+    .slice(0, 24);
+  const target = path.join(THUMB_CACHE_DIR, `${key}.jpg`);
+  try {
+    if (fs.existsSync(target) && fs.statSync(target).size > 0) {
+      return target;
+    }
+  } catch {}
+  if (thumbInFlight.has(key)) {
+    return thumbInFlight.get(key);
+  }
+  const job = (async () => {
+    try {
+      fs.mkdirSync(THUMB_CACHE_DIR, { recursive: true });
+      const runFfmpeg = async (seekSec) => {
+        await execFileAsync(
+          "ffmpeg",
+          ["-y", "-ss", seekSec, "-i", resolvedPath, "-frames:v", "1", "-vf", "scale='min(640,iw)':-2", "-q:v", "5", target],
+          { timeout: 9000, windowsHide: true }
+        );
+      };
+      try {
+        await runFfmpeg("00:00:00.5");
+      } catch {}
+      if (!fs.existsSync(target) || fs.statSync(target).size === 0) {
+        try {
+          await runFfmpeg("00:00:00.0");
+        } catch {}
+      }
+      if (fs.existsSync(target) && fs.statSync(target).size > 0) {
+        return target;
+      }
+    } catch {}
+    return "";
+  })().finally(() => {
+    thumbInFlight.delete(key);
+  });
+  thumbInFlight.set(key, job);
+  return job;
+}
 
 function loadOrCreateConfig() {
   let cfg = null;
@@ -112,6 +196,337 @@ function resolveLsEnv() {
 
 const config = loadOrCreateConfig();
 let lsEnv = resolveLsEnv();
+const providerHistory = new ProviderHistory(config.providerHistory);
+const providerAnnotations = new ProviderAnnotations();
+const nativeHistoryConfig = config.providerHistory?.native || {};
+const nativeSetupErrors = [];
+let nativeCodex, nativeClaude, catalogCodex;
+if (nativeHistoryConfig.codexExecutable) {
+  try {
+    nativeCodex = codexStdio(nativeHistoryConfig.codexExecutable);
+    catalogCodex = () => readCodexModels({ exe: nativeHistoryConfig.codexExecutable });
+  } catch { nativeSetupErrors.push("Codex: native history executable configuration is invalid"); }
+}
+if (nativeHistoryConfig.claudeEnabled === true) {
+  try { nativeClaude = await loadClaudeDiscovery(); }
+  catch { nativeSetupErrors.push("Claude Code: compatible Agent SDK not installed for bridge"); }
+}
+const messageQueue = new MessageQueueManager();
+const queueDrainCooldown = new Map();
+
+const codexManager = new CodexManager({
+  exe: nativeHistoryConfig.codexExecutable || "",
+  annotations: providerAnnotations,
+  onTurnCompleted: (convId) => scheduleQueueDrain(convId, 200),
+});
+const claudeManager = new ClaudeManager({
+  executable: nativeHistoryConfig.claudeEnabled === true ? (nativeHistoryConfig.claudeExecutable || "") : "",
+  annotations: providerAnnotations,
+  onTurnCompleted: (convId) => scheduleQueueDrain(convId, 200),
+});
+
+async function dispatchMessageToConversation(id, {
+  prompt = "",
+  attachments = [],
+  model = "",
+  effort = "",
+  reasoningEffort = "",
+  approvalMode = "",
+  mode = "send",
+} = {}) {
+  const promptText = String(prompt || "").trim();
+  const attachmentPaths = extractAttachmentPaths(attachments);
+  if (!promptText && !attachmentPaths.length) {
+    throw Object.assign(new Error("prompt is required"), { statusCode: 400 });
+  }
+  const resolvedEffort = effort || reasoningEffort || "";
+
+  if (isNativeCodexId(id)) {
+    if (!codexManager.isConfigured()) throw Object.assign(new Error("Codex runtime disabled."), { statusCode: 405 });
+    return codexManager.sendMessage(id, {
+      text: promptText,
+      model,
+      reasoningEffort: resolvedEffort,
+      approvalMode,
+      images: attachmentPaths,
+      mode: mode || "send",
+    });
+  }
+  if (isNativeClaudeId(id)) {
+    if (!claudeManager.isConfigured()) throw Object.assign(new Error("Claude Code runtime disabled."), { statusCode: 405 });
+    return claudeManager.sendMessage(id, {
+      text: promptText,
+      model,
+      reasoningEffort: resolvedEffort,
+      approvalMode,
+      images: attachmentPaths,
+    });
+  }
+  if (id.startsWith("acp:")) {
+    return acpManager.sendPrompt(id, promptText + formatAttachmentsPrompt(attachments), { model });
+  }
+  const fullPrompt = "[MOBILE_USER] " + promptText + formatAttachmentsPrompt(attachments);
+  const result = await runAgentApi(["send-message", id, fullPrompt]);
+  return { ok: true, conversationId: id, result };
+}
+
+async function isConversationReadyForQueue(id) {
+  if (!id || isStaticSnapshotProviderId(id)) return false;
+  const cooldownUntil = queueDrainCooldown.get(id) || 0;
+  if (Date.now() < cooldownUntil) return false;
+
+  if (isNativeCodexId(id)) {
+    if (!codexManager.isConfigured()) return false;
+    const rawId = codexManager.rawByConvId.get(id);
+    const live = rawId ? codexManager.liveByRawId.get(rawId) : null;
+    if (live?.running || (live?.pendingPermissions?.size || 0) > 0) return false;
+    const tr = await codexManager.getTranscriptPayload(id, { limit: 6 }).catch(() => null);
+    if (!tr) return false;
+    return !tr.isWorking
+      && !(tr.pendingPermissions?.length)
+      && tr.derivedState !== "running"
+      && tr.derivedState !== "waiting_permission"
+      && tr.derivedState !== "waiting_question";
+  }
+
+  if (isNativeClaudeId(id)) {
+    if (!claudeManager.isConfigured()) return false;
+    const rawId = claudeManager.rawByConvId.get(id);
+    const live = rawId ? claudeManager.liveByRawId.get(rawId) : null;
+    if (live?.running || (live?.pendingPermissions?.size || 0) > 0) return false;
+    const tr = await claudeManager.getTranscriptPayload(id, { limit: 12 }).catch(() => null);
+    if (!tr) return false;
+    return !tr.isWorking
+      && !(tr.pendingPermissions?.length)
+      && tr.derivedState !== "running"
+      && tr.derivedState !== "waiting_permission"
+      && tr.derivedState !== "waiting_question";
+  }
+
+  if (id.startsWith("acp:")) {
+    const s = acpManager.sessions.get(id);
+    return Boolean(s && !s.running);
+  }
+
+  const convData = await callConversationService("GetConversation", { conversationId: id }).catch(() => null);
+  const conv = convData?.conversation || convData;
+  const runState = conv?.state?.runState || "";
+  if (runState !== "RUN_STATE_IDLE") return false;
+  const quick = parseTranscriptQuick(id, runState);
+  return !quick.isWorking
+    && quick.derivedState !== "running"
+    && quick.derivedState !== "stopping"
+    && quick.derivedState !== "waiting_input";
+}
+
+async function drainConversationQueue(id) {
+  if (!id || messageQueue.isDispatching(id)) return false;
+  const cur = messageQueue.getQueue(id);
+  if (cur.paused || !cur.items.length) return false;
+  if (!(await isConversationReadyForQueue(id))) return false;
+
+  const item = messageQueue.popItem(id);
+  if (!item) return false;
+  messageQueue.markDispatching(id, true);
+  try {
+    queueDrainCooldown.set(id, Date.now() + 3500);
+    await dispatchMessageToConversation(id, {
+      prompt: item.text,
+      attachments: item.attachments,
+      model: item.model,
+      effort: item.effort,
+      approvalMode: item.approvalMode,
+      mode: item.mode || "send",
+    });
+    return true;
+  } catch (err) {
+    if (err?.statusCode !== 404 && err?.statusCode !== 405 && err?.statusCode !== 400) {
+      messageQueue.requeueFront(id, item);
+      messageQueue.setPaused(id, true);
+    }
+    return false;
+  } finally {
+    messageQueue.markDispatching(id, false);
+  }
+}
+
+function scheduleQueueDrain(convId, delayMs = 200) {
+  const timer = setTimeout(() => {
+    drainConversationQueue(convId).catch(() => {});
+  }, delayMs);
+  if (typeof timer.unref === "function") timer.unref();
+}
+
+const queueWatcherTimer = setInterval(() => {
+  const ids = messageQueue.getAllQueuedConvIds();
+  if (!ids.length) return;
+  for (const id of ids) {
+    drainConversationQueue(id).catch(() => {});
+  }
+}, 1500);
+if (typeof queueWatcherTimer.unref === "function") queueWatcherTimer.unref();
+const providerUsage = (codexManager.isConfigured() || claudeManager.isConfigured())
+  ? createUsageService({
+      loaders: {
+        codex: async () => {
+          if (codexManager.isConfigured()) {
+            try { return await codexManager.readRateLimits(); } catch {}
+          }
+          return await codexRead({ exe: nativeHistoryConfig.codexExecutable || resolveCodexExecutable() });
+        },
+        "claude-code": async () => {
+          const mem = claudeManager.getUsageSnapshot();
+          if (mem) return mem;
+          try { return await readUsageCapture("claude-code"); } catch (e) {
+            return {
+              id: "claude-code",
+              status: e?.code === "ENOENT" ? "unavailable" : "offline",
+              observedAt: null,
+              source: null,
+              windows: [],
+            };
+          }
+        },
+        gemini: async () => {
+          const liveLs = await antigravityRead({ resolveEnv: () => (lsEnv.lsAddress && lsEnv.csrfToken ? lsEnv : resolveLsEnv()) });
+          if (liveLs?.windows?.length) return liveLs;
+          try { return await readUsageCapture("gemini"); } catch (e) {
+            return {
+              id: "gemini",
+              status: e?.code === "ENOENT" ? "unsupported" : "offline",
+              observedAt: null,
+              source: null,
+              windows: [],
+            };
+          }
+        },
+      },
+    })
+  : createUsageService();
+const nativeProviderHistory = new NativeProviderHistory({ codex: nativeCodex, claude: nativeClaude });
+const ANTIGRAVITY_CURATED_MODELS = [
+  { id: "gemini-4-neon-high", label: "Gemini 4 Neon (High)", description: "Deep reasoning & complex editing", isDefault: true },
+  { id: "gemini-4-neon-xhigh", label: "Gemini 4 Neon (XHigh)", description: "Maximum frontier reasoning & architecture" },
+  { id: "gemini-4-neon-medium", label: "Gemini 4 Neon (Medium)", description: "Balanced frontier reasoning" },
+  { id: "gemini-4-neon-low", label: "Gemini 4 Neon (Low)", description: "Fast frontier reasoning" },
+  { id: "gemini-4-carbon-high", label: "Gemini 4 Carbon (High)", description: "High-precision synthesis & code audits" },
+  { id: "gemini-4-carbon-medium", label: "Gemini 4 Carbon (Medium)", description: "Balanced synthesis" },
+  { id: "gemini-4-carbon-low", label: "Gemini 4 Carbon (Low)", description: "Quick carbon synthesis" },
+  { id: "gemini-4-hydrogen-xhigh", label: "Gemini 4 Hydrogen (XHigh)", description: "Extended fast iteration & coding" },
+  { id: "gemini-4-hydrogen-high", label: "Gemini 4 Hydrogen (High)", description: "Fast everyday coding" },
+  { id: "gemini-4-hydrogen-medium", label: "Gemini 4 Hydrogen (Medium)", description: "Speedy coding & exploration" },
+  { id: "gemini-4-hydrogen-low", label: "Gemini 4 Hydrogen (Low)", description: "Low-latency hydrogen execution" },
+  { id: "orchestrator", label: "Orchestrator (Auto)", description: "Automatic Desktop planner + fast executor handoff" },
+  { id: "gemini-pro-orchestrator-neon", label: "Orchestrator (Neon)", description: "Orchestrator planning + Gemini 4 Neon execution" },
+  { id: "gemini-pro-orchestrator", label: "Orchestrator (Carbon)", description: "Orchestrator planning + Gemini 4 Carbon execution" },
+  { id: "gemini-pro-orchestrator-argon", label: "Orchestrator (Argon)", description: "Orchestrator planning + 3.1 Argon execution" },
+  { id: "claude-opus-5-5-high", label: "Claude Opus 5.5 (High)", description: "Antigravity hosted Claude Opus 5.5" },
+  { id: "claude-opus-5-5-medium", label: "Claude Opus 5.5 (Medium)", description: "Balanced Claude Opus 5.5" },
+  { id: "claude-opus-5-5-low", label: "Claude Opus 5.5 (Low)", description: "Fast Claude Opus 5.5" },
+  { id: "claude-sonnet-5-5-high", label: "Claude Sonnet 5.5 (High)", description: "Antigravity hosted Claude Sonnet 5.5" },
+  { id: "claude-sonnet-5-5-medium", label: "Claude Sonnet 5.5 (Medium)", description: "Balanced Claude Sonnet 5.5" },
+  { id: "claude-sonnet-5-5-low", label: "Claude Sonnet 5.5 (Low)", description: "Fast Claude Sonnet 5.5" },
+  { id: "pro", label: "Pro (Desktop Tier)", description: "Desktop frontier model tier" },
+  { id: "flash", label: "Flash (Desktop Tier)", description: "Low-latency desktop execution" },
+  { id: "flash_lite", label: "Flash Lite", description: "Ultra-fast lightweight tasks" },
+];
+
+async function fetchLsUserStatus() {
+  if (!lsEnv.lsAddress || !lsEnv.csrfToken) lsEnv = resolveLsEnv();
+  if (!lsEnv.lsAddress || !lsEnv.csrfToken) return null;
+  const addr = lsEnv.lsAddress.replace(/^localhost:/i, "127.0.0.1:");
+  const ac = new AbortController();
+  const timer = setTimeout(() => ac.abort(), 2200);
+  try {
+    const res = await fetch(`http://${addr}/exa.language_server_pb.LanguageServerService/GetUserStatus`, {
+      method: "POST",
+      signal: ac.signal,
+      headers: {
+        "Content-Type": "application/json",
+        "Connect-Protocol-Version": "1",
+        "x-antigravity-csrf-token": lsEnv.csrfToken,
+      },
+      body: "{}",
+    });
+    if (!res.ok) return null;
+    return await res.json();
+  } catch {
+    return null;
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+async function buildGeminiModelCatalog() {
+  const canLaunch = Boolean(lsEnv.lsAddress || acpManager.isInstalled());
+  const [acpRaw, userStatusResp] = await Promise.all([
+    acpManager.isInstalled() ? acpManager.discoverAvailableModels().catch(() => []) : Promise.resolve([]),
+    fetchLsUserStatus().catch(() => null),
+  ]);
+  const byId = new Map();
+
+  for (const c of ANTIGRAVITY_CURATED_MODELS) {
+    byId.set(c.id, {
+      id: c.id,
+      label: c.label,
+      description: c.description || "",
+      isDefault: Boolean(c.isDefault),
+      efforts: [],
+      defaultEffort: null,
+    });
+  }
+  for (const m of Array.isArray(acpRaw) ? acpRaw : []) {
+    const id = String(m?.modelId || "").trim();
+    if (!id) continue;
+    const prev = byId.get(id);
+    byId.set(id, {
+      id,
+      label: String(m?.name || prev?.label || id).trim(),
+      description: prev?.description || "Available in Antigravity ACP",
+      isDefault: Boolean(prev?.isDefault),
+      efforts: [],
+      defaultEffort: null,
+    });
+  }
+  const lsCfg = userStatusResp?.userStatus?.cascadeModelConfigData;
+  const defPlaceholder = lsCfg?.defaultOverrideModelConfig?.modelOrAlias?.model || "";
+  if (lsCfg && Array.isArray(lsCfg.clientModelConfigs)) {
+    const defaultCfg = lsCfg.clientModelConfigs.find((x) => x?.modelOrAlias?.model === defPlaceholder);
+    const defaultLabel = String(defaultCfg?.label || "").trim().toLowerCase();
+    if (defaultLabel) {
+      for (const entry of byId.values()) {
+        entry.isDefault = entry.label.toLowerCase() === defaultLabel;
+      }
+    }
+  }
+
+  const models = Array.from(byId.values());
+  const revision = crypto.createHash("sha256").update(JSON.stringify(models)).digest("hex").slice(0, 24);
+  return {
+    id: "gemini",
+    status: canLaunch ? "ok" : "unavailable",
+    source: acpRaw.length ? "antigravity-acp+desktop" : "antigravity-desktop",
+    reason: canLaunch ? "ready" : "antigravity-offline",
+    launchEnabled: canLaunch,
+    selectionMode: canLaunch ? "live_launch" : "none",
+    revision,
+    models,
+  };
+}
+
+const providerModels = createProviderModelService({
+  codex: catalogCodex || readCodexModels,
+  ...(nativeHistoryConfig.claudeExecutable
+    ? { claude: () => claudeManager.readModelCatalog(__dirname) }
+    : {}),
+  gemini: buildGeminiModelCatalog,
+  launchEnabled: {
+    codex: codexManager.isConfigured(),
+    "claude-code": claudeManager.isConfigured(),
+    gemini: Boolean(lsEnv.lsAddress || acpManager.isInstalled()),
+    antigravity: acpManager.isInstalled(),
+  },
+});
 
 async function callConversationService(method, body = {}) {
   if (!lsEnv.lsAddress || !lsEnv.csrfToken) {
@@ -182,7 +597,7 @@ function resolveModelParam(rawModel) {
   if (!m) return "pro";
   if (m === "flash_lite" || m === "flash-lite") return "flash_lite";
   if (m === "flash" || m.includes("hydrogen")) return "flash";
-  if (m === "pro" || m === "orchestrator" || m.includes("neon") || m.includes("carbon") || m.includes("claude")) {
+  if (m === "pro" || m === "orchestrator" || m.includes("orchestrator") || m.includes("neon") || m.includes("carbon") || m.includes("argon") || m.includes("claude")) {
     return "pro";
   }
   return rawModel;
@@ -190,24 +605,16 @@ function resolveModelParam(rawModel) {
 
 function inferContextLimit(model) {
   const m = String(model || "").toLowerCase();
-  if (m.includes("argon") || m.includes("3.8") || m.includes("3.7") || m.includes("3.6") || m.includes("3.1")) {
+  if (m.includes("[1m]") || m.includes("1m") || m.includes("argon") || m.includes("3.8") || m.includes("3.7") || m.includes("3.6") || m.includes("3.1")) {
     return 1048576;
   }
+  if (m.includes("5.3") || m.includes("5.4")) return 272000;
+  if (m.includes("codex") || m.includes("gpt-5")) return 258400;
+  if (m.includes("claude") || m.includes("opus") || m.includes("sonnet") || m.includes("haiku") || m.includes("fable")) return 200000;
   return 524288;
 }
 
-function modelFamilyLabel(model) {
-  const m = String(model || "").toLowerCase();
-  if (!m) return "Gemini 4 Neon";
-  if (m.includes("neon")) return "Gemini 4 Neon";
-  if (m.includes("carbon")) return "Gemini 4 Carbon";
-  if (m.includes("hydrogen")) return "Gemini 4 Hydrogen";
-  if (m.includes("argon")) return "Gemini 4 Argon";
-  if (m.includes("claude") || m.includes("opus") || m.includes("sonnet")) return "Claude";
-  if (m.includes("3.8") || m.includes("3.7") || m.includes("3.6") || m.includes("flash")) return "Gemini Flash";
-  if (m.includes("3.1") || m.includes("pro")) return "Gemini Pro";
-  return model;
-}
+// modelFamilyLabel is imported from ./usage-aggregator.mjs
 
 async function createConversationWithFallback(payload) {
   try {
@@ -315,18 +722,26 @@ function buildWriteDiff(content) {
 function makeMediaEntry(convId, filePath, mimeType, caption = "") {
   const norm = path.normalize(filePath);
   const ext = path.extname(norm).toLowerCase();
-  const mime = mimeType || MIME_BY_EXT[ext] || "image/png";
+  const mediaKind = mediaKindFor(ext, mimeType) || "image";
+  const defaultMime = mediaKind === "video" ? "video/mp4" : (mediaKind === "audio" ? "audio/mpeg" : "image/png");
+  const mime = mimeType || MIME_BY_EXT[ext] || defaultMime;
   let sizeBytes = 0;
   try {
     if (fs.existsSync(norm)) sizeBytes = fs.statSync(norm).size;
   } catch {}
+  const urlPath = `/api/conversations/${encodeURIComponent(convId)}/file?path=${encodeURIComponent(norm)}&raw=1`;
+  const thumbUrlPath = mediaKind === "video"
+    ? `/api/conversations/${encodeURIComponent(convId)}/file?path=${encodeURIComponent(norm)}&thumb=1`
+    : (mediaKind === "image" ? urlPath : "");
   return {
     name: path.basename(norm),
     path: norm,
     mimeType: mime,
+    mediaKind,
     sizeBytes,
     caption,
-    urlPath: `/api/conversations/${encodeURIComponent(convId)}/file?path=${encodeURIComponent(norm)}&raw=1`,
+    urlPath,
+    thumbUrlPath,
   };
 }
 
@@ -450,8 +865,9 @@ function classifyToolCall(convId, name, rawArgs, resRow, convStopped) {
     label = "Read";
     const s = args.StartLine ? `#L${args.StartLine}${args.EndLine ? `-${args.EndLine}` : ""}` : "";
     summary = (baseName || pathStr || "file") + (s ? " " + s : "");
-    // If reading an image directly and resRow didn't attach media, still make it previewable
-    if (!media.length && pathStr && IMAGE_EXTS.has(path.extname(pathStr).toLowerCase()) && fs.existsSync(pathStr)) {
+    // If reading an image, video, or audio directly and resRow didn't attach media, still make it previewable
+    const readExt = pathStr ? path.extname(pathStr).toLowerCase() : "";
+    if (!media.length && pathStr && (IMAGE_EXTS.has(readExt) || VIDEO_EXTS.has(readExt) || AUDIO_EXTS.has(readExt)) && fs.existsSync(pathStr)) {
       media.push(makeMediaEntry(convId, pathStr, "", baseName));
     }
   } else if (name === "search_web") {
@@ -608,6 +1024,12 @@ function friendlyArtifactMeta(fileName, fullPath, relPath) {
   } else if (IMAGE_EXTS.has(ext) || ext === ".svg") {
     kind = "image";
     title = fileName;
+  } else if (VIDEO_EXTS.has(ext)) {
+    kind = "video";
+    title = fileName;
+  } else if (AUDIO_EXTS.has(ext)) {
+    kind = "audio";
+    title = fileName;
   } else if (ext === ".pdf") {
     kind = "pdf";
     title = fileName;
@@ -662,7 +1084,7 @@ function listArtifactFiles(convId) {
     const base = path.basename(fullPath);
     if (BLOCKED_BASENAMES.has(base.toLowerCase())) return;
     const ext = path.extname(base).toLowerCase();
-    const isAllowed = IMAGE_EXTS.has(ext) || PREVIEWABLE_DOC_EXTS.has(ext) || TEXT_EXTS.has(ext);
+    const isAllowed = IMAGE_EXTS.has(ext) || VIDEO_EXTS.has(ext) || AUDIO_EXTS.has(ext) || PREVIEWABLE_DOC_EXTS.has(ext) || TEXT_EXTS.has(ext);
     if (!isAllowed) return;
     const norm = path.normalize(fullPath);
     if (seen.has(norm)) return;
@@ -671,6 +1093,10 @@ function listArtifactFiles(convId) {
       const st = fs.statSync(norm);
       if (!st.isFile()) return;
       const meta = friendlyArtifactMeta(base, norm, relName);
+      const urlPath = `/api/conversations/${encodeURIComponent(convId)}/file?path=${encodeURIComponent(norm)}&raw=1`;
+      const thumbUrlPath = meta.kind === "video"
+        ? `/api/conversations/${encodeURIComponent(convId)}/file?path=${encodeURIComponent(norm)}&thumb=1`
+        : (meta.kind === "image" ? urlPath : "");
       out.push({
         name: relName,
         fileName: base,
@@ -682,7 +1108,8 @@ function listArtifactFiles(convId) {
         summary: meta.summary,
         sizeBytes: st.size,
         updatedMs: Math.round(st.mtimeMs),
-        urlPath: `/api/conversations/${encodeURIComponent(convId)}/file?path=${encodeURIComponent(norm)}&raw=1`,
+        urlPath,
+        thumbUrlPath,
       });
     } catch {}
   };
@@ -734,6 +1161,23 @@ function collectMarkdownMediaAndLinks(convId, text, mediaMap, linksMap) {
       if (!mediaMap.has(entry.path)) mediaMap.set(entry.path, entry);
     }
   }
+  const localMediaLinkRx = /(?<!!)\[([^\]]*)\]\(([^)]+)\)/g;
+  while ((m = localMediaLinkRx.exec(text)) !== null) {
+    const caption = (m[1] || "").trim();
+    const rawTarget = (m[2] || "").trim();
+    if (/^https?:\/\//i.test(rawTarget) || rawTarget.startsWith("#")) continue;
+    const localPath = fileUriToLocalPath(rawTarget);
+    const candidate = fs.existsSync(localPath)
+      ? localPath
+      : path.join(BRAIN_ROOT, convId, localPath);
+    if (fs.existsSync(candidate) && fs.statSync(candidate).isFile()) {
+      const ext = path.extname(candidate).toLowerCase();
+      if (IMAGE_EXTS.has(ext) || VIDEO_EXTS.has(ext) || AUDIO_EXTS.has(ext)) {
+        const entry = makeMediaEntry(convId, candidate, "", caption);
+        if (!mediaMap.has(entry.path)) mediaMap.set(entry.path, entry);
+      }
+    }
+  }
   const linkRx = /(?<!!)\[([^\]]+)\]\((https?:\/\/[^\s)]+)\)/g;
   while ((m = linkRx.exec(text)) !== null) {
     const url = m[2].trim();
@@ -769,8 +1213,9 @@ function deriveStatusMetadata(runState, flags) {
   if (rs === "RUN_STATE_RUNNING") {
     return {
       derivedState: "running",
-      statusLabel: "Running",
-      statusDetail: flags.currentFocus || flags.lastToolDetail || (flags.lastTool ? `Running ${humanizeToolName(flags.lastTool)}` : "Agent active"),
+      statusLabel: "Working",
+      isWorking: true,
+      statusDetail: flags.currentFocus || flags.lastToolDetail || (flags.lastTool ? `Running ${humanizeToolName(flags.lastTool)}` : "Agent working"),
     };
   }
   if (flags.stoppedMidTurn) {
@@ -797,6 +1242,7 @@ function deriveStatusMetadata(runState, flags) {
   return {
     derivedState: "idle",
     statusLabel: "Idle",
+    isWorking: false,
     statusDetail: "",
   };
 }
@@ -830,7 +1276,7 @@ function parseTranscriptQuick(convId, runState = "RUN_STATE_IDLE") {
     stepCount: 0,
     activeSteps: [],
     artifactCount: artifacts.length,
-    mediaCount: artifacts.filter((a) => a.kind === "image").length,
+    mediaCount: artifacts.filter((a) => a.kind === "image" || a.kind === "video" || a.kind === "audio").length,
     lastReplySnippet: "",
     totalTokens: 0,
     contextUsedTokens: 0,
@@ -839,6 +1285,7 @@ function parseTranscriptQuick(convId, runState = "RUN_STATE_IDLE") {
     activeModel: "",
     derivedState: "idle",
     statusLabel: "Idle",
+    isWorking: false,
     statusDetail: "",
   };
   if (!fs.existsSync(logPath)) {
@@ -906,8 +1353,14 @@ function parseTranscriptQuick(convId, runState = "RUN_STATE_IDLE") {
           result.totalTokens += inTok + outTok;
         }
         if (row.model) {
-          result.activeModel = row.model;
-          result.contextLimitTokens = inferContextLimit(row.model);
+          const isTieredTrace = /-tiered-/i.test(String(row.model));
+          if (!isTieredTrace) {
+            result.activeModel = row.model;
+            result.contextLimitTokens = inferContextLimit(row.model);
+          } else if (!result.activeModel) {
+            result.activeModel = "orchestrator";
+            result.contextLimitTokens = inferContextLimit("orchestrator");
+          }
         }
         let hasRealTool = false;
         if (Array.isArray(row.tool_calls)) {
@@ -1081,7 +1534,7 @@ function parseTranscriptFull(convId, afterStep = -1, runState = "RUN_STATE_IDLE"
 
   for (const a of artifacts) {
     referencedPaths.add(path.normalize(a.path));
-    if (a.kind === "image") {
+    if (a.kind === "image" || a.kind === "video" || a.kind === "audio") {
       mediaMap.set(path.normalize(a.path), makeMediaEntry(convId, a.path, a.mimeType, a.title));
     }
   }
@@ -1307,8 +1760,13 @@ function parseTranscriptFull(convId, afterStep = -1, runState = "RUN_STATE_IDLE"
       if (!pending.startMs && tsMs) pending.startMs = tsMs;
       if (tsMs) pending.endMs = tsMs;
       if (merged.model) {
-        pending.model = merged.model;
-        activeModel = merged.model;
+        const isTieredTrace = /-tiered-/i.test(String(merged.model));
+        pending.model = isTieredTrace ? (activeModel || "orchestrator") : merged.model;
+        if (!isTieredTrace) {
+          activeModel = merged.model;
+        } else if (!activeModel) {
+          activeModel = "orchestrator";
+        }
       }
       if (merged.created_at) pending.timestamp = merged.created_at;
       pending.stepIndex = stepIdx;
@@ -1558,7 +2016,7 @@ function parseTranscriptFull(convId, afterStep = -1, runState = "RUN_STATE_IDLE"
     totalSteps: rows.length,
   };
   if (afterStep === -1) {
-    lruSet(transcriptCache, convId, { sig: cacheSig, payload }, 32);
+    lruSet(transcriptCache, convId, { sig: cacheSig, payload }, 64);
     return { ...payload };
   }
   return payload;
@@ -1594,7 +2052,63 @@ function inferWorkspaceRoots(convId, referencedPaths) {
   return Array.from(roots);
 }
 
-function isPathAllowedForConv(convId, targetPath, allowedConvPaths = []) {
+function safeConvDirName(convId) {
+  return String(convId || "_mobile_uploads").replace(/[^a-zA-Z0-9._-]/g, "_");
+}
+
+function isStaticSnapshotProviderId(id) {
+  return id.startsWith("provider:") && !id.startsWith("provider:native:");
+}
+
+function isNativeCodexId(id) {
+  return id.startsWith("provider:native:codex:");
+}
+
+function isNativeClaudeId(id) {
+  return id.startsWith("provider:native:claude:");
+}
+
+async function getConvWorkspaceInfo(convId) {
+  if (isNativeCodexId(convId) && codexManager.isConfigured()) {
+    const cwd = await codexManager.getWorkspaceRoot(convId).catch(() => "");
+    let refs = [];
+    try {
+      const tr = await codexManager.getTranscriptPayload(convId, { limit: 15 });
+      refs = tr.referencedPaths || [];
+    } catch {}
+    const roots = cwd && fs.existsSync(cwd) ? [cwd] : [];
+    for (const r of inferWorkspaceRoots(convId, refs)) {
+      if (!roots.includes(r)) roots.push(r);
+    }
+    return { roots, referencedPaths: refs, artifacts: [] };
+  }
+  if (isNativeClaudeId(convId) && claudeManager.isConfigured()) {
+    const cwd = await claudeManager.getWorkspaceRoot(convId).catch(() => "");
+    let refs = [];
+    try {
+      const tr = await claudeManager.getTranscriptPayload(convId, { limit: 40 });
+      refs = tr.referencedPaths || [];
+    } catch {}
+    const roots = cwd && fs.existsSync(cwd) ? [cwd] : [];
+    for (const r of inferWorkspaceRoots(convId, refs)) {
+      if (!roots.includes(r)) roots.push(r);
+    }
+    return { roots, referencedPaths: refs, artifacts: [] };
+  }
+  if (convId.startsWith("acp:")) {
+    const sess = acpManager.sessions.get(convId);
+    const roots = sess?.cwd && fs.existsSync(sess.cwd) ? [sess.cwd] : [];
+    return { roots, referencedPaths: [], artifacts: [] };
+  }
+  const parsed = parseTranscriptFull(convId, -1, "RUN_STATE_IDLE");
+  return {
+    roots: inferWorkspaceRoots(convId, parsed.referencedPaths),
+    referencedPaths: parsed.referencedPaths || [],
+    artifacts: parsed.artifacts || [],
+  };
+}
+
+function isPathAllowedForConv(convId, targetPath, allowedConvPaths = [], explicitRoots = []) {
   const norm = path.resolve(targetPath);
   const low = norm.toLowerCase();
   const base = path.basename(low);
@@ -1603,7 +2117,7 @@ function isPathAllowedForConv(convId, targetPath, allowedConvPaths = []) {
     return false;
   }
 
-  const convRoot = path.resolve(path.join(BRAIN_ROOT, convId));
+  const convRoot = path.resolve(path.join(BRAIN_ROOT, safeConvDirName(convId)));
   const uploadRoot = path.resolve(path.join(BRAIN_ROOT, "_mobile_uploads"));
   if (norm === convRoot || norm.startsWith(convRoot + path.sep)) return true;
   if (norm === uploadRoot || norm.startsWith(uploadRoot + path.sep)) return true;
@@ -1612,7 +2126,7 @@ function isPathAllowedForConv(convId, targetPath, allowedConvPaths = []) {
     if (path.resolve(rp) === norm) return true;
   }
 
-  const workspaces = inferWorkspaceRoots(convId, allowedConvPaths);
+  const workspaces = explicitRoots.length ? explicitRoots : inferWorkspaceRoots(convId, allowedConvPaths);
   for (const ws of workspaces) {
     const wsRes = path.resolve(ws);
     if (norm === wsRes || norm.startsWith(wsRes + path.sep)) return true;
@@ -1620,14 +2134,13 @@ function isPathAllowedForConv(convId, targetPath, allowedConvPaths = []) {
   return false;
 }
 
-function listWorkspaceFiles(convId, query = "") {
-  const parsed = parseTranscriptFull(convId, -1, "RUN_STATE_IDLE");
-  const workspaces = inferWorkspaceRoots(convId, parsed.referencedPaths);
+async function listWorkspaceFiles(convId, query = "") {
+  const { roots: workspaces, artifacts } = await getConvWorkspaceInfo(convId);
   const out = [];
   const seen = new Set();
   const q = query.trim().toLowerCase();
 
-  for (const a of parsed.artifacts) {
+  for (const a of artifacts) {
     if (q && !a.name.toLowerCase().includes(q) && !a.title.toLowerCase().includes(q)) continue;
     seen.add(path.resolve(a.path));
     out.push({
@@ -1654,18 +2167,19 @@ function listWorkspaceFiles(convId, query = "") {
         const full = path.resolve(path.join(curDir, e.name));
         if (seen.has(full)) continue;
         const ext = path.extname(e.name).toLowerCase();
-        if (!IMAGE_EXTS.has(ext) && !PREVIEWABLE_DOC_EXTS.has(ext) && !TEXT_EXTS.has(ext)) continue;
+        if (!IMAGE_EXTS.has(ext) && !VIDEO_EXTS.has(ext) && !AUDIO_EXTS.has(ext) && !PREVIEWABLE_DOC_EXTS.has(ext) && !TEXT_EXTS.has(ext)) continue;
         const rel = path.relative(rootDir, full).replace(/\\/g, "/");
         if (q && !rel.toLowerCase().includes(q) && !e.name.toLowerCase().includes(q)) continue;
         seen.add(full);
         try {
           const st = fs.statSync(full);
+          const fKind = IMAGE_EXTS.has(ext) ? "image" : (VIDEO_EXTS.has(ext) ? "video" : (AUDIO_EXTS.has(ext) ? "audio" : (ext === ".pdf" ? "pdf" : "file")));
           out.push({
             name: e.name,
             relPath: rel,
             path: full,
             root: rootName,
-            kind: IMAGE_EXTS.has(ext) ? "image" : (ext === ".pdf" ? "pdf" : "file"),
+            kind: fKind,
             sizeBytes: st.size,
           });
         } catch {}
@@ -1680,185 +2194,98 @@ function listWorkspaceFiles(convId, query = "") {
 }
 
 async function inspectGitWorkspace(convId) {
-  const parsed = parseTranscriptFull(convId, -1, "RUN_STATE_IDLE");
-  const workspaces = inferWorkspaceRoots(convId, parsed.referencedPaths);
-  const results = [];
-
-  for (const ws of workspaces) {
-    if (!fs.existsSync(path.join(ws, ".git"))) continue;
-    try {
-      const { stdout: statusOut } = await execFileAsync("git", ["-C", ws, "status", "--short"], { timeout: 5000 });
-      const { stdout: branchOut } = await execFileAsync("git", ["-C", ws, "rev-parse", "--abbrev-ref", "HEAD"], { timeout: 5000 });
-      const { stdout: diffStat } = await execFileAsync("git", ["-C", ws, "diff", "--numstat"], { timeout: 5000 });
-      const files = [];
-      const statMap = new Map();
-      for (const l of String(diffStat || "").split(/\r?\n/)) {
-        const parts = l.split("\t");
-        if (parts.length >= 3) {
-          statMap.set(parts[2].trim(), {
-            added: Number(parts[0]) || 0,
-            removed: Number(parts[1]) || 0,
-          });
-        }
-      }
-      for (const l of String(statusOut || "").split(/\r?\n/)) {
-        if (!l.trim()) continue;
-        const code = l.slice(0, 2).trim();
-        const fileRel = l.slice(3).trim();
-        const full = path.join(ws, fileRel);
-        let diff = "";
-        try {
-          const { stdout: fdiff } = await execFileAsync("git", ["-C", ws, "diff", "--", fileRel], { timeout: 5000 });
-          diff = String(fdiff || "").slice(0, 5000);
-        } catch {}
-        const st = statMap.get(fileRel) || { added: 0, removed: 0 };
-        files.push({
-          status: code || "M",
-          name: path.basename(fileRel),
-          path: full,
-          relPath: fileRel,
-          added: st.added,
-          removed: st.removed,
-          diff,
-        });
-      }
-      results.push({
-        workspace: ws,
-        workspaceName: path.basename(ws),
-        branch: String(branchOut || "").trim(),
-        files,
-      });
-    } catch {}
-  }
-  return results;
+  const { roots: workspaces } = await getConvWorkspaceInfo(convId);
+  return inspectGitRepos(workspaces);
 }
 
 const usageCache = new Map();
-function computeUsageSummary(conversations = []) {
+let cachedClaudeMeta = { ts: 0, plan: "", tier: "" };
+async function getClaudePlanCached() {
   const now = Date.now();
-  if (usageMemo.data && now - usageMemo.ts < 4000) {
-    return usageMemo.data;
-  }
-  const cutoff5h = now - 5 * 3600 * 1000;
-  const cutoff7d = now - 7 * 24 * 3600 * 1000;
+  if (now - cachedClaudeMeta.ts < 60_000) return cachedClaudeMeta;
+  const meta = await readClaudeAccountMeta().catch(() => ({ plan: "", tier: "" }));
+  cachedClaudeMeta = { ts: now, ...meta };
+  return cachedClaudeMeta;
+}
 
-  const emptyBucket = () => ({
-    inputTokens: 0,
-    outputTokens: 0,
-    cacheReadTokens: 0,
-    totalTokens: 0,
-    turns: 0,
-    responses: 0,
-    byModel: {},
-  });
-
-  const w5h = emptyBucket();
-  const w7d = emptyBucket();
-  const allTime = emptyBucket();
-
-  const addToBucket = (b, modelFam, inTok, outTok, cacheTok, isTurn) => {
-    b.inputTokens += inTok;
-    b.outputTokens += outTok;
-    b.cacheReadTokens += cacheTok;
-    b.totalTokens += inTok + outTok;
-    b.responses += 1;
-    if (isTurn) b.turns += 1;
-    const prev = b.byModel[modelFam] || { model: modelFam, inputTokens: 0, outputTokens: 0, cacheReadTokens: 0, totalTokens: 0, responses: 0 };
-    prev.inputTokens += inTok;
-    prev.outputTokens += outTok;
-    prev.cacheReadTokens += cacheTok;
-    prev.totalTokens += inTok + outTok;
-    prev.responses += 1;
-    b.byModel[modelFam] = prev;
-  };
-
-  let scannedConvs = 0;
-  try {
-    const dirs = fs.readdirSync(BRAIN_ROOT, { withFileTypes: true });
-    for (const d of dirs) {
-      if (!d.isDirectory() || d.name.startsWith("_")) continue;
-      const logPath = path.join(BRAIN_ROOT, d.name, ".system_generated", "logs", "transcript.jsonl");
-      if (!fs.existsSync(logPath)) continue;
-      let st;
-      try { st = fs.statSync(logPath); } catch { continue; }
-      scannedConvs++;
-
-      let events = null;
-      const cached = usageCache.get(logPath);
-      if (cached && cached.mtimeMs === st.mtimeMs && cached.size === st.size) {
-        events = cached.events;
-      } else {
-        events = [];
-        try {
-          const raw = fs.readFileSync(logPath, "utf8");
-          for (const line of raw.split(/\r?\n/)) {
-            if (!line) continue;
-            try {
-              const row = JSON.parse(line);
-              if (row.type === "USER_INPUT") {
-                events.push({ ts: Date.parse(row.created_at || "") || st.mtimeMs, user: true });
-              } else if (row.type === "PLANNER_RESPONSE") {
-                const inTok = Number(row.input_tokens || 0);
-                const outTok = Number(row.output_tokens || 0);
-                const cacheTok = Number(row.cache_read_tokens || 0);
-                if (inTok + outTok + cacheTok > 0) {
-                  events.push({
-                    ts: Date.parse(row.created_at || "") || st.mtimeMs,
-                    model: modelFamilyLabel(row.model || ""),
-                    inTok,
-                    outTok,
-                    cacheTok,
-                  });
-                }
-              }
-            } catch {}
+async function buildEnrichedProviderUsage() {
+  const [snap, claudeMeta] = await Promise.all([
+    providerUsage(),
+    getClaudePlanCached(),
+  ]);
+  const providers = [];
+  for (const row of Array.isArray(snap?.providers) ? snap.providers : []) {
+    let p = row;
+    if (row.id === "claude-code") {
+      const liveMem = claudeManager.getUsageSnapshot();
+      const liveMs = liveMem?.observedAt ? Date.parse(liveMem.observedAt) : 0;
+      const rowMs = row.observedAt ? Date.parse(row.observedAt) : 0;
+      if (liveMem?.windows?.length && liveMs > rowMs) {
+        p = liveMem;
+      } else if (row.status === "unavailable" || !row.windows?.length) {
+        const disk = liveMem || await readUsageCapture("claude-code").catch(() => null);
+        if (disk?.windows?.length && disk.observedAt) {
+          const validWindows = disk.windows.filter((w) => !w.resetAt || Date.parse(w.resetAt) > Date.now());
+          if (validWindows.length) {
+            const ageMs = Date.now() - Date.parse(disk.observedAt);
+            const status = ageMs > 120_000 ? "stale" : (validWindows.length < disk.windows.length ? "partial" : disk.status);
+            p = { ...disk, status, windows: validWindows };
           }
-          usageCache.set(logPath, { mtimeMs: st.mtimeMs, size: st.size, events });
-        } catch {}
-      }
-
-      for (const ev of events) {
-        if (ev.user) {
-          allTime.turns += 1;
-          if (ev.ts >= cutoff7d) w7d.turns += 1;
-          if (ev.ts >= cutoff5h) w5h.turns += 1;
-        } else {
-          addToBucket(allTime, ev.model, ev.inTok, ev.outTok, ev.cacheTok, false);
-          if (ev.ts >= cutoff7d) addToBucket(w7d, ev.model, ev.inTok, ev.outTok, ev.cacheTok, false);
-          if (ev.ts >= cutoff5h) addToBucket(w5h, ev.model, ev.inTok, ev.outTok, ev.cacheTok, false);
         }
       }
+      p = {
+        ...p,
+        plan: claudeMeta.plan || "Claude Code",
+        note: p.windows?.length
+          ? (p.status === "stale" ? "Last captured SDK quota windows (tap Refresh to probe live)." : "Live Claude Agent SDK quota windows.")
+          : (claudeManager.isConfigured() ? "Tap Refresh or send a Claude message to capture live 5h & 7d limits." : "Claude CLI unavailable on bridge."),
+      };
+    } else if (row.id === "codex") {
+      p = {
+        ...p,
+        plan: "ChatGPT / Codex",
+        note: p.windows?.length ? "Live Codex app-server rate limits." : "",
+      };
+    } else if (row.id === "gemini") {
+      p = {
+        ...p,
+        plan: p.plan || "Antigravity Pro",
+        note: p.note || (p.windows?.length
+          ? "Live Antigravity model pools."
+          : "Antigravity LS offline; 5h & 7d token load is tracked below."),
+      };
     }
-  } catch {}
+    providers.push(p);
+  }
+  return { version: 1, providers };
+}
 
+function computeUsageSummary(conversations = [], claudePlan = "") {
+  const now = Date.now();
   const cliEvents = acpManager.getCliUsageEvents();
-  for (const ev of cliEvents) {
-    const model = modelFamilyLabel(ev.model || "agy-cli");
-    const inTok = Number(ev.inputTokens || 0);
-    const outTok = Number(ev.outputTokens || 0);
-    const cacheTok = Number(ev.cacheReadTokens || 0);
-    addToBucket(allTime, model, inTok, outTok, cacheTok, true);
-    if (ev.ts >= cutoff7d) addToBucket(w7d, model, inTok, outTok, cacheTok, true);
-    if (ev.ts >= cutoff5h) addToBucket(w5h, model, inTok, outTok, cacheTok, true);
+  const codexRunning = Array.from(codexManager.liveByRawId.values()).filter((s) => s.running).length;
+  const claudeRunning = Array.from(claudeManager.liveByRawId.values()).filter((s) => s.running).length;
+  const geminiRunning = conversations.filter((c) => c.state && c.state.runState === "RUN_STATE_RUNNING").length
+    + acpManager.getStatusSummary().acpActiveCount;
+
+  const sig = `${cliEvents.length}:${geminiRunning}:${codexRunning}:${claudeRunning}:${claudePlan}`;
+  if (usageMemo.data && usageMemo.sig === sig && now - usageMemo.ts < 4000) {
+    return usageMemo.data;
   }
 
-  const finalizeBucket = (b) => ({
-    ...b,
-    byModel: Object.values(b.byModel).sort((a, x) => x.totalTokens - a.totalTokens),
+  const out = aggregateAllProvidersUsage({
+    brainRoot: BRAIN_ROOT,
+    codexSessionsRoot: path.join(HOME_DIR, ".codex", "sessions"),
+    claudeProjectsRoot: path.join(HOME_DIR, ".claude", "projects"),
+    cliEvents,
+    geminiRunning,
+    codexRunning,
+    claudeRunning,
+    claudePlan,
+    usageCache,
+    now,
   });
-
-  const runningCount = conversations.filter((c) => c.state && c.state.runState === "RUN_STATE_RUNNING").length
-    + acpManager.getStatusSummary().acpActiveCount;
-  const out = {
-    generatedAt: new Date(now).toISOString(),
-    conversationCount: scannedConvs,
-    runningCount,
-    quotaNote: "Local transcript + CLI token logs (Google consumer OAuth quota % is viewable via /usage in Antigravity).",
-    window5h: finalizeBucket(w5h),
-    window7d: finalizeBucket(w7d),
-    allTime: finalizeBucket(allTime),
-  };
-  usageMemo = { ts: now, sig: `${scannedConvs}:${cliEvents.length}`, data: out };
+  usageMemo = { ts: now, sig, data: out };
   return out;
 }
 
@@ -1917,17 +2344,37 @@ function searchConversationsFullText(conversations, query) {
   return hits;
 }
 
-function sendJson(res, status, data) {
+function sendJson(res, status, data, req = null, extraHeaders = {}) {
   const payload = JSON.stringify(data);
-  res.writeHead(status, {
+  const rawBuf = Buffer.from(payload, "utf8");
+  const acceptEnc = String((req && req.headers && req.headers["accept-encoding"]) || "").toLowerCase();
+  const headers = {
     "Content-Type": "application/json; charset=utf-8",
-    "Content-Length": Buffer.byteLength(payload),
     "Cache-Control": "no-store",
-  });
-  res.end(payload);
+    "Vary": "Accept-Encoding",
+    ...extraHeaders,
+  };
+  if (rawBuf.length >= 1024 && acceptEnc.includes("gzip")) {
+    const gz = zlib.gzipSync(rawBuf, { level: 5 });
+    headers["Content-Encoding"] = "gzip";
+    headers["Content-Length"] = gz.length;
+    res.writeHead(status, headers);
+    return res.end(gz);
+  }
+  headers["Content-Length"] = rawBuf.length;
+  res.writeHead(status, headers);
+  return res.end(rawBuf);
 }
 
-function readJsonBody(req, maxBytes = 16 * 1024 * 1024) {
+function sendNotModified(res, etag) {
+  res.writeHead(304, {
+    "ETag": etag,
+    "Cache-Control": "no-store",
+  });
+  return res.end();
+}
+
+function readJsonBody(req, maxBytes = 36 * 1024 * 1024) {
   return new Promise((resolve, reject) => {
     const chunks = [];
     let size = 0;
@@ -1964,9 +2411,9 @@ function handleUpload(convId, body) {
   const b64 = String(body.base64Data || "").replace(/^data:[^;]+;base64,/, "");
   if (!b64) throw new Error("base64Data is required");
   const buf = Buffer.from(b64, "base64");
-  if (buf.length > 12 * 1024 * 1024) throw new Error("File too large (max 12 MB)");
+  if (buf.length > 24 * 1024 * 1024) throw new Error("File too large (max 24 MB)");
   const dir = convId
-    ? path.join(BRAIN_ROOT, convId, "scratch", "uploads")
+    ? path.join(BRAIN_ROOT, safeConvDirName(convId), "scratch", "uploads")
     : path.join(BRAIN_ROOT, "_mobile_uploads");
   fs.mkdirSync(dir, { recursive: true });
   const finalName = `${Date.now()}_${rawName}`;
@@ -1981,6 +2428,72 @@ function handleUpload(convId, body) {
     sizeBytes: buf.length,
     urlPath: `/api/conversations/${encodeURIComponent(convId || "_mobile_uploads")}/file?path=${encodeURIComponent(fullPath)}&raw=1`,
   };
+}
+
+function resolveWorkspaceCwd(body) {
+  if (body?.cwd && typeof body.cwd === "string") {
+    const trimmed = body.cwd.trim();
+    if (trimmed && fs.existsSync(trimmed) && fs.statSync(trimmed).isDirectory()) {
+      return path.resolve(trimmed);
+    }
+  }
+  if (body?.projectId && body.projectId !== "outside-of-project") {
+    const cand = path.join(SCRATCH_ROOT, String(body.projectId));
+    if (fs.existsSync(cand) && fs.statSync(cand).isDirectory()) return cand;
+  }
+  return fs.existsSync(SCRATCH_ROOT) ? SCRATCH_ROOT : HOME_DIR;
+}
+
+function buildWorkspacesDirectory() {
+  const map = new Map();
+  const addWs = (wsPath, provider, sessionCount = 0, branch = "") => {
+    if (!wsPath || typeof wsPath !== "string") return;
+    let resolved;
+    try { resolved = path.resolve(wsPath); } catch { return; }
+    if (!fs.existsSync(resolved)) return;
+    const key = process.platform === "win32" ? resolved.toLowerCase() : resolved;
+    const cur = map.get(key) || {
+      path: resolved,
+      name: path.basename(resolved) || resolved,
+      providers: [],
+      sessionCount: 0,
+      branch: "",
+    };
+    if (provider && !cur.providers.includes(provider)) cur.providers.push(provider);
+    cur.sessionCount += sessionCount;
+    if (!cur.branch && branch) cur.branch = branch;
+    map.set(key, cur);
+  };
+
+  if (fs.existsSync(SCRATCH_ROOT)) {
+    try {
+      for (const d of fs.readdirSync(SCRATCH_ROOT, { withFileTypes: true })) {
+        if (d.isDirectory() && !d.name.startsWith(".")) {
+          addWs(path.join(SCRATCH_ROOT, d.name), "gemini", 0);
+        }
+      }
+    } catch {}
+  }
+  for (const w of codexManager.listKnownWorkspaces()) {
+    addWs(w.path, "codex", w.sessionCount, w.branch);
+  }
+  for (const w of claudeManager.listKnownWorkspaces()) {
+    addWs(w.path, "claude", w.sessionCount, w.branch);
+  }
+  return {
+    defaultWorkspace: fs.existsSync(SCRATCH_ROOT) ? SCRATCH_ROOT : HOME_DIR,
+    workspaces: Array.from(map.values()).sort((a, b) => (b.sessionCount - a.sessionCount) || a.name.localeCompare(b.name)),
+  };
+}
+
+function extractAttachmentPaths(attachments) {
+  const out = [];
+  if (!Array.isArray(attachments)) return out;
+  for (const a of attachments) {
+    const p = typeof a === "string" ? a : a?.path;
+    if (typeof p === "string" && p && fs.existsSync(p)) out.push(p);
+  }
+  return out;
 }
 
 function formatAttachmentsPrompt(attachments) {
@@ -2001,10 +2514,17 @@ const server = http.createServer(async (req, res) => {
     const pathname = url.pathname;
 
     if (req.method === "GET" && pathname === "/health") {
+      const codexRunning = Array.from(codexManager.liveByRawId.values()).filter((s) => s.running).length;
+      const claudeRunning = Array.from(claudeManager.liveByRawId.values()).filter((s) => s.running).length;
       return sendJson(res, 200, {
         ok: true,
         bridge: "antigravity-native",
+        authenticated: isAuthorized(req),
         lsConnected: Boolean(lsEnv.lsAddress && lsEnv.csrfToken),
+        codexEnabled: codexManager.isConfigured(),
+        claudeEnabled: claudeManager.isConfigured(),
+        codexRunningCount: codexRunning,
+        claudeRunningCount: claudeRunning,
         ...acpManager.getStatusSummary(),
         ts: new Date().toISOString(),
       });
@@ -2014,26 +2534,227 @@ const server = http.createServer(async (req, res) => {
       return sendJson(res, 401, { error: "Unauthorized" });
     }
 
+    if (req.method === "GET" && pathname === "/api/workspaces") {
+      await Promise.allSettled([
+        codexManager.isConfigured() && codexManager.metaByRawId.size === 0
+          ? codexManager.listThreads({ limit: 35, archived: false }) : Promise.resolve(),
+        claudeManager.isConfigured() && claudeManager.metaByRawId.size === 0
+          ? claudeManager.listSessions({ limit: 45, archived: false }) : Promise.resolve(),
+      ]);
+      return sendJson(res, 200, buildWorkspacesDirectory());
+    }
+
+    if (pathname === "/api/models/providers") {
+      res.setHeader("Cache-Control", "no-store");
+      if (req.method !== "GET") return sendJson(res, 405, { error: "Model catalogue is read-only." });
+      if (url.searchParams.get("refresh") === "1") {
+        acpManager.modelsFetchedAt = 0;
+        if (typeof providerModels.invalidate === "function") providerModels.invalidate();
+      }
+      return sendJson(res, 200, await providerModels());
+    }
+
+    if (pathname === "/api/provider-history/page") {
+      res.setHeader("Cache-Control", "no-store");
+      if (req.method !== "GET") return sendJson(res, 405, { error: "Provider history is read-only." });
+      const provider = url.searchParams.get("provider") || "";
+      const archived = url.searchParams.get("archived") === "true";
+      const cursor = url.searchParams.get("cursor") || "";
+      try {
+        if (provider === "codex" && codexManager.isConfigured()) {
+          const page = await codexManager.listThreads({ cursor, limit: 30, archived });
+          return sendJson(res, 200, { conversations: page.rows, nextCursor: page.nextCursor, warning: "", truncated: false });
+        }
+        if (provider === "claude" && claudeManager.isConfigured()) {
+          const page = await claudeManager.listSessions({ limit: 50, offset: /^\d+$/.test(cursor) ? Number(cursor) : 0, archived });
+          return sendJson(res, 200, { conversations: page.rows, nextCursor: page.nextCursor, warning: "", truncated: false });
+        }
+        const page = await nativeProviderHistory.list(provider, { archived, cursor });
+        return sendJson(res, 200, { conversations: page.rows, nextCursor: page.nextCursor, warning: page.warning, truncated: page.truncated });
+      } catch (err) {
+        return sendJson(res, err.statusCode || 503, { error: err.statusCode ? err.message : "Provider history unavailable." });
+      }
+    }
+
+    // CLAUDE_RICH_V1: locally persisted image bytes; never fetch/write files or remote URLs.
+    const claudeAttachment = pathname.match(/^\/api\/conversations\/([^/]+)\/attachments\/([A-Za-z0-9_-]{24})$/);
+    if (claudeAttachment && isNativeClaudeId(decodeURIComponent(claudeAttachment[1]))) {
+      if (req.method !== "GET") return sendJson(res, 405, { error: "Provider attachments are read-only." });
+      const id = decodeURIComponent(claudeAttachment[1]);
+      const image = claudeManager.readAttachment(id, claudeAttachment[2]) || nativeProviderHistory.readClaudeAttachment(id, claudeAttachment[2]);
+      if (!image) return sendJson(res, 404, { error: "Provider attachment unavailable." });
+      res.writeHead(200, {
+        "Content-Type": image.mime,
+        "Content-Length": image.bytes.length,
+        "Cache-Control": "private, no-store",
+        "X-Content-Type-Options": "nosniff",
+        "Content-Disposition": "inline",
+      });
+      return res.end(image.bytes);
+    }
+
+    // Static opt-in snapshot transcripts remain strictly read-only.
+    const providerRoute = pathname.match(/^\/api\/conversations\/([^/]+)(?:\/(.*))?$/);
+    if (providerRoute && isStaticSnapshotProviderId(decodeURIComponent(providerRoute[1]))) {
+      if (req.method !== "GET" || providerRoute[2] !== "transcript") {
+        return sendJson(res, 405, { error: "Provider history is read-only." });
+      }
+      const providerId = decodeURIComponent(providerRoute[1]);
+      res.setHeader("Cache-Control", "no-store");
+      let transcript;
+      try { transcript = await providerHistory.read(providerId); }
+      catch (err) { return sendJson(res, err.statusCode || 503, { error: err.statusCode ? err.message : "Provider transcript unavailable." }); }
+      return transcript ? sendJson(res, 200, transcript) : sendJson(res, 404, { error: "Selected provider transcript is unavailable." });
+    }
+
     if (req.method === "GET" && pathname === "/api/conversations") {
       const includeArchived = url.searchParams.get("includeArchived") === "true";
       const pageSize = Math.min(100, Math.max(1, Number(url.searchParams.get("pageSize") || 40)));
-      const data = await callConversationService("ListConversations", { pageSize, includeArchived });
+      let errors = [];
+      let nextCursors = { codex: "", claude: "" };
+      let nativeRows = [];
+
+      if (codexManager.isConfigured() || claudeManager.isConfigured()) {
+        const tasks = [];
+        if (codexManager.isConfigured()) {
+          tasks.push(
+            (async () => {
+              const active = await codexManager.listThreads({ limit: 35, archived: false });
+              let rows = active.rows;
+              if (includeArchived) {
+                const arch = await codexManager.listThreads({ limit: 25, archived: true }).catch(() => ({ rows: [] }));
+                rows = [...rows, ...arch.rows];
+              }
+              return { provider: "codex", rows, nextCursor: active.nextCursor || "" };
+            })()
+          );
+        }
+        if (claudeManager.isConfigured()) {
+          tasks.push(
+            (async () => {
+              const active = await claudeManager.listSessions({ limit: 45, archived: false });
+              let rows = active.rows;
+              if (includeArchived) {
+                const arch = await claudeManager.listSessions({ limit: 25, archived: true }).catch(() => ({ rows: [] }));
+                rows = [...rows, ...arch.rows];
+              }
+              return { provider: "claude", rows, nextCursor: active.nextCursor || "" };
+            })()
+          );
+        }
+        const legacyTask = providerHistory.list();
+        const settled = await Promise.allSettled([...tasks, legacyTask]);
+        for (let i = 0; i < tasks.length; i++) {
+          const r = settled[i];
+          if (r.status === "fulfilled") {
+            nativeRows.push(...r.value.rows);
+            nextCursors[r.value.provider] = r.value.nextCursor;
+          } else {
+            errors.push(r.reason?.message || "Native provider history unavailable");
+          }
+        }
+        const leg = settled[tasks.length];
+        if (leg.status === "fulfilled") {
+          nativeRows.push(...(leg.value.rows || []));
+          errors.push(...(leg.value.errors || []));
+        }
+      } else {
+        const merged = await nativeProviderHistory.mergedFirstPage(providerHistory);
+        nativeRows = merged.rows;
+        errors = merged.errors;
+        nextCursors = merged.nextCursors;
+        if (includeArchived && nativeCodex) {
+          const archivedNative = await nativeProviderHistory.list("codex", { archived: true }).catch(() => null);
+          if (archivedNative) {
+            nativeRows = [...nativeRows, ...archivedNative.rows];
+            nextCursors.codex = archivedNative.nextCursor || "";
+            if (archivedNative.warning) errors = [...errors, archivedNative.warning];
+          }
+        }
+      }
+
+      errors = [...errors, ...nativeSetupErrors];
+      let data;
+      try { data = await callConversationService("ListConversations", { pageSize, includeArchived }); }
+      catch (err) {
+        if (!nativeRows.length && !errors.length) throw err;
+        errors = [...errors, "Antigravity history unavailable"];
+        data = {};
+      }
       const convs = Array.isArray(data.conversations) ? data.conversations : [];
-      const enriched = convs.map((c) => ({
-        ...c,
-        source: "desktop",
-        telemetry: parseTranscriptQuick(c.id, c.state && c.state.runState),
+      const enriched = convs.map((c) => {
+        const quick = parseTranscriptQuick(c.id, c.state && c.state.runState);
+        const desktopAnn = providerAnnotations.get(c.id) || {};
+        if (desktopAnn.model) {
+          quick.activeModel = desktopAnn.model;
+        }
+        return {
+          ...c,
+          provider: c.provider || "gemini",
+          providerLabel: c.providerLabel || "Gemini",
+          source: "desktop",
+          ...(desktopAnn.model || desktopAnn.effort || desktopAnn.approvalMode
+            ? {
+                annotations: {
+                  ...(c.annotations || {}),
+                  ...(desktopAnn.model ? { model: desktopAnn.model } : {}),
+                  ...(desktopAnn.effort ? { effort: desktopAnn.effort } : {}),
+                  ...(desktopAnn.approvalMode ? { approvalMode: desktopAnn.approvalMode } : {}),
+                },
+              }
+            : {}),
+          telemetry: quick,
+        };
+      });
+      const acpItems = acpManager.listConversationsAsBridgeItems(includeArchived).map((item) => ({
+        ...item,
+        provider: "gemini",
+        providerLabel: "Gemini ACP",
       }));
-      const acpItems = acpManager.listConversationsAsBridgeItems(includeArchived);
-      return sendJson(res, 200, { conversations: [...acpItems, ...enriched], nextPageToken: data.nextPageToken || "" });
+      const allConvs = [...acpItems, ...enriched, ...nativeRows].map((c) => {
+        const qCount = messageQueue.getQueue(c.id).items.length;
+        return qCount > 0 ? { ...c, queuedCount: qCount } : c;
+      });
+      const payload = {
+        conversations: allConvs,
+        providerHistoryErrors: errors,
+        providerHistoryNextCursors: nextCursors,
+        nextPageToken: data.nextPageToken || "",
+      };
+      const listEtag = '"list-' + crypto.createHash("sha256").update(JSON.stringify(payload)).digest("base64url") + '"';
+      if (req.headers["if-none-match"] === listEtag) return sendNotModified(res, listEtag);
+      return sendJson(res, 200, payload, req, { ETag: listEtag });
     }
 
     if (req.method === "GET" && pathname === "/api/search") {
       const q = url.searchParams.get("q") || "";
-      const data = await callConversationService("ListConversations", { pageSize: 80, includeArchived: true });
-      const convs = Array.isArray(data.conversations) ? data.conversations : [];
-      const results = searchConversationsFullText(convs, q);
-      return sendJson(res, 200, { results });
+      const { rows, errors } = await providerHistory.list();
+      const [desktopRes, codexHits, claudeHits] = await Promise.all([
+        callConversationService("ListConversations", { pageSize: 80, includeArchived: true }).catch(() => null),
+        codexManager.isConfigured() ? codexManager.search(q, 20).catch(() => []) : Promise.resolve([]),
+        claudeManager.isConfigured() ? claudeManager.search(q, 20).catch(() => []) : Promise.resolve([]),
+      ]);
+      if (!desktopRes && !rows.length && !errors.length && !codexHits.length && !claudeHits.length) {
+        throw new Error("Search backends unavailable");
+      }
+      const convs = Array.isArray(desktopRes?.conversations) ? desktopRes.conversations : [];
+      const results = searchConversationsFullText(convs, q).map((r) => ({ ...r, provider: "gemini", providerLabel: "Gemini" }));
+      const term = q.toLowerCase().trim();
+      const staticHits = term ? rows.filter((c) => [c.providerLabel, c.annotations.title, c.state.summary].some((x) => x.toLowerCase().includes(term))) : [];
+      return sendJson(res, 200, { results: [...results, ...codexHits, ...claudeHits, ...staticHits] });
+    }
+
+    if (req.method === "GET" && pathname === "/api/usage/providers") {
+      res.setHeader("Cache-Control", "no-store");
+      return sendJson(res, 200, await buildEnrichedProviderUsage());
+    }
+
+    if (req.method === "POST" && pathname === "/api/usage/providers/probe") {
+      res.setHeader("Cache-Control", "no-store");
+      if (claudeManager.isConfigured()) {
+        await claudeManager.probeRateLimits({ force: true }).catch(() => {});
+      }
+      return sendJson(res, 200, await buildEnrichedProviderUsage());
     }
 
     if (req.method === "GET" && pathname === "/api/usage") {
@@ -2042,7 +2763,9 @@ const server = http.createServer(async (req, res) => {
         const data = await callConversationService("ListConversations", { pageSize: 100, includeArchived: false });
         convs = Array.isArray(data.conversations) ? data.conversations : [];
       } catch {}
-      return sendJson(res, 200, computeUsageSummary(convs));
+      const claudeMeta = await getClaudePlanCached();
+      const summary = computeUsageSummary(convs, claudeMeta.plan);
+      return sendJson(res, 200, summary);
     }
 
     if (req.method === "POST" && pathname === "/api/uploads") {
@@ -2053,28 +2776,64 @@ const server = http.createServer(async (req, res) => {
     if (req.method === "POST" && pathname === "/api/conversations") {
       const body = await readJsonBody(req);
       const promptText = String(body.prompt || "").trim();
-      if (!promptText) return sendJson(res, 400, { error: "prompt is required" });
-      const fullPrompt = promptText + formatAttachmentsPrompt(body.attachments);
-      if (String(body.mode || "").toLowerCase() === "acp") {
-        let cwd = SCRATCH_ROOT;
-        if (body.projectId && body.projectId !== "outside-of-project") {
-          const cand = path.join(SCRATCH_ROOT, String(body.projectId));
-          if (fs.existsSync(cand) && fs.statSync(cand).isDirectory()) cwd = cand;
+      const attachmentPaths = extractAttachmentPaths(body.attachments);
+      if (!promptText && !attachmentPaths.length) return sendJson(res, 400, { error: "prompt is required" });
+
+      const targetProvider = String(body.provider || body.mode || "").toLowerCase().trim();
+      const resolvedCwd = resolveWorkspaceCwd(body);
+
+      if (targetProvider === "codex") {
+        if (!codexManager.isConfigured()) {
+          return sendJson(res, 503, { error: "Codex executable is not configured on bridge." });
         }
+        const created = await codexManager.createSession({
+          cwd: resolvedCwd,
+          title: body.title,
+          prompt: promptText,
+          model: body.model || "",
+          reasoningEffort: body.effort || body.reasoningEffort || "",
+          approvalMode: body.approvalMode || "ask",
+          images: attachmentPaths,
+        });
+        return sendJson(res, 200, created);
+      }
+
+      if (targetProvider === "claude" || targetProvider === "claude-code") {
+        if (!claudeManager.isConfigured()) {
+          return sendJson(res, 503, { error: "Claude Code runtime is not configured on bridge." });
+        }
+        const created = await claudeManager.createSession({
+          cwd: resolvedCwd,
+          title: body.title,
+          prompt: promptText,
+          model: body.model || "",
+          reasoningEffort: body.effort || body.reasoningEffort || "",
+          approvalMode: body.approvalMode || "ask",
+          images: attachmentPaths,
+        });
+        return sendJson(res, 200, created);
+      }
+
+      const fullPrompt = promptText + formatAttachmentsPrompt(body.attachments);
+      if (targetProvider === "acp") {
         const acpRes = await acpManager.createSession({
-          cwd,
+          cwd: resolvedCwd,
           title: body.title,
           prompt: fullPrompt,
           model: body.model || "orchestrator",
         });
         return sendJson(res, 200, acpRes);
       }
+
       const payload = {
-        model: resolveModelParam(body.model || "pro"),
+        model: body.model || "gemini-4-neon-high",
         prompt: [{ text: fullPrompt }],
       };
       if (body.title && String(body.title).trim()) payload.title = String(body.title).trim();
       if (body.projectId && String(body.projectId).trim()) payload.projectId = String(body.projectId).trim();
+      else if (body.cwd && path.dirname(resolvedCwd).toLowerCase() === path.resolve(SCRATCH_ROOT).toLowerCase()) {
+        payload.projectId = path.basename(resolvedCwd);
+      }
       if (Array.isArray(body.tags) && body.tags.length) payload.tags = body.tags;
       const data = await createConversationWithFallback(payload);
       return sendJson(res, 200, data);
@@ -2100,63 +2859,113 @@ const server = http.createServer(async (req, res) => {
     const transcriptMatch = pathname.match(/^\/api\/conversations\/([^/]+)\/transcript$/);
     if (req.method === "GET" && transcriptMatch) {
       const id = decodeURIComponent(transcriptMatch[1]);
+      const cursor = url.searchParams.get("cursor") || "";
+      const limit = Number(url.searchParams.get("limit") || 0) || undefined;
       if (id.startsWith("acp:")) {
-        return sendJson(res, 200, acpManager.getTranscriptPayload(id));
+        return sendJson(res, 200, { ...acpManager.getTranscriptPayload(id), queue: messageQueue.getQueue(id) }, req);
+      }
+      if (isNativeCodexId(id)) {
+        res.setHeader("Cache-Control", "no-store");
+        if (codexManager.isConfigured()) {
+          const payload = await codexManager.getTranscriptPayload(id, { cursor, limit });
+          delete payload.referencedPaths;
+          payload.queue = messageQueue.getQueue(id);
+          return sendJson(res, 200, payload, req);
+        }
+        const ro = await nativeProviderHistory.read(id, { cursor });
+        return ro ? sendJson(res, 200, { ...ro, queue: messageQueue.getQueue(id) }) : sendJson(res, 404, { error: "Codex transcript unavailable." });
+      }
+      if (isNativeClaudeId(id)) {
+        res.setHeader("Cache-Control", "no-store");
+        if (claudeManager.isConfigured()) {
+          const payload = await claudeManager.getTranscriptPayload(id, { cursor, limit });
+          delete payload.referencedPaths;
+          payload.queue = messageQueue.getQueue(id);
+          return sendJson(res, 200, payload, req);
+        }
+        const ro = await nativeProviderHistory.read(id, { cursor });
+        return ro ? sendJson(res, 200, { ...ro, queue: messageQueue.getQueue(id) }) : sendJson(res, 404, { error: "Claude transcript unavailable." });
       }
       const afterStep = Number(url.searchParams.get("afterStep") ?? -1);
-      const [convData, subResp] = await Promise.all([
-        callConversationService("GetConversation", { conversationId: id }),
-        callConversationService("ListConversations", {
-          parentConversationId: id,
-          pageSize: 30,
-          includeArchived: true,
-        }).catch(() => ({ conversations: [] })),
-      ]);
+      const convData = await callConversationService("GetConversation", { conversationId: id });
       const conv = convData.conversation || convData;
       if (conv && typeof conv === "object") conv.source = "desktop";
       const runState = (conv && conv.state && conv.state.runState) || "RUN_STATE_IDLE";
       const parsed = parseTranscriptFull(id, Number.isFinite(afterStep) ? afterStep : -1, runState);
 
-      try {
-        const childConvs = Array.isArray(subResp && subResp.conversations) ? subResp.conversations : [];
-        const byId = new Map(parsed.subagents.map((s) => [s.id, s]));
-        for (const sc of childConvs) {
-          const quick = parseTranscriptQuick(sc.id, sc.state && sc.state.runState);
-          const existing = byId.get(sc.id);
-          byId.set(sc.id, {
-            id: sc.id,
-            role: (existing && existing.role) || (sc.annotations && sc.annotations.title) || (sc.state && sc.state.summary) || sc.id.slice(0, 8),
-            status: quick.statusLabel,
-            derivedState: quick.derivedState,
-            focus: quick.currentFocus || quick.lastReplySnippet,
-            stepCount: quick.stepCount,
-            updateTime: (sc.state && sc.state.updateTime) || "",
-          });
+      if (runState === "RUN_STATE_RUNNING" || (parsed.subagents && parsed.subagents.length > 0)) {
+        try {
+          const subResp = await callConversationService("ListConversations", {
+            parentConversationId: id,
+            pageSize: 30,
+            includeArchived: true,
+          }).catch(() => ({ conversations: [] }));
+          const childConvs = Array.isArray(subResp && subResp.conversations) ? subResp.conversations : [];
+          const byId = new Map(parsed.subagents.map((s) => [s.id, s]));
+          for (const sc of childConvs) {
+            const quick = parseTranscriptQuick(sc.id, sc.state && sc.state.runState);
+            const existing = byId.get(sc.id);
+            byId.set(sc.id, {
+              id: sc.id,
+              role: (existing && existing.role) || (sc.annotations && sc.annotations.title) || (sc.state && sc.state.summary) || sc.id.slice(0, 8),
+              status: quick.statusLabel,
+              derivedState: quick.derivedState,
+              focus: quick.currentFocus || quick.lastReplySnippet,
+              stepCount: quick.stepCount,
+              updateTime: (sc.state && sc.state.updateTime) || "",
+            });
+          }
+          parsed.subagents = Array.from(byId.values());
+        } catch {}
+      }
+
+      const desktopAnn = providerAnnotations.get(id) || {};
+      if (desktopAnn.model) {
+        if (parsed.context) parsed.context.activeModel = desktopAnn.model;
+        if (conv && typeof conv === "object") {
+          conv.annotations = { ...(conv.annotations || {}), model: desktopAnn.model };
         }
-        parsed.subagents = Array.from(byId.values());
-      } catch {}
+      }
+      const queueState = messageQueue.getQueue(id);
+      const qVer = messageQueue.getVersion(id);
+      const subSig = (parsed.subagents || [])
+        .map((s) => `${s.id}:${s.derivedState}:${s.stepCount}:${s.updateTime || ""}`)
+        .join(",");
+      const updateTime = (conv && conv.state && conv.state.updateTime) || "";
+      const trHash = crypto.createHash("sha1")
+        .update(`${id}|${runState}|${updateTime}|${parsed.totalSteps}|${parsed.derivedState}|${parsed.latestFocus}|${parsed.media.length}|${parsed.artifacts.length}|${subSig}|q:${qVer}|m:${desktopAnn.model || ""}`)
+        .digest("base64url");
+      const etag = `"tr-${trHash}"`;
+      if (afterStep === -1 && req.headers["if-none-match"] === etag) {
+        return sendNotModified(res, etag);
+      }
 
       delete parsed.referencedPaths;
       return sendJson(res, 200, {
         conversation: conv,
         pendingPermissions: [],
+        queue: queueState,
+        isWorking: parsed.derivedState === "running",
         ...parsed,
-      });
+      }, req, afterStep === -1 ? { ETag: etag } : {});
     }
 
     const fileMatch = pathname.match(/^\/api\/conversations\/([^/]+)\/file$/);
-    if (req.method === "GET" && fileMatch) {
+    if ((req.method === "GET" || req.method === "HEAD") && fileMatch) {
       const id = decodeURIComponent(fileMatch[1]);
       const reqPath = url.searchParams.get("path") || "";
       const rawMode = url.searchParams.get("raw") === "1";
+      const thumbMode = url.searchParams.get("thumb") === "1";
       if (!reqPath) return sendJson(res, 400, { error: "path query parameter is required" });
 
       let candidate = fileUriToLocalPath(reqPath);
       if (!path.isAbsolute(candidate)) {
-        candidate = path.join(BRAIN_ROOT, id, candidate);
+        candidate = path.join(BRAIN_ROOT, safeConvDirName(id), candidate);
       }
-      const parsed = id === "_mobile_uploads" ? { referencedPaths: [] } : parseTranscriptFull(id, -1, "RUN_STATE_IDLE");
-      if (!isPathAllowedForConv(id, candidate, parsed.referencedPaths)) {
+      const wsInfo = id === "_mobile_uploads"
+        ? { roots: [], referencedPaths: [] }
+        : await getConvWorkspaceInfo(id);
+      if (!isPathAllowedForConv(id, candidate, wsInfo.referencedPaths, wsInfo.roots)) {
         return sendJson(res, 403, { error: "Access denied for path outside conversation scope" });
       }
       const resolved = path.resolve(candidate);
@@ -2168,19 +2977,100 @@ const server = http.createServer(async (req, res) => {
       const ext = path.extname(resolved).toLowerCase();
       const mimeType = MIME_BY_EXT[ext] || "application/octet-stream";
 
+      if (thumbMode) {
+        if (IMAGE_EXTS.has(ext) || ext === ".svg") {
+          res.writeHead(200, {
+            "Content-Type": mimeType,
+            "Content-Length": st.size,
+            "Cache-Control": "private, max-age=3600",
+          });
+          if (req.method === "HEAD") return res.end();
+          const stream = fs.createReadStream(resolved);
+          stream.on("error", () => { try { res.destroy(); } catch {} });
+          res.on("close", () => stream.destroy());
+          return stream.pipe(res);
+        }
+        if (VIDEO_EXTS.has(ext)) {
+          const thumbPath = await getOrCreateVideoThumb(resolved, st);
+          if (thumbPath && fs.existsSync(thumbPath)) {
+            const tst = fs.statSync(thumbPath);
+            res.writeHead(200, {
+              "Content-Type": "image/jpeg",
+              "Content-Length": tst.size,
+              "Cache-Control": "private, max-age=3600",
+            });
+            if (req.method === "HEAD") return res.end();
+            const stream = fs.createReadStream(thumbPath);
+            stream.on("error", () => { try { res.destroy(); } catch {} });
+            res.on("close", () => stream.destroy());
+            return stream.pipe(res);
+          }
+          return sendJson(res, 404, { error: "Thumbnail unavailable" });
+        }
+        return sendJson(res, 404, { error: "No thumbnail for file type" });
+      }
+
       if (rawMode) {
-        const bytes = fs.readFileSync(resolved);
+        const rangeHeader = req.headers.range;
+        if (rangeHeader && String(rangeHeader).startsWith("bytes=")) {
+          const spec = String(rangeHeader).slice(6).split(",")[0].trim();
+          const dashIdx = spec.indexOf("-");
+          let start = NaN;
+          let end = NaN;
+          if (dashIdx >= 0 && st.size > 0) {
+            const startStr = spec.slice(0, dashIdx).trim();
+            const endStr = spec.slice(dashIdx + 1).trim();
+            if (startStr === "" && endStr !== "") {
+              const suffixLen = Number(endStr);
+              if (Number.isFinite(suffixLen) && suffixLen > 0) {
+                start = Math.max(0, st.size - suffixLen);
+                end = st.size - 1;
+              }
+            } else if (startStr !== "") {
+              start = Number(startStr);
+              end = endStr === "" ? (st.size - 1) : Math.min(st.size - 1, Number(endStr));
+            }
+          }
+          if (!Number.isFinite(start) || !Number.isFinite(end) || start < 0 || start > end || end >= st.size || st.size === 0) {
+            res.writeHead(416, { "Content-Range": `bytes */${st.size}` });
+            return res.end();
+          }
+          res.writeHead(206, {
+            "Content-Type": mimeType,
+            "Accept-Ranges": "bytes",
+            "Content-Range": `bytes ${start}-${end}/${st.size}`,
+            "Content-Length": end - start + 1,
+            "Cache-Control": "private, max-age=120",
+          });
+          if (req.method === "HEAD") return res.end();
+          const stream = fs.createReadStream(resolved, { start, end });
+          stream.on("error", () => { try { res.destroy(); } catch {} });
+          res.on("close", () => stream.destroy());
+          return stream.pipe(res);
+        }
+
         res.writeHead(200, {
           "Content-Type": mimeType,
-          "Content-Length": bytes.length,
+          "Accept-Ranges": "bytes",
+          "Content-Length": st.size,
           "Cache-Control": "private, max-age=120",
         });
-        return res.end(bytes);
+        if (req.method === "HEAD") return res.end();
+        const stream = fs.createReadStream(resolved);
+        stream.on("error", () => { try { res.destroy(); } catch {} });
+        res.on("close", () => stream.destroy());
+        return stream.pipe(res);
       }
 
       const isImage = IMAGE_EXTS.has(ext) || ext === ".svg";
       const isPdf = ext === ".pdf";
-      if (isImage || isPdf) {
+      const isVideo = VIDEO_EXTS.has(ext);
+      const isAudio = AUDIO_EXTS.has(ext);
+      if (isImage || isPdf || isVideo || isAudio) {
+        const urlPath = `/api/conversations/${encodeURIComponent(id)}/file?path=${encodeURIComponent(resolved)}&raw=1`;
+        const thumbUrlPath = isVideo
+          ? `/api/conversations/${encodeURIComponent(id)}/file?path=${encodeURIComponent(resolved)}&thumb=1`
+          : (isImage ? urlPath : "");
         return sendJson(res, 200, {
           name: path.basename(resolved),
           path: resolved,
@@ -2188,8 +3078,11 @@ const server = http.createServer(async (req, res) => {
           sizeBytes: st.size,
           isImage,
           isPdf,
+          isVideo,
+          isAudio,
           isBinary: true,
-          urlPath: `/api/conversations/${encodeURIComponent(id)}/file?path=${encodeURIComponent(resolved)}&raw=1`,
+          urlPath,
+          thumbUrlPath,
           content: "",
         });
       }
@@ -2208,8 +3101,11 @@ const server = http.createServer(async (req, res) => {
         sizeBytes: st.size,
         isImage: false,
         isPdf: false,
+        isVideo: false,
+        isAudio: false,
         isBinary: false,
         truncated: st.size > maxBytes,
+        thumbUrlPath: "",
         content: text,
       });
     }
@@ -2218,7 +3114,7 @@ const server = http.createServer(async (req, res) => {
     if (req.method === "GET" && filesListMatch) {
       const id = decodeURIComponent(filesListMatch[1]);
       const q = url.searchParams.get("q") || "";
-      return sendJson(res, 200, listWorkspaceFiles(id, q));
+      return sendJson(res, 200, await listWorkspaceFiles(id, q));
     }
 
     const gitMatch = pathname.match(/^\/api\/conversations\/([^/]+)\/git$/);
@@ -2228,9 +3124,59 @@ const server = http.createServer(async (req, res) => {
       return sendJson(res, 200, { repos });
     }
 
+    const gitActionMatch = pathname.match(/^\/api\/conversations\/([^/]+)\/git\/action$/);
+    if (req.method === "POST" && gitActionMatch) {
+      const id = decodeURIComponent(gitActionMatch[1]);
+      const body = await readJsonBody(req);
+      const { roots } = await getConvWorkspaceInfo(id);
+      try {
+        const result = await executeGitAction({
+          roots,
+          workspace: body.workspace || "",
+          action: body.action || "",
+          filePath: body.filePath || "",
+          message: body.message || "",
+          stageAll: Boolean(body.stageAll),
+        });
+        const repos = await inspectGitRepos(roots);
+        return sendJson(res, 200, { ...result, repos });
+      } catch (err) {
+        return sendJson(res, err?.statusCode || 400, { error: err?.message || "Git action failed" });
+      }
+    }
+
+    const subagentTranscriptMatch = pathname.match(/^\/api\/conversations\/([^/]+)\/subagents\/([^/]+)\/transcript$/);
+    if (req.method === "GET" && subagentTranscriptMatch) {
+      const id = decodeURIComponent(subagentTranscriptMatch[1]);
+      const subId = decodeURIComponent(subagentTranscriptMatch[2]);
+      try {
+        if (isNativeClaudeId(id) && claudeManager.isConfigured()) {
+          return sendJson(res, 200, await claudeManager.getSubagentTranscript(id, subId));
+        }
+        if (isNativeCodexId(id) && codexManager.isConfigured()) {
+          const targetId = isNativeCodexId(subId) ? subId : `provider:native:codex:${subId}`;
+          const payload = await codexManager.getTranscriptPayload(targetId, { limit: 60 });
+          delete payload.referencedPaths;
+          return sendJson(res, 200, payload);
+        }
+        const subParsed = parseTranscriptFull(subId, -1, "RUN_STATE_IDLE");
+        delete subParsed.referencedPaths;
+        return sendJson(res, 200, { id: subId, ...subParsed });
+      } catch (err) {
+        return sendJson(res, err?.statusCode || 404, { error: err?.message || "Subagent transcript unavailable" });
+      }
+    }
+
     const subagentsMatch = pathname.match(/^\/api\/conversations\/([^/]+)\/subagents$/);
     if (req.method === "GET" && subagentsMatch) {
       const id = decodeURIComponent(subagentsMatch[1]);
+      if (isNativeClaudeId(id) && claudeManager.isConfigured()) {
+        return sendJson(res, 200, { subagents: await claudeManager.getSubagents(id) });
+      }
+      if (isNativeCodexId(id) && codexManager.isConfigured()) {
+        const tr = await codexManager.getTranscriptPayload(id, { limit: 25 }).catch(() => ({ subagents: [] }));
+        return sendJson(res, 200, { subagents: tr.subagents || [] });
+      }
       const subResp = await callConversationService("ListConversations", {
         parentConversationId: id,
         pageSize: 40,
@@ -2257,13 +3203,27 @@ const server = http.createServer(async (req, res) => {
         return sendJson(res, 404, { error: "Artifact not found" });
       }
       const ext = path.extname(fullPath).toLowerCase();
-      if (IMAGE_EXTS.has(ext) || ext === ".pdf") {
+      const isImage = IMAGE_EXTS.has(ext) || ext === ".svg";
+      const isPdf = ext === ".pdf";
+      const isVideo = VIDEO_EXTS.has(ext);
+      const isAudio = AUDIO_EXTS.has(ext);
+      if (isImage || isPdf || isVideo || isAudio) {
+        const st = fs.statSync(fullPath);
+        const urlPath = `/api/conversations/${encodeURIComponent(id)}/file?path=${encodeURIComponent(fullPath)}&raw=1`;
+        const thumbUrlPath = isVideo
+          ? `/api/conversations/${encodeURIComponent(id)}/file?path=${encodeURIComponent(fullPath)}&thumb=1`
+          : (isImage ? urlPath : "");
         return sendJson(res, 200, {
           name: path.basename(fullPath),
           path: fullPath,
-          isImage: IMAGE_EXTS.has(ext),
-          isPdf: ext === ".pdf",
-          urlPath: `/api/conversations/${encodeURIComponent(id)}/file?path=${encodeURIComponent(fullPath)}&raw=1`,
+          mimeType: MIME_BY_EXT[ext] || "application/octet-stream",
+          sizeBytes: st.size,
+          isImage,
+          isPdf,
+          isVideo,
+          isAudio,
+          urlPath,
+          thumbUrlPath,
           content: "",
         });
       }
@@ -2275,6 +3235,12 @@ const server = http.createServer(async (req, res) => {
     if (req.method === "POST" && permMatch) {
       const id = decodeURIComponent(permMatch[1]);
       const body = await readJsonBody(req);
+      if (isNativeCodexId(id) && codexManager.isConfigured()) {
+        return sendJson(res, 200, codexManager.resolvePermission(id, body.requestId, body));
+      }
+      if (isNativeClaudeId(id) && claudeManager.isConfigured()) {
+        return sendJson(res, 200, claudeManager.resolvePermission(id, body.requestId, body));
+      }
       return sendJson(res, 200, acpManager.resolvePermission(id, body.requestId, body));
     }
 
@@ -2284,7 +3250,21 @@ const server = http.createServer(async (req, res) => {
       const body = await readJsonBody(req);
       let contextSummary = "";
       let cwd = SCRATCH_ROOT;
-      if (id.startsWith("acp:")) {
+      if (isNativeCodexId(id) && codexManager.isConfigured()) {
+        const ws = await codexManager.getWorkspaceRoot(id).catch(() => "");
+        if (ws && fs.existsSync(ws)) cwd = ws;
+        const tr = await codexManager.getTranscriptPayload(id, { limit: 8 }).catch(() => null);
+        if (tr?.conversation) {
+          contextSummary = `Title: ${tr.conversation.annotations.title}${tr.conversation.telemetry.lastReplySnippet ? "\nLatest reply: " + tr.conversation.telemetry.lastReplySnippet : ""}`;
+        }
+      } else if (isNativeClaudeId(id) && claudeManager.isConfigured()) {
+        const ws = await claudeManager.getWorkspaceRoot(id).catch(() => "");
+        if (ws && fs.existsSync(ws)) cwd = ws;
+        const tr = await claudeManager.getTranscriptPayload(id, { limit: 16 }).catch(() => null);
+        if (tr?.conversation) {
+          contextSummary = `Title: ${tr.conversation.annotations.title}${tr.conversation.telemetry.lastReplySnippet ? "\nLatest reply: " + tr.conversation.telemetry.lastReplySnippet : ""}`;
+        }
+      } else if (id.startsWith("acp:")) {
         try {
           const payload = acpManager.getTranscriptPayload(id);
           const c = payload.conversation;
@@ -2314,27 +3294,160 @@ const server = http.createServer(async (req, res) => {
       return sendJson(res, 200, resBtw);
     }
 
+    const queueItemMatch = pathname.match(/^\/api\/conversations\/([^/]+)\/queue\/([^/]+)$/);
+    if (queueItemMatch) {
+      const id = decodeURIComponent(queueItemMatch[1]);
+      const qid = decodeURIComponent(queueItemMatch[2]);
+      if (req.method === "PATCH") {
+        const body = await readJsonBody(req);
+        try {
+          if (body.action === "send_now" || body.action === "steer") {
+            const removed = messageQueue.removeItem(id, qid);
+            if (!removed.removed) return sendJson(res, 404, { error: "Queued message not found" });
+            const item = removed.removed;
+            const textToSend = typeof body.text === "string" && body.text.trim() ? body.text : item.text;
+            try {
+              const dispatched = await dispatchMessageToConversation(id, {
+                prompt: textToSend,
+                attachments: item.attachments,
+                model: item.model,
+                effort: item.effort,
+                approvalMode: item.approvalMode,
+                mode: body.action === "steer" ? "steer" : (item.mode || "send"),
+              });
+              return sendJson(res, 200, { ok: true, dispatched, queue: removed.queue });
+            } catch (err) {
+              messageQueue.requeueFront(id, item);
+              return sendJson(res, err?.statusCode || 500, { error: err?.message || "Dispatch failed", queue: messageQueue.getQueue(id) });
+            }
+          }
+          const result = messageQueue.updateItem(id, qid, {
+            ...(typeof body.text === "string" || typeof body.prompt === "string" ? { text: body.text ?? body.prompt } : {}),
+            ...(body.direction ? { direction: body.direction } : {}),
+            ...(typeof body.index === "number" ? { index: body.index } : {}),
+            ...(typeof body.mode === "string" ? { mode: body.mode } : {}),
+          });
+          return sendJson(res, 200, { ok: true, ...result });
+        } catch (err) {
+          return sendJson(res, err?.statusCode || 400, { error: err?.message || "Queue update failed" });
+        }
+      }
+      if (req.method === "DELETE") {
+        try {
+          const result = messageQueue.removeItem(id, qid);
+          return sendJson(res, 200, { ok: true, ...result });
+        } catch (err) {
+          return sendJson(res, err?.statusCode || 404, { error: err?.message || "Queue item not found" });
+        }
+      }
+    }
+
+    const queueMatch = pathname.match(/^\/api\/conversations\/([^/]+)\/queue$/);
+    if (queueMatch) {
+      const id = decodeURIComponent(queueMatch[1]);
+      if (req.method === "GET") {
+        return sendJson(res, 200, { convId: id, ...messageQueue.getQueue(id) });
+      }
+      if (req.method === "POST") {
+        const body = await readJsonBody(req);
+        try {
+          if (body.pauseQueue === true) messageQueue.setPaused(id, true);
+          const result = messageQueue.enqueue(id, {
+            text: body.prompt ?? body.text ?? "",
+            attachments: Array.isArray(body.attachments) ? body.attachments : [],
+            mode: body.mode || "send",
+            model: body.model || "",
+            effort: body.effort || body.reasoningEffort || "",
+            approvalMode: body.approvalMode || "",
+          });
+          if (!result.queue.paused) {
+            scheduleQueueDrain(id, 120);
+          }
+          return sendJson(res, 200, { ok: true, ...result });
+        } catch (err) {
+          return sendJson(res, err?.statusCode || 400, { error: err?.message || "Failed to enqueue message" });
+        }
+      }
+      if (req.method === "PATCH") {
+        const body = await readJsonBody(req);
+        const paused = Boolean(body.paused);
+        const queue = messageQueue.setPaused(id, paused);
+        if (!paused) scheduleQueueDrain(id, 100);
+        return sendJson(res, 200, { ok: true, queue });
+      }
+      if (req.method === "DELETE") {
+        const queue = messageQueue.clearQueue(id);
+        return sendJson(res, 200, { ok: true, queue });
+      }
+    }
+
+    const commandMatch = pathname.match(/^\/api\/conversations\/([^/]+)\/command$/);
+    if (req.method === "POST" && commandMatch) {
+      const id = decodeURIComponent(commandMatch[1]);
+      const body = await readJsonBody(req);
+      const cmd = String(body.command || "").trim().toLowerCase().replace(/^\/+/, "");
+      try {
+        if (cmd === "compact") {
+          if (isNativeCodexId(id) && codexManager.isConfigured()) {
+            return sendJson(res, 200, await codexManager.compactThread(id));
+          }
+          if (isNativeClaudeId(id) && claudeManager.isConfigured()) {
+            return sendJson(res, 200, await claudeManager.compactSession(id));
+          }
+          return sendJson(res, 400, { error: "/compact is supported on Codex and Claude Code sessions." });
+        }
+        if (cmd === "review") {
+          if (isNativeCodexId(id) && codexManager.isConfigured()) {
+            return sendJson(res, 200, await codexManager.reviewThread(id, { delivery: body.delivery || "inline" }));
+          }
+          const prompt = body.args
+            ? `Review these changes carefully and summarize bugs, edge cases, and fixes:\n${body.args}`
+            : "Review all uncommitted git changes in this repository and summarize issues, bugs, and suggested fixes.";
+          const dispatched = await dispatchMessageToConversation(id, { prompt });
+          return sendJson(res, 200, { ok: true, command: "review", dispatched });
+        }
+        if (cmd === "revert") {
+          if (isNativeCodexId(id) && codexManager.isConfigured()) {
+            return sendJson(res, 200, await codexManager.revertThread(id, { beforeTurnId: body.beforeTurnId || body.turnId || "" }));
+          }
+          return sendJson(res, 400, { error: "/revert is supported on Codex threads." });
+        }
+        return sendJson(res, 400, { error: `Unknown command: /${cmd}` });
+      } catch (err) {
+        return sendJson(res, err?.statusCode || 400, { error: err?.message || "Command execution failed" });
+      }
+    }
+
     const msgMatch = pathname.match(/^\/api\/conversations\/([^/]+)\/message$/);
     if (req.method === "POST" && msgMatch) {
       const id = decodeURIComponent(msgMatch[1]);
       const body = await readJsonBody(req);
-      const promptText = String(body.prompt || "").trim();
-      if (!promptText) return sendJson(res, 400, { error: "prompt is required" });
-      if (id.startsWith("acp:")) {
-        const result = await acpManager.sendPrompt(id, promptText + formatAttachmentsPrompt(body.attachments));
+      try {
+        const result = await dispatchMessageToConversation(id, body);
         return sendJson(res, 200, result);
+      } catch (err) {
+        return sendJson(res, err?.statusCode || 500, { error: err?.message || "Send failed" });
       }
-      const fullPrompt = "[MOBILE_USER] " + promptText + formatAttachmentsPrompt(body.attachments);
-      const result = await runAgentApi(["send-message", id, fullPrompt]);
-      return sendJson(res, 200, { ok: true, conversationId: id, result });
     }
 
     const stopMatch = pathname.match(/^\/api\/conversations\/([^/]+)\/stop$/);
     if (req.method === "POST" && stopMatch) {
       const id = decodeURIComponent(stopMatch[1]);
+      if (messageQueue.getQueue(id).items.length > 0) {
+        messageQueue.setPaused(id, true);
+      }
+      const qState = messageQueue.getQueue(id);
+      if (isNativeCodexId(id)) {
+        if (!codexManager.isConfigured()) return sendJson(res, 405, { error: "Codex runtime disabled." });
+        return sendJson(res, 200, { ...(await codexManager.stopTurn(id)), queue: qState });
+      }
+      if (isNativeClaudeId(id)) {
+        if (!claudeManager.isConfigured()) return sendJson(res, 405, { error: "Claude Code runtime disabled." });
+        return sendJson(res, 200, { ...(await claudeManager.stopTurn(id)), queue: qState });
+      }
       if (id.startsWith("acp:")) {
         const result = await acpManager.cancelSession(id);
-        return sendJson(res, 200, result);
+        return sendJson(res, 200, { ...result, queue: qState });
       }
       const result = await runAgentApi([
         "send-message",
@@ -2342,7 +3455,7 @@ const server = http.createServer(async (req, res) => {
         id,
         "[MOBILE_STOP] STOP IMMEDIATELY: Cancel your current task, cancel any active goal, and yield back to the user now without taking further actions.",
       ]);
-      return sendJson(res, 200, { ok: true, conversationId: id, mode: "stop_signal_sent", result });
+      return sendJson(res, 200, { ok: true, conversationId: id, mode: "stop_signal_sent", result, queue: qState });
     }
 
     const followupMatch = pathname.match(/^\/api\/conversations\/([^/]+)\/followup$/);
@@ -2350,8 +3463,39 @@ const server = http.createServer(async (req, res) => {
       const id = decodeURIComponent(followupMatch[1]);
       const body = await readJsonBody(req);
       const promptText = String(body.prompt || "").trim();
-      if (!promptText) return sendJson(res, 400, { error: "prompt is required" });
+      const attachmentPaths = extractAttachmentPaths(body.attachments);
 
+      if (isNativeCodexId(id)) {
+        if (!codexManager.isConfigured()) return sendJson(res, 405, { error: "Codex runtime disabled." });
+        const forked = await codexManager.forkThread(id, { model: body.model || "" });
+        if (promptText || attachmentPaths.length) {
+          await codexManager.sendMessage(forked.conversationId, {
+            text: promptText,
+            model: body.model || "",
+            reasoningEffort: body.effort || body.reasoningEffort || "",
+            approvalMode: body.approvalMode || "",
+            images: attachmentPaths,
+          });
+        }
+        return sendJson(res, 200, forked);
+      }
+
+      if (isNativeClaudeId(id)) {
+        if (!claudeManager.isConfigured()) return sendJson(res, 405, { error: "Claude Code runtime disabled." });
+        const forked = await claudeManager.forkSession(id, { title: body.title || "" });
+        if (promptText || attachmentPaths.length) {
+          await claudeManager.sendMessage(forked.conversationId, {
+            text: promptText,
+            model: body.model || "",
+            reasoningEffort: body.effort || body.reasoningEffort || "",
+            approvalMode: body.approvalMode || "",
+            images: attachmentPaths,
+          });
+        }
+        return sendJson(res, 200, forked);
+      }
+
+      if (!promptText) return sendJson(res, 400, { error: "prompt is required" });
       const convResp = await callConversationService("GetConversation", { conversationId: id });
       const conv = convResp.conversation || convResp;
       const quick = parseTranscriptQuick(id, conv.state && conv.state.runState);
@@ -2368,7 +3512,7 @@ const server = http.createServer(async (req, res) => {
 
       const createPayload = {
         title: `${title} · Follow-up`.slice(0, 72),
-        model: resolveModelParam(body.model || "pro"),
+        model: body.model || "gemini-4-neon-high",
         tags: ["mobile-followup"],
         prompt: [{ text: handoff }],
       };
@@ -2388,16 +3532,59 @@ const server = http.createServer(async (req, res) => {
       if (typeof body.pinned === "boolean") annotations.pinned = body.pinned;
       if (typeof body.starred === "boolean") annotations.starred = body.starred;
       if (typeof body.archived === "boolean") annotations.archived = body.archived;
+      if (typeof body.model === "string") annotations.model = body.model;
+      if (typeof body.effort === "string") annotations.effort = body.effort;
+      if (typeof body.approvalMode === "string") annotations.approvalMode = body.approvalMode;
       if (Array.isArray(body.tags)) annotations.tags = body.tags;
-      if (id.startsWith("acp:")) {
-        return sendJson(res, 200, acpManager.updateAnnotations(id, annotations));
+
+      if (isNativeCodexId(id)) {
+        if (!codexManager.isConfigured()) return sendJson(res, 405, { error: "Codex runtime disabled." });
+        if (typeof body.title === "string") await codexManager.renameThread(id, body.title);
+        if (typeof body.archived === "boolean") await codexManager.setArchived(id, body.archived);
+        const cfg = await codexManager.setSessionConfig(id, annotations);
+        const saved = providerAnnotations.update(id, annotations);
+        return sendJson(res, 200, { ok: true, annotations: { ...(cfg?.annotations || {}), ...saved } });
       }
-      const updated = await callConversationService("UpdateConversation", { conversationId: id, annotations });
+      if (isNativeClaudeId(id)) {
+        if (!claudeManager.isConfigured()) return sendJson(res, 405, { error: "Claude Code runtime disabled." });
+        if (typeof body.title === "string") await claudeManager.renameSession(id, body.title);
+        if (typeof body.archived === "boolean") await claudeManager.setArchived(id, body.archived);
+        const cfg = await claudeManager.setSessionConfig(id, annotations);
+        const saved = providerAnnotations.update(id, annotations);
+        return sendJson(res, 200, { ok: true, annotations: { ...(cfg?.annotations || {}), ...saved } });
+      }
+      if (id.startsWith("acp:")) {
+        return sendJson(res, 200, await acpManager.updateAnnotations(id, annotations));
+      }
+      const desktopOnlyAnn = {};
+      if (typeof annotations.title === "string") desktopOnlyAnn.title = annotations.title;
+      if (typeof annotations.pinned === "boolean") desktopOnlyAnn.pinned = annotations.pinned;
+      if (typeof annotations.starred === "boolean") desktopOnlyAnn.starred = annotations.starred;
+      if (typeof annotations.archived === "boolean") desktopOnlyAnn.archived = annotations.archived;
+      if (Array.isArray(annotations.tags)) desktopOnlyAnn.tags = annotations.tags;
+      if (typeof annotations.model === "string" || typeof annotations.effort === "string" || typeof annotations.approvalMode === "string") {
+        providerAnnotations.update(id, {
+          ...(typeof annotations.model === "string" ? { model: annotations.model } : {}),
+          ...(typeof annotations.effort === "string" ? { effort: annotations.effort } : {}),
+          ...(typeof annotations.approvalMode === "string" ? { approvalMode: annotations.approvalMode } : {}),
+        });
+      }
+      const updated = Object.keys(desktopOnlyAnn).length
+        ? await callConversationService("UpdateConversation", { conversationId: id, annotations: desktopOnlyAnn })
+        : { ok: true, annotations };
       return sendJson(res, 200, updated);
     }
 
     if (convMatch && req.method === "DELETE") {
       const id = decodeURIComponent(convMatch[1]);
+      if (isNativeCodexId(id)) {
+        if (!codexManager.isConfigured()) return sendJson(res, 405, { error: "Codex runtime disabled." });
+        return sendJson(res, 200, await codexManager.deleteThread(id));
+      }
+      if (isNativeClaudeId(id)) {
+        if (!claudeManager.isConfigured()) return sendJson(res, 405, { error: "Claude Code runtime disabled." });
+        return sendJson(res, 200, await claudeManager.deleteSession(id));
+      }
       if (id.startsWith("acp:")) {
         return sendJson(res, 200, acpManager.deleteSession(id));
       }
