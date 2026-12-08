@@ -142,6 +142,7 @@ export class ClaudeManager {
     annotations = null,
     onRateLimits = null,
     onTurnCompleted = null,
+    onEvent = null,
     usageDir = null,
   } = {}) {
     this.executable = String(executable || "").trim();
@@ -149,6 +150,7 @@ export class ClaudeManager {
     this.annotations = annotations;
     this.onRateLimits = onRateLimits;
     this.onTurnCompleted = onTurnCompleted;
+    this.onEvent = onEvent;
     this.usageDir = usageDir;
 
     this.rawByConvId = new Map();
@@ -159,6 +161,7 @@ export class ClaudeManager {
     this.sdkRateLimits = new Map();
     this.lastRateObservedAt = 0;
     this.lastUserDefaults = { model: "", effort: "" };
+    this.cachedSupportedCommands = [];
   }
 
   isConfigured() {
@@ -776,6 +779,17 @@ export class ClaudeManager {
 
     const q = sdk.query({ prompt: queue, options });
     live.query = q;
+    if (typeof q.supportedCommands === "function") {
+      q.supportedCommands()
+        .then((cmds) => {
+          if (Array.isArray(cmds) && cmds.length) {
+            live.supportedCommands = cmds;
+            this.cachedSupportedCommands = cmds;
+            this.onEvent?.({ type: "commands_changed", convId: live.convId });
+          }
+        })
+        .catch(() => {});
+    }
     this.#consumeQueryStream(live, q);
   }
 
@@ -863,6 +877,12 @@ export class ClaudeManager {
         live.currentFocus = `Approval needed: ${title}`;
       }
       live.updateTime = new Date().toISOString();
+      this.onEvent?.({
+        type: "permission_request",
+        convId: live.convId,
+        kind: isQuestion ? "question" : "approval",
+        title: isQuestion ? (qs[0]?.header || "Question from Claude") : `Approve ${toolName}`,
+      });
     });
   }
 
@@ -874,6 +894,13 @@ export class ClaudeManager {
 
         if (msg.type === "rate_limit_event" && msg.rate_limit_info) {
           this.#recordRateLimit(msg.rate_limit_info);
+          continue;
+        }
+
+        if (msg.type === "system" && msg.subtype === "commands_changed" && Array.isArray(msg.commands)) {
+          live.supportedCommands = msg.commands;
+          this.cachedSupportedCommands = msg.commands;
+          this.onEvent?.({ type: "commands_changed", convId: live.convId });
           continue;
         }
 
@@ -892,6 +919,7 @@ export class ClaudeManager {
               this.#emitTurnCompleted(live, live.stoppedMidTurn ? "stopped" : "completed");
             }
           }
+          this.onEvent?.({ type: "transcript_dirty", convId: live.convId });
           continue;
         }
 
@@ -918,9 +946,11 @@ export class ClaudeManager {
               label: name,
               summary: `Using ${name}…`,
               status: "RUNNING",
+              startedMs: Date.now(),
               isReadOnly: name === "Read" || name === "Grep" || name === "Glob",
             });
           }
+          this.onEvent?.({ type: "transcript_dirty", convId: live.convId });
           continue;
         }
 
@@ -962,6 +992,9 @@ export class ClaudeManager {
   #emitTurnCompleted(live, status = "completed") {
     if (!live || live._turnCompletedEmitted) return;
     live._turnCompletedEmitted = true;
+    this.onEvent?.({ type: "turn_completed", convId: live.convId, status });
+    this.onEvent?.({ type: "transcript_dirty", convId: live.convId });
+    this.onEvent?.({ type: "conversations_dirty", convId: live.convId });
     if (this.onTurnCompleted) {
       try {
         this.onTurnCompleted(live.convId, { status });
@@ -1306,6 +1339,28 @@ export class ClaudeManager {
       filesChanged: rich.filesChanged,
       artifacts: rich.artifacts,
     };
+  }
+
+  async getSupportedCommands(convId) {
+    const rawId = convId ? await this.resolveRawId(convId).catch(() => "") : "";
+    const live = rawId ? this.liveByRawId.get(rawId) : null;
+    if (live?.query && typeof live.query.supportedCommands === "function") {
+      try {
+        const cmds = await Promise.race([
+          live.query.supportedCommands(),
+          new Promise((_, rej) => setTimeout(() => rej(new Error("timeout")), 1500)),
+        ]);
+        if (Array.isArray(cmds) && cmds.length) {
+          live.supportedCommands = cmds;
+          this.cachedSupportedCommands = cmds;
+          return cmds;
+        }
+      } catch {}
+    }
+    if (Array.isArray(live?.supportedCommands) && live.supportedCommands.length) {
+      return live.supportedCommands;
+    }
+    return Array.isArray(this.cachedSupportedCommands) ? this.cachedSupportedCommands : [];
   }
 
   async getWorkspaceRoot(convId) {

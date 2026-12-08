@@ -64,12 +64,17 @@ export async function inspectGitRepos(roots = []) {
         ]);
 
       let recentCommits = [];
+      let branches = [];
+      let ahead = 0;
+      let behind = 0;
+      let stashCount = 0;
       try {
-        const { stdout: logOut } = await execFileAsync(
-          "git",
-          ["-C", ws, "log", "-n", "8", "--pretty=format:%h%x09%s%x09%an%x09%ar"],
-          { timeout: 5000 }
-        );
+        const [{ stdout: logOut }, { stdout: brListOut }, { stdout: abOut }, { stdout: stOut }] = await Promise.all([
+          execFileAsync("git", ["-C", ws, "log", "-n", "8", "--pretty=format:%h%x09%s%x09%an%x09%ar"], { timeout: 5000 }),
+          execFileAsync("git", ["-C", ws, "for-each-ref", "--sort=-committerdate", "--format=%(refname:short)", "refs/heads"], { timeout: 5000 }).catch(() => ({ stdout: "" })),
+          execFileAsync("git", ["-C", ws, "rev-list", "--left-right", "--count", "HEAD...@{u}"], { timeout: 4000 }).catch(() => ({ stdout: "" })),
+          execFileAsync("git", ["-C", ws, "stash", "list"], { timeout: 4000 }).catch(() => ({ stdout: "" })),
+        ]);
         recentCommits = String(logOut || "")
           .split(/\r?\n/)
           .filter(Boolean)
@@ -77,6 +82,20 @@ export async function inspectGitRepos(roots = []) {
             const [hash = "", message = "", author = "", relativeTime = ""] = line.split("\t");
             return { hash, message, author, relativeTime };
           });
+        branches = String(brListOut || "")
+          .split(/\r?\n/)
+          .map((s) => s.trim())
+          .filter(Boolean)
+          .slice(0, 25);
+        const abParts = String(abOut || "").trim().split(/\s+/);
+        if (abParts.length === 2) {
+          ahead = Number(abParts[0]) || 0;
+          behind = Number(abParts[1]) || 0;
+        }
+        stashCount = String(stOut || "")
+          .split(/\r?\n/)
+          .filter((l) => l.trim().length > 0)
+          .length;
       } catch {}
 
       const unstagedMap = parseNumstatMap(unstagedStat);
@@ -138,6 +157,10 @@ export async function inspectGitRepos(roots = []) {
         workspace: ws,
         workspaceName: path.basename(ws),
         branch: String(branchOut || "").trim(),
+        branches,
+        ahead,
+        behind,
+        stashCount,
         stagedCount,
         unstagedCount,
         files,
@@ -148,7 +171,24 @@ export async function inspectGitRepos(roots = []) {
   return results;
 }
 
-export async function executeGitAction({ roots = [], workspace = "", action = "", filePath = "", message = "", stageAll = false } = {}) {
+function validateBranchName(branch) {
+  const b = String(branch || "").trim();
+  if (!b || b.startsWith("-") || b.includes("..") || !/^[A-Za-z0-9._/-]+$/.test(b)) {
+    throw Object.assign(new Error("Invalid branch name"), { statusCode: 400 });
+  }
+  return b;
+}
+
+export async function executeGitAction({
+  roots = [],
+  workspace = "",
+  action = "",
+  filePath = "",
+  message = "",
+  stageAll = false,
+  branch = "",
+  confirm = false,
+} = {}) {
   const act = String(action || "").trim().toLowerCase();
   const { ws, relPath } = validateWorkspaceAndFile(roots, workspace, filePath);
 
@@ -191,6 +231,63 @@ export async function executeGitAction({ roots = [], workspace = "", action = ""
       workspace: ws,
       output: String(stdout || stderr || "").trim(),
     };
+  }
+  if (act === "checkout") {
+    const targetBranch = validateBranchName(branch || message);
+    const { stdout, stderr } = await execFileAsync("git", ["-C", ws, "checkout", targetBranch], { timeout: 12000 });
+    return {
+      ok: true,
+      action: act,
+      workspace: ws,
+      branch: targetBranch,
+      output: String(stdout || stderr || "").trim(),
+    };
+  }
+  if (act === "pull") {
+    const { stdout, stderr } = await execFileAsync("git", ["-C", ws, "pull", "--ff-only"], { timeout: 20000 });
+    return {
+      ok: true,
+      action: act,
+      workspace: ws,
+      output: String(stdout || stderr || "").trim(),
+    };
+  }
+  if (act === "stash") {
+    const args = ["-C", ws, "stash", "push"];
+    if (String(message || "").trim()) args.push("-m", String(message).trim());
+    const { stdout, stderr } = await execFileAsync("git", args, { timeout: 12000 });
+    return {
+      ok: true,
+      action: act,
+      workspace: ws,
+      output: String(stdout || stderr || "").trim(),
+    };
+  }
+  if (act === "stash_pop") {
+    const { stdout, stderr } = await execFileAsync("git", ["-C", ws, "stash", "pop"], { timeout: 12000 });
+    return {
+      ok: true,
+      action: act,
+      workspace: ws,
+      output: String(stdout || stderr || "").trim(),
+    };
+  }
+  if (act === "discard") {
+    if (confirm !== true) {
+      throw Object.assign(new Error("Explicit confirm: true is required for discard"), { statusCode: 400 });
+    }
+    if (!relPath) {
+      throw Object.assign(new Error("filePath is required for discard"), { statusCode: 400 });
+    }
+    const { stdout: stOut } = await execFileAsync("git", ["-C", ws, "status", "--porcelain=v1", "--", relPath], { timeout: 5000 });
+    const statusLine = String(stOut || "").trim();
+    if (statusLine.startsWith("??")) {
+      const targetFile = path.resolve(ws, relPath);
+      fs.rmSync(targetFile, { recursive: true, force: true });
+    } else {
+      await execFileAsync("git", ["-C", ws, "checkout", "HEAD", "--", relPath], { timeout: 8000 });
+    }
+    return { ok: true, action: act, workspace: ws, relPath };
   }
   throw Object.assign(new Error(`Unsupported git action: ${action}`), { statusCode: 400 });
 }

@@ -102,6 +102,47 @@ final class ProviderLimits {
         return Collections.unmodifiableList(result);
     }
 
+    static final class BankedReset {
+        final String resetId, displayLabel, ineligibleReason, expireTime;
+        final boolean claimable;
+        final int remainingCount;
+        BankedReset(String resetId, String displayLabel, boolean claimable, int remainingCount, String ineligibleReason, String expireTime) {
+            this.resetId = resetId;
+            this.displayLabel = displayLabel;
+            this.claimable = claimable;
+            this.remainingCount = remainingCount;
+            this.ineligibleReason = ineligibleReason;
+            this.expireTime = expireTime;
+        }
+    }
+
+    static List<BankedReset> parseGeminiBankedResets(JSONObject response) {
+        List<BankedReset> out = new ArrayList<>();
+        JSONArray providers = response != null ? response.optJSONArray("providers") : null;
+        if (providers == null) return out;
+        for (int i = 0; i < providers.length(); i++) {
+            JSONObject p = providers.optJSONObject(i);
+            if (p == null || !"gemini".equals(clean(p, "id", 24))) continue;
+            JSONArray brs = p.optJSONArray("bankedResets");
+            if (brs == null) continue;
+            for (int j = 0; j < brs.length(); j++) {
+                JSONObject b = brs.optJSONObject(j);
+                if (b == null) continue;
+                String rid = clean(b, "resetId", 128);
+                if (rid.isEmpty()) continue;
+                out.add(new BankedReset(
+                    rid,
+                    clean(b, "displayLabel", 96),
+                    b.optBoolean("claimable", false),
+                    b.optInt("remainingCount", 0),
+                    clean(b, "ineligibleReason", 96),
+                    clean(b, "expireTime", 48)
+                ));
+            }
+        }
+        return out;
+    }
+
     private static boolean knownId(String id) {
         for (String known : IDS) if (known.equals(id)) return true;
         return false;

@@ -20,6 +20,7 @@ import java.net.URL;
 import java.net.URLEncoder;
 import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
+import java.util.Collections;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
@@ -51,8 +52,10 @@ final class ApiClient {
     private final LruCache<String, Models.TranscriptPayload> transcriptCache = new LruCache<>(24);
     private final ConcurrentHashMap<String, String> transcriptEtags = new ConcurrentHashMap<>();
     private final ConcurrentHashMap<String, String> listEtags = new ConcurrentHashMap<>();
+    private final ConcurrentHashMap<String, Integer> bitmapEpochs = new ConcurrentHashMap<>();
     private final ConcurrentHashMap<String, List<Models.ConversationItem>> listCache = new ConcurrentHashMap<>();
     private volatile List<Models.ProviderModelCatalog> cachedProviderCatalogs = null;
+    private volatile List<ProviderLimits.BankedReset> lastGeminiBankedResets = Collections.emptyList();
     private String lanUrl;
     private String tailscaleUrl;
     private String token;
@@ -112,6 +115,21 @@ final class ApiClient {
 
     void clearBitmapCache() {
         bitmapCache.evictAll();
+    }
+
+    void reloadFromPrefs() {
+        String l = prefs.getString(PREF_LAN_URL, lanUrl);
+        String t = prefs.getString(PREF_TS_URL, tailscaleUrl);
+        String tk = prefs.getString(PREF_TOKEN, token);
+        this.lanUrl = cleanBase(l);
+        this.tailscaleUrl = cleanBase(t);
+        if (tk != null && !tk.isEmpty()) this.token = tk;
+    }
+
+    void invalidateBitmapUrl(String urlPrefix) {
+        if (urlPrefix == null || urlPrefix.isEmpty()) return;
+        Integer prev = bitmapEpochs.get(urlPrefix);
+        bitmapEpochs.put(urlPrefix, (prev != null ? prev : 0) + 1);
     }
 
     Models.TranscriptPayload getCachedTranscript(String convId) {
@@ -242,13 +260,28 @@ final class ApiClient {
         return Models.parseUsageSummary(obj);
     }
 
+    List<ProviderLimits.BankedReset> getLastGeminiBankedResets() {
+        return lastGeminiBankedResets;
+    }
+
     List<ProviderLimits.Account> getProviderLimits() throws Exception {
         JSONObject obj = requestApi("/api/usage/providers", "GET", null, 15000);
+        lastGeminiBankedResets = ProviderLimits.parseGeminiBankedResets(obj);
         return ProviderLimits.parse(obj);
     }
 
     List<ProviderLimits.Account> probeProviderLimits() throws Exception {
         JSONObject obj = requestApi("/api/usage/providers/probe", "POST", new JSONObject(), 22000);
+        lastGeminiBankedResets = ProviderLimits.parseGeminiBankedResets(obj);
+        return ProviderLimits.parse(obj);
+    }
+
+    List<ProviderLimits.Account> claimAntigravityReset(String resetId, String project) throws Exception {
+        JSONObject body = new JSONObject();
+        body.put("resetId", resetId != null ? resetId : "");
+        if (project != null && !project.isEmpty()) body.put("project", project);
+        JSONObject obj = requestApi("/api/usage/antigravity/claim-reset", "POST", body, 15000);
+        lastGeminiBankedResets = ProviderLimits.parseGeminiBankedResets(obj);
         return ProviderLimits.parse(obj);
     }
 
@@ -378,6 +411,16 @@ final class ApiClient {
             rc.workspace = ro.optString("workspace", "");
             rc.workspaceName = ro.optString("workspaceName", "");
             rc.branch = ro.optString("branch", "");
+            rc.ahead = ro.optInt("ahead", 0);
+            rc.behind = ro.optInt("behind", 0);
+            rc.stashCount = ro.optInt("stashCount", 0);
+            JSONArray brs = ro.optJSONArray("branches");
+            if (brs != null) {
+                for (int b = 0; b < brs.length(); b++) {
+                    String bn = brs.optString(b, "").trim();
+                    if (!bn.isEmpty()) rc.branches.add(bn);
+                }
+            }
             rc.stagedCount = ro.optInt("stagedCount", 0);
             rc.unstagedCount = ro.optInt("unstagedCount", 0);
             JSONArray fs = ro.optJSONArray("files");
@@ -424,12 +467,20 @@ final class ApiClient {
 
     List<Models.GitRepoChanges> runGitAction(String convId, String workspace, String action,
                                              String filePath, String message, boolean stageAll) throws Exception {
+        return runGitAction(convId, workspace, action, filePath, message, stageAll, "", false);
+    }
+
+    List<Models.GitRepoChanges> runGitAction(String convId, String workspace, String action,
+                                             String filePath, String message, boolean stageAll,
+                                             String branch, boolean confirm) throws Exception {
         String path = "/api/conversations/" + URLEncoder.encode(convId, "UTF-8") + "/git/action";
         JSONObject body = new JSONObject();
         if (workspace != null && !workspace.isEmpty()) body.put("workspace", workspace);
         body.put("action", action != null ? action : "");
         if (filePath != null && !filePath.isEmpty()) body.put("filePath", filePath);
         if (message != null && !message.isEmpty()) body.put("message", message);
+        if (branch != null && !branch.isEmpty()) body.put("branch", branch);
+        if (confirm) body.put("confirm", true);
         body.put("stageAll", stageAll);
         JSONObject res = requestApi(path, "POST", body, 20000);
         return parseGitReposArray(res.optJSONArray("repos"));
@@ -628,11 +679,180 @@ final class ApiClient {
     }
 
     JSONObject runChatCommand(String convId, String command, String args) throws Exception {
-        JSONObject body = new JSONObject();
+        return runChatCommand(convId, command, args, null);
+    }
+
+    JSONObject runChatCommand(String convId, String command, String args, JSONObject extra) throws Exception {
+        JSONObject body = extra != null ? new JSONObject(extra.toString()) : new JSONObject();
         body.put("command", command != null ? command : "");
         if (args != null && !args.isEmpty()) body.put("args", args);
         String path = "/api/conversations/" + URLEncoder.encode(convId, "UTF-8") + "/command";
         return requestApi(path, "POST", body, 35000);
+    }
+
+    Models.TaskLogChunk getTaskLog(String convId, String taskId, long offset) throws Exception {
+        String path = "/api/conversations/" + URLEncoder.encode(convId, "UTF-8")
+            + "/tasks/" + URLEncoder.encode(taskId, "UTF-8")
+            + "/log?offset=" + offset;
+        JSONObject res = requestApi(path, "GET", null, 12000);
+        Models.TaskLogChunk chunk = new Models.TaskLogChunk();
+        chunk.ok = res.optBoolean("ok", false);
+        chunk.taskId = res.optString("taskId", taskId);
+        chunk.exists = res.optBoolean("exists", false);
+        chunk.sizeBytes = res.optLong("sizeBytes", 0L);
+        chunk.nextOffset = res.optLong("nextOffset", 0L);
+        chunk.mtimeMs = res.optLong("mtimeMs", 0L);
+        chunk.running = res.optBoolean("running", false);
+        chunk.content = res.optString("content", "");
+        return chunk;
+    }
+
+    Models.ProviderCommandsResult getConversationCommands(String convId) throws Exception {
+        String path = "/api/conversations/" + URLEncoder.encode(convId, "UTF-8") + "/commands";
+        JSONObject res = requestApi(path, "GET", null, 12000);
+        Models.ProviderCommandsResult out = new Models.ProviderCommandsResult();
+        out.provider = res.optString("provider", "");
+        JSONArray cmds = res.optJSONArray("commands");
+        if (cmds != null) {
+            for (int i = 0; i < cmds.length(); i++) {
+                JSONObject co = cmds.optJSONObject(i);
+                if (co == null) continue;
+                Models.SlashCommand sc = new Models.SlashCommand();
+                sc.name = co.optString("name", "");
+                sc.slash = co.optString("slash", sc.name.isEmpty() ? "" : ("/" + sc.name));
+                sc.description = co.optString("description", "");
+                sc.argumentHint = co.optString("argumentHint", "");
+                sc.scope = co.optString("scope", "provider");
+                sc.interactive = co.optBoolean("interactive", false);
+                if (!sc.slash.isEmpty()) out.commands.add(sc);
+            }
+        }
+        JSONArray rps = res.optJSONArray("revertPoints");
+        if (rps != null) {
+            for (int i = 0; i < rps.length(); i++) {
+                JSONObject ro = rps.optJSONObject(i);
+                if (ro == null) continue;
+                Models.RevertPoint rp = new Models.RevertPoint();
+                rp.turnId = ro.optString("turnId", "");
+                rp.index = ro.optInt("index", i + 1);
+                rp.preview = ro.optString("preview", "Turn " + rp.index);
+                rp.itemCount = ro.optInt("itemCount", 0);
+                if (!rp.turnId.isEmpty()) out.revertPoints.add(rp);
+            }
+        }
+        return out;
+    }
+
+    Models.ConversationItem handoffConversation(String sourceConvId, String targetProvider,
+                                                String targetModel, String targetEngine,
+                                                String cwd, String prompt) throws Exception {
+        JSONObject body = new JSONObject();
+        body.put("targetProvider", targetProvider != null ? targetProvider : "");
+        if (targetModel != null && !targetModel.isEmpty()) body.put("targetModel", targetModel);
+        if (targetEngine != null && !targetEngine.isEmpty()) body.put("targetEngine", targetEngine);
+        if (cwd != null && !cwd.isEmpty()) body.put("cwd", cwd);
+        if (prompt != null && !prompt.isEmpty()) body.put("prompt", prompt);
+        String path = "/api/conversations/" + URLEncoder.encode(sourceConvId, "UTF-8") + "/handoff";
+        JSONObject res = requestApi(path, "POST", body, 45000);
+        Models.ConversationItem conv = Models.parseConversation(res.optJSONObject("conversation"));
+        if (conv.id.isEmpty()) {
+            conv.id = res.optString("conversationId", "");
+        }
+        return conv;
+    }
+
+    interface SseListener {
+        void onEvent(String eventType, JSONObject data);
+        void onDisconnected(Exception error);
+    }
+
+    static final class SseSubscription implements AutoCloseable {
+        private volatile boolean closed = false;
+        private volatile HttpURLConnection activeConn = null;
+        private Thread thread;
+
+        void attach(Thread t) { this.thread = t; }
+        void setConn(HttpURLConnection c) { this.activeConn = c; }
+        boolean isClosed() { return closed; }
+
+        @Override
+        public void close() {
+            closed = true;
+            HttpURLConnection c = activeConn;
+            if (c != null) {
+                try { c.disconnect(); } catch (Exception ignored) {}
+            }
+            if (thread != null) {
+                thread.interrupt();
+            }
+        }
+    }
+
+    SseSubscription connectEventStream(final String convIdFilter, final SseListener listener) {
+        final SseSubscription sub = new SseSubscription();
+        Thread t = new Thread(() -> {
+            HttpURLConnection conn = null;
+            try {
+                String rel = "/api/events" + (convIdFilter != null && !convIdFilter.isEmpty()
+                    ? ("?convId=" + URLEncoder.encode(convIdFilter, "UTF-8")) : "");
+                String[] urls = orderedUrls();
+                String targetBase = "";
+                for (String u : urls) {
+                    if (u != null && !u.isEmpty()) {
+                        targetBase = u;
+                        break;
+                    }
+                }
+                if (targetBase.isEmpty()) throw new Exception("No bridge URL");
+                conn = (HttpURLConnection) new URL(targetBase + rel).openConnection();
+                sub.setConn(conn);
+                conn.setRequestMethod("GET");
+                conn.setConnectTimeout(4500);
+                conn.setReadTimeout(45000);
+                conn.setRequestProperty("Accept", "text/event-stream");
+                if (token != null && !token.isEmpty()) {
+                    conn.setRequestProperty("Authorization", "Bearer " + token);
+                }
+                int code = conn.getResponseCode();
+                if (code < 200 || code >= 300) throw new Exception("SSE HTTP " + code);
+                try (BufferedReader br = new BufferedReader(
+                    new InputStreamReader(conn.getInputStream(), StandardCharsets.UTF_8), 2048)) {
+                    String curEvent = "message";
+                    StringBuilder dataBuf = new StringBuilder();
+                    String line;
+                    while (!sub.isClosed() && (line = br.readLine()) != null) {
+                        if (line.startsWith(":")) continue;
+                        if (line.isEmpty()) {
+                            if (dataBuf.length() > 0 && listener != null) {
+                                JSONObject obj = new JSONObject();
+                                try { obj = new JSONObject(dataBuf.toString()); } catch (Exception ignored) {}
+                                listener.onEvent(curEvent, obj);
+                            }
+                            curEvent = "message";
+                            dataBuf.setLength(0);
+                            continue;
+                        }
+                        if (line.startsWith("event:")) {
+                            curEvent = line.substring(6).trim();
+                        } else if (line.startsWith("data:")) {
+                            if (dataBuf.length() > 0) dataBuf.append('\n');
+                            dataBuf.append(line.substring(5).trim());
+                        }
+                    }
+                }
+                if (!sub.isClosed() && listener != null) listener.onDisconnected(null);
+            } catch (Exception e) {
+                if (!sub.isClosed() && listener != null) listener.onDisconnected(e);
+            } finally {
+                if (conn != null) {
+                    try { conn.disconnect(); } catch (Exception ignored) {}
+                }
+            }
+        }, "cybr-sse");
+        t.setDaemon(true);
+        sub.attach(t);
+        t.start();
+        return sub;
     }
 
     void stopConversation(String convId) throws Exception {
@@ -684,7 +904,8 @@ final class ApiClient {
             throw new Exception("Empty image URL");
         }
         int targetMax = Math.max(200, maxDimPx);
-        String cacheKey = urlPathOrUrl + "#" + targetMax;
+        Integer epoch = bitmapEpochs.get(urlPathOrUrl);
+        String cacheKey = urlPathOrUrl + "#" + (epoch != null ? epoch : 0) + "#" + targetMax;
         Bitmap cached = bitmapCache.get(cacheKey);
         if (cached != null && !cached.isRecycled()) {
             return cached;

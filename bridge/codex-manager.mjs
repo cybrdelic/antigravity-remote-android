@@ -590,6 +590,7 @@ export class CodexManager {
     annotations = null,
     onRateLimits = null,
     onTurnCompleted = null,
+    onEvent = null,
     spawnProcess = spawn,
   } = {}) {
     this.exe = String(exe || "").trim();
@@ -597,6 +598,7 @@ export class CodexManager {
     this.annotations = annotations;
     this.onRateLimits = onRateLimits;
     this.onTurnCompleted = onTurnCompleted;
+    this.onEvent = onEvent;
     this.spawnProcess = spawnProcess;
 
     this.proc = null;
@@ -839,6 +841,8 @@ export class CodexManager {
       });
       live.currentFocus = `Approval needed: ${title}`;
       live.updateTime = new Date().toISOString();
+      this.onEvent?.({ type: "permission_request", convId: live.convId, kind: "approval", title });
+      this.onEvent?.({ type: "transcript_dirty", convId: live.convId });
       return;
     }
 
@@ -868,6 +872,8 @@ export class CodexManager {
       });
       live.currentFocus = `Question: ${clip(firstQ, 70)}`;
       live.updateTime = new Date().toISOString();
+      this.onEvent?.({ type: "permission_request", convId: live.convId, kind: "question", title: qs[0]?.header || "Question from Codex" });
+      this.onEvent?.({ type: "transcript_dirty", convId: live.convId });
       return;
     }
 
@@ -898,6 +904,7 @@ export class CodexManager {
       const meta = this.metaByRawId.get(rawId) || {};
       meta.name = String(params.threadName);
       this.metaByRawId.set(rawId, meta);
+      this.onEvent?.({ type: "conversations_dirty", convId: live.convId });
       return;
     }
 
@@ -914,9 +921,14 @@ export class CodexManager {
     if (method === "thread/status/changed" && params.status) {
       const wasRunning = live.running;
       live.running = params.status.type === "active";
-      if (wasRunning && !live.running && !live.activeTurnId && this.onTurnCompleted) {
-        try { this.onTurnCompleted(live.convId, "idle"); } catch {}
+      if (wasRunning && !live.running && !live.activeTurnId) {
+        this.onEvent?.({ type: "turn_completed", convId: live.convId, status: "completed" });
+        if (this.onTurnCompleted) {
+          try { this.onTurnCompleted(live.convId, "idle"); } catch {}
+        }
       }
+      this.onEvent?.({ type: "transcript_dirty", convId: live.convId });
+      this.onEvent?.({ type: "conversations_dirty", convId: live.convId });
       return;
     }
 
@@ -929,6 +941,8 @@ export class CodexManager {
       live.currentFocus = "Thinking…";
       const lt = this.ensureLiveTurn(live);
       lt.id = live.activeTurnId || lt.id;
+      this.onEvent?.({ type: "transcript_dirty", convId: live.convId });
+      this.onEvent?.({ type: "conversations_dirty", convId: live.convId });
       return;
     }
 
@@ -944,6 +958,9 @@ export class CodexManager {
         live.stoppedMidTurn = true;
         live.stopReason = params.turn?.error?.message || (status === "interrupted" ? "Stopped by user" : "Turn failed");
       }
+      this.onEvent?.({ type: "turn_completed", convId: live.convId, status });
+      this.onEvent?.({ type: "transcript_dirty", convId: live.convId });
+      this.onEvent?.({ type: "conversations_dirty", convId: live.convId });
       if (this.onTurnCompleted) {
         try { this.onTurnCompleted(live.convId, status); } catch {}
       }
@@ -955,17 +972,19 @@ export class CodexManager {
         title: String(p.step || ""),
         status: p.status === "completed" ? "completed" : (p.status === "inProgress" ? "running" : "pending"),
       }));
+      this.onEvent?.({ type: "transcript_dirty", convId: live.convId });
       return;
     }
 
     if (method === "item/started" && params.item) {
       const lt = this.ensureLiveTurn(live);
       const item = params.item;
-      lt.itemsById.set(item.id, item);
+      lt.itemsById.set(item.id, { startedAtMs: Date.now(), ...item });
       if (!lt.orderedIds.includes(item.id)) lt.orderedIds.push(item.id);
       if (item.type === "commandExecution") live.currentFocus = `Running ${clip(item.command, 60)}`;
       else if (item.type === "fileChange") live.currentFocus = "Editing files…";
       else if (item.type === "webSearch") live.currentFocus = `Searching ${clip(item.query, 60)}`;
+      this.onEvent?.({ type: "transcript_dirty", convId: live.convId });
       return;
     }
 
@@ -977,6 +996,7 @@ export class CodexManager {
       if (item.type === "agentMessage" && item.text) {
         live.lastReplySnippet = cleanTitle(item.text, "");
       }
+      this.onEvent?.({ type: "transcript_dirty", convId: live.convId });
       return;
     }
 
@@ -991,6 +1011,7 @@ export class CodexManager {
       existing.text = `${existing.text || ""}${params.delta || ""}`;
       live.lastReplySnippet = cleanTitle(existing.text, "");
       live.currentFocus = "Writing response…";
+      this.onEvent?.({ type: "transcript_dirty", convId: live.convId });
       return;
     }
 
@@ -1006,6 +1027,7 @@ export class CodexManager {
       if (!targetArr.length) targetArr.push("");
       targetArr[0] += params.delta || "";
       live.currentFocus = "Reasoning…";
+      this.onEvent?.({ type: "transcript_dirty", convId: live.convId });
       return;
     }
 
@@ -1015,6 +1037,7 @@ export class CodexManager {
       if (existing && existing.type === "commandExecution") {
         existing.aggregatedOutput = clip(`${existing.aggregatedOutput || ""}${params.delta || ""}`, 6000);
       }
+      this.onEvent?.({ type: "transcript_dirty", convId: live.convId });
     }
   }
 
@@ -1662,15 +1685,48 @@ export class CodexManager {
     return { ok: true, command: "compact", action: "compact_started" };
   }
 
-  async reviewThread(convId, { delivery = "inline" } = {}) {
+  async reviewThread(convId, { delivery = "inline", scope = "uncommitted", branch = "", commitSha = "", instructions = "" } = {}) {
     const rawId = await this.resolveRawId(convId);
     if (!rawId) throw Object.assign(new Error("Codex conversation not found"), { statusCode: 404 });
+    let target = { type: "uncommittedChanges" };
+    const s = String(scope || "").toLowerCase();
+    if ((s === "basebranch" || s === "base") && String(branch || "").trim()) {
+      target = { type: "baseBranch", branch: String(branch).trim() };
+    } else if (s === "commit" && String(commitSha || "").trim()) {
+      target = { type: "commit", sha: String(commitSha).trim() };
+    } else if (s === "custom" && String(instructions || "").trim()) {
+      target = { type: "custom", instructions: String(instructions).trim() };
+    }
     await this.sendRequest("review/start", {
       threadId: rawId,
-      target: { type: "uncommittedChanges" },
+      target,
       ...(delivery ? { delivery } : {}),
     });
-    return { ok: true, command: "review", action: "review_started" };
+    return { ok: true, command: "review", scope: s || "uncommitted", action: "review_started" };
+  }
+
+  async getRevertPoints(convId) {
+    const rawId = await this.resolveRawId(convId);
+    if (!rawId) return [];
+    const res = await this.sendRequest("thread/read", { threadId: rawId, includeTurns: true }).catch(() => null);
+    const turns = Array.isArray(res?.thread?.turns) ? res.thread.turns : [];
+    const points = [];
+    for (let i = 0; i < turns.length; i++) {
+      const t = turns[i];
+      if (!t?.id) continue;
+      const items = Array.isArray(t.items) ? t.items : [];
+      const userMsg = items.find((it) => it?.type === "userMessage");
+      const previewText = Array.isArray(userMsg?.content)
+        ? userMsg.content.map((c) => c?.text || "").filter(Boolean).join(" ")
+        : (userMsg?.text || "");
+      points.push({
+        turnId: String(t.id),
+        index: i + 1,
+        preview: cleanTitle(previewText, `Turn ${i + 1}`),
+        itemCount: items.length,
+      });
+    }
+    return points;
   }
 
   async revertThread(convId, arg = "") {

@@ -1468,7 +1468,13 @@ final class UiWidgets {
             row.addView(remTv, rLp);
         }
         if ("RUNNING".equalsIgnoreCase(tc.status)) {
-            TextView livePill = text(ctx, "LIVE", 9.5f, theme.GREEN, true);
+            String liveTxt = "LIVE";
+            if (tc.startedMs > 0) {
+                int sec = (int) Math.max(0L, (System.currentTimeMillis() - tc.startedMs) / 1000L);
+                liveTxt = "LIVE \u00b7 " + Models.formatDuration(sec);
+            }
+            TextView livePill = text(ctx, liveTxt, 9.5f, theme.GREEN, true);
+            if (tc.startedMs > 0) livePill.setTag("live_timer:" + tc.startedMs);
             livePill.setPadding(Theme.dp(ctx, 6), Theme.dp(ctx, 1.5f), Theme.dp(ctx, 6), Theme.dp(ctx, 1.5f));
             livePill.setBackground(Theme.rect(theme.GREEN_BG, Color.TRANSPARENT, 0, Theme.dp(ctx, 5)));
             LinearLayout.LayoutParams dLp = new LinearLayout.LayoutParams(
@@ -1576,9 +1582,14 @@ final class UiWidgets {
 
         boolean isDaemon = "DAEMON".equalsIgnoreCase(tc.status);
         String pillLabel = isDaemon ? "Daemon" : "Live";
+        if (!isDaemon && tc.startedMs > 0) {
+            int sec = (int) Math.max(0L, (System.currentTimeMillis() - tc.startedMs) / 1000L);
+            pillLabel = "Live \u00b7 " + Models.formatDuration(sec);
+        }
         int pillFg = isDaemon ? theme.BLUE_TEXT : theme.GREEN;
         int pillBg = isDaemon ? theme.BLUE_SUBTLE : theme.GREEN_BG;
         TextView pill = text(ctx, pillLabel, 10.5f, pillFg, true);
+        if (!isDaemon && tc.startedMs > 0) pill.setTag("live_timer:" + tc.startedMs);
         pill.setPadding(Theme.dp(ctx, 7), Theme.dp(ctx, 2), Theme.dp(ctx, 7), Theme.dp(ctx, 2));
         pill.setBackground(Theme.rect(pillBg, Color.TRANSPARENT, 0, Theme.dp(ctx, 99)));
         LinearLayout.LayoutParams pLp = new LinearLayout.LayoutParams(
@@ -1880,6 +1891,29 @@ final class UiWidgets {
             row.addView(cp);
         }
         return row;
+    }
+
+    static void updateLiveTimers(View root) {
+        if (root == null) return;
+        Object tag = root.getTag();
+        if (tag instanceof String && ((String) tag).startsWith("live_timer:") && root instanceof TextView) {
+            try {
+                long startedMs = Long.parseLong(((String) tag).substring(11));
+                if (startedMs > 0L) {
+                    int sec = (int) Math.max(0L, (System.currentTimeMillis() - startedMs) / 1000L);
+                    TextView tv = (TextView) root;
+                    String cur = tv.getText() != null ? tv.getText().toString() : "";
+                    String prefix = cur.startsWith("LIVE") ? "LIVE \u00b7 " : "Live \u00b7 ";
+                    tv.setText(prefix + Models.formatDuration(sec));
+                }
+            } catch (Exception ignored) {}
+        }
+        if (root instanceof ViewGroup) {
+            ViewGroup vg = (ViewGroup) root;
+            for (int i = 0; i < vg.getChildCount(); i++) {
+                updateLiveTimers(vg.getChildAt(i));
+            }
+        }
     }
 
     static void copyText(Context ctx, String txt) {

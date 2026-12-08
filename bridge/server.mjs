@@ -7,7 +7,7 @@ import zlib from "node:zlib";
 import { execFile } from "node:child_process";
 import { promisify } from "node:util";
 import { fileURLToPath } from "node:url";
-import { antigravityRead, codexRead, createUsageService, readClaudeAccountMeta, readUsageCapture, resolveCodexExecutable } from "./provider-usage.mjs";
+import { antigravityRead, claimAntigravityBankedReset, codexRead, createUsageService, readClaudeAccountMeta, readUsageCapture, resolveCodexExecutable } from "./provider-usage.mjs";
 import { aggregateAllProvidersUsage, modelFamilyLabel } from "./usage-aggregator.mjs";
 import { ProviderHistory } from "./provider-history.mjs";
 import { NativeProviderHistory, codexStdio, loadClaudeDiscovery } from "./native-provider-history.mjs";
@@ -18,6 +18,7 @@ import { ClaudeManager } from "./claude-manager.mjs";
 import { AcpManager } from "./acp-manager.mjs";
 import { MessageQueueManager } from "./message-queue.mjs";
 import { executeGitAction, inspectGitRepos } from "./git-workspace.mjs";
+import { buildHandoffPrompt, buildSseHub, cleanTitle, listProviderCommands, parseTaskLogTail } from "./conversation-tools.mjs";
 
 const execFileAsync = promisify(execFile);
 const acpManager = new AcpManager();
@@ -213,16 +214,37 @@ if (nativeHistoryConfig.claudeEnabled === true) {
 }
 const messageQueue = new MessageQueueManager();
 const queueDrainCooldown = new Map();
+const sseHub = buildSseHub();
+
+function handleBridgeEvent(ev) {
+  if (!ev || !ev.type) return;
+  sseHub.emit(ev.type, ev);
+}
+
+try {
+  if (fs.existsSync(BRAIN_ROOT)) {
+    const watcher = fs.watch(BRAIN_ROOT, { recursive: true }, (_eventType, filename) => {
+      const rel = String(filename || "").replace(/\\/g, "/");
+      const convId = rel.split("/")[0] || "";
+      if (!convId || convId.startsWith("_") || convId.startsWith(".")) return;
+      sseHub.emit("transcript_dirty", { convId });
+      sseHub.emit("conversations_dirty", { convId });
+    });
+    if (typeof watcher.unref === "function") watcher.unref();
+  }
+} catch {}
 
 const codexManager = new CodexManager({
   exe: nativeHistoryConfig.codexExecutable || "",
   annotations: providerAnnotations,
   onTurnCompleted: (convId) => scheduleQueueDrain(convId, 200),
+  onEvent: handleBridgeEvent,
 });
 const claudeManager = new ClaudeManager({
   executable: nativeHistoryConfig.claudeEnabled === true ? (nativeHistoryConfig.claudeExecutable || "") : "",
   annotations: providerAnnotations,
   onTurnCompleted: (convId) => scheduleQueueDrain(convId, 200),
+  onEvent: handleBridgeEvent,
 });
 
 async function dispatchMessageToConversation(id, {
@@ -2766,6 +2788,11 @@ const server = http.createServer(async (req, res) => {
       return sendJson(res, 200, { results: [...results, ...codexHits, ...claudeHits, ...staticHits] });
     }
 
+    if (req.method === "GET" && pathname === "/api/events") {
+      sseHub.addClient(req, res, url.searchParams.get("convId") || "");
+      return;
+    }
+
     if (req.method === "GET" && pathname === "/api/usage/providers") {
       res.setHeader("Cache-Control", "no-store");
       return sendJson(res, 200, await buildEnrichedProviderUsage());
@@ -2777,6 +2804,24 @@ const server = http.createServer(async (req, res) => {
         await claudeManager.probeRateLimits({ force: true }).catch(() => {});
       }
       return sendJson(res, 200, await buildEnrichedProviderUsage());
+    }
+
+    if (req.method === "POST" && pathname === "/api/usage/antigravity/claim-reset") {
+      const body = await readJsonBody(req);
+      try {
+        const claim = await claimAntigravityBankedReset({
+          resolveEnv: () => {
+            lsEnv = resolveLsEnv();
+            return lsEnv;
+          },
+          resetId: body.resetId || "",
+          project: body.project || "",
+        });
+        const usage = await buildEnrichedProviderUsage();
+        return sendJson(res, 200, { ok: true, claim, ...usage });
+      } catch (err) {
+        return sendJson(res, err?.statusCode || 400, { error: err?.message || "Failed to claim quota reset" });
+      }
     }
 
     if (req.method === "GET" && pathname === "/api/usage") {
@@ -3159,12 +3204,40 @@ const server = http.createServer(async (req, res) => {
           filePath: body.filePath || "",
           message: body.message || "",
           stageAll: Boolean(body.stageAll),
+          branch: body.branch || "",
+          confirm: body.confirm === true,
         });
         const repos = await inspectGitRepos(roots);
+        sseHub.emit("transcript_dirty", { convId: id });
         return sendJson(res, 200, { ...result, repos });
       } catch (err) {
         return sendJson(res, err?.statusCode || 400, { error: err?.message || "Git action failed" });
       }
+    }
+
+    const taskLogMatch = pathname.match(/^\/api\/conversations\/([^/]+)\/tasks\/([^/]+)\/log$/);
+    if (req.method === "GET" && taskLogMatch) {
+      const id = decodeURIComponent(taskLogMatch[1]);
+      const taskId = decodeURIComponent(taskLogMatch[2]);
+      const offsetParam = url.searchParams.get("offset");
+      const offset = offsetParam !== null ? Number(offsetParam) : -1;
+      const convDir = path.join(BRAIN_ROOT, safeConvDirName(id));
+      const logData = parseTaskLogTail(convDir, taskId, { offset, maxBytes: 65536 });
+      return sendJson(res, 200, logData);
+    }
+
+    const commandsListMatch = pathname.match(/^\/api\/conversations\/([^/]+)\/commands$/);
+    if (req.method === "GET" && commandsListMatch) {
+      const id = decodeURIComponent(commandsListMatch[1]);
+      if (isNativeCodexId(id)) {
+        const revertPoints = codexManager.isConfigured() ? await codexManager.getRevertPoints(id).catch(() => []) : [];
+        return sendJson(res, 200, listProviderCommands({ provider: "codex", revertPoints }));
+      }
+      if (isNativeClaudeId(id)) {
+        const claudeCommands = claudeManager.isConfigured() ? await claudeManager.getSupportedCommands(id).catch(() => []) : [];
+        return sendJson(res, 200, listProviderCommands({ provider: "claude", claudeCommands }));
+      }
+      return sendJson(res, 200, listProviderCommands({ provider: "gemini" }));
     }
 
     const subagentTranscriptMatch = pathname.match(/^\/api\/conversations\/([^/]+)\/subagents\/([^/]+)\/transcript$/);
@@ -3420,7 +3493,13 @@ const server = http.createServer(async (req, res) => {
         }
         if (cmd === "review") {
           if (isNativeCodexId(id) && codexManager.isConfigured()) {
-            return sendJson(res, 200, await codexManager.reviewThread(id, { delivery: body.delivery || "inline" }));
+            return sendJson(res, 200, await codexManager.reviewThread(id, {
+              delivery: body.delivery || "inline",
+              scope: body.scope || "uncommitted",
+              branch: body.branch || "",
+              commitSha: body.commitSha || "",
+              instructions: body.instructions || body.args || "",
+            }));
           }
           const prompt = body.args
             ? `Review these changes carefully and summarize bugs, edge cases, and fixes:\n${body.args}`
@@ -3433,6 +3512,12 @@ const server = http.createServer(async (req, res) => {
             return sendJson(res, 200, await codexManager.revertThread(id, { beforeTurnId: body.beforeTurnId || body.turnId || "" }));
           }
           return sendJson(res, 400, { error: "/revert is supported on Codex threads." });
+        }
+        if (isNativeClaudeId(id) && claudeManager.isConfigured()) {
+          const argStr = String(body.args || "").trim();
+          const slashPrompt = `/${cmd}${argStr ? ` ${argStr}` : ""}`;
+          const dispatched = await dispatchMessageToConversation(id, { prompt: slashPrompt });
+          return sendJson(res, 200, { ok: true, command: cmd, dispatched });
         }
         return sendJson(res, 400, { error: `Unknown command: /${cmd}` });
       } catch (err) {
@@ -3543,6 +3628,123 @@ const server = http.createServer(async (req, res) => {
       }
       const created = await createConversationWithFallback(createPayload);
       return sendJson(res, 200, created);
+    }
+
+    const handoffMatch = pathname.match(/^\/api\/conversations\/([^/]+)\/handoff$/);
+    if (req.method === "POST" && handoffMatch) {
+      const id = decodeURIComponent(handoffMatch[1]);
+      const body = await readJsonBody(req);
+      const targetProvider = String(body.targetProvider || "").trim().toLowerCase();
+      const targetModel = String(body.targetModel || "").trim();
+      const targetEngine = String(body.targetEngine || "desktop").trim().toLowerCase();
+      const userPrompt = String(body.prompt || "").trim();
+      if (!targetProvider) return sendJson(res, 400, { error: "targetProvider is required" });
+
+      let sourceTitle = id;
+      let sourceProvider = isNativeCodexId(id) ? "Codex" : (isNativeClaudeId(id) ? "Claude Code" : (id.startsWith("acp:") ? "Antigravity ACP" : "Antigravity Gemini"));
+      let sourceModel = "";
+      let sourceTranscript = null;
+      let sourceProjectId = "";
+      let cwd = String(body.cwd || "").trim();
+
+      try {
+        if (isNativeCodexId(id) && codexManager.isConfigured()) {
+          sourceTranscript = await codexManager.getTranscriptPayload(id);
+          sourceTitle = sourceTranscript?.conversation?.annotations?.title || sourceTitle;
+          sourceModel = sourceTranscript?.conversation?.metadata?.model || "";
+        } else if (isNativeClaudeId(id) && claudeManager.isConfigured()) {
+          sourceTranscript = await claudeManager.getTranscriptPayload(id);
+          sourceTitle = sourceTranscript?.conversation?.annotations?.title || sourceTitle;
+          sourceModel = sourceTranscript?.conversation?.metadata?.model || "";
+        } else if (id.startsWith("acp:")) {
+          sourceTranscript = acpManager.getTranscript(id);
+          sourceTitle = sourceTranscript?.conversation?.annotations?.title || sourceTitle;
+          sourceModel = sourceTranscript?.conversation?.metadata?.model || "";
+        } else {
+          const convResp = await callConversationService("GetConversation", { conversationId: id }).catch(() => null);
+          const conv = convResp?.conversation || convResp;
+          sourceTitle = conv?.annotations?.title || conv?.state?.summary || id;
+          sourceProjectId = conv?.metadata?.projectId || "";
+          const full = parseTranscriptFull(id, -1, conv?.state?.runState || "RUN_STATE_IDLE");
+          sourceTranscript = { timeline: full?.timeline || [], conversation: conv };
+          sourceModel = full?.telemetry?.lastModel || "";
+        }
+      } catch {}
+
+      if (!cwd) {
+        const wsInfo = await getConvWorkspaceInfo(id).catch(() => ({ roots: [] }));
+        cwd = (wsInfo.roots && wsInfo.roots[0]) || os.homedir();
+      }
+
+      const handoffText = buildHandoffPrompt({
+        sourceTitle,
+        sourceProvider,
+        sourceModel,
+        cwd,
+        transcript: sourceTranscript,
+        userPrompt,
+      });
+      const newTitle = `${cleanTitle(sourceTitle, "Session")} · ${targetProvider === "codex" ? "Codex" : targetProvider === "claude" ? "Claude" : "Gemini"}`.slice(0, 72);
+
+      if (targetProvider === "codex") {
+        if (!codexManager.isConfigured()) return sendJson(res, 405, { error: "Codex runtime disabled." });
+        const created = await codexManager.createThread({
+          cwd,
+          model: targetModel,
+          reasoningEffort: body.effort || "",
+          approvalMode: body.approvalMode || "ask",
+          prompt: handoffText,
+          title: newTitle,
+        });
+        sseHub.emit("conversations_dirty", { convId: created.conversationId });
+        return sendJson(res, 200, { ok: true, targetProvider, ...created });
+      }
+
+      if (targetProvider === "claude") {
+        if (!claudeManager.isConfigured()) return sendJson(res, 405, { error: "Claude Code runtime disabled." });
+        const created = await claudeManager.createSession({
+          cwd,
+          model: targetModel,
+          reasoningEffort: body.effort || "",
+          approvalMode: body.approvalMode || "ask",
+          prompt: handoffText,
+          title: newTitle,
+        });
+        sseHub.emit("conversations_dirty", { convId: created.conversationId });
+        return sendJson(res, 200, { ok: true, targetProvider, ...created });
+      }
+
+      if (targetProvider === "acp" || (targetProvider === "gemini" && targetEngine === "acp")) {
+        if (!acpManager.isInstalled()) return sendJson(res, 405, { error: "Official agy CLI not installed." });
+        const created = await acpManager.createSession({
+          cwd,
+          model: targetModel || "pro",
+          prompt: handoffText,
+          title: newTitle,
+        });
+        sseHub.emit("conversations_dirty", { convId: created.conversationId });
+        return sendJson(res, 200, { ok: true, targetProvider: "acp", ...created });
+      }
+
+      const createPayload = {
+        title: newTitle,
+        model: targetModel || "gemini-4-neon-high",
+        tags: ["mobile-handoff"],
+        prompt: [{ text: handoffText }],
+      };
+      const proj = sourceProjectId || (cwd ? path.basename(cwd) : "");
+      if (proj && proj !== "outside-of-project") {
+        createPayload.projectId = proj;
+      }
+      const created = await createConversationWithFallback(createPayload);
+      const newId = created?.conversationId || created?.conversation?.id || "";
+      sseHub.emit("conversations_dirty", { convId: newId });
+      return sendJson(res, 200, {
+        ok: true,
+        targetProvider: "gemini",
+        conversationId: newId,
+        ...created,
+      });
     }
 
     const convMatch = pathname.match(/^\/api\/conversations\/([^/]+)$/);

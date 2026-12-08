@@ -71,6 +71,7 @@ final class Models {
         String args = "";
         String output = "";
         String status = "DONE"; // DONE, RUNNING, STOPPED, DAEMON
+        long startedMs;
         String subagentConvId = "";
         final List<QuestionSpec> questions = new ArrayList<>();
         final List<MediaItem> media = new ArrayList<>();
@@ -229,10 +230,47 @@ final class Models {
         String workspace = "";
         String workspaceName = "";
         String branch = "";
+        int ahead;
+        int behind;
+        int stashCount;
+        final List<String> branches = new ArrayList<>();
         int stagedCount;
         int unstagedCount;
         final List<GitFileChange> files = new ArrayList<>();
         final List<GitCommitItem> recentCommits = new ArrayList<>();
+    }
+
+    static final class SlashCommand {
+        String name = "";
+        String slash = "";
+        String description = "";
+        String argumentHint = "";
+        String scope = "provider";
+        boolean interactive;
+    }
+
+    static final class RevertPoint {
+        String turnId = "";
+        int index;
+        String preview = "";
+        int itemCount;
+    }
+
+    static final class ProviderCommandsResult {
+        String provider = "";
+        final List<SlashCommand> commands = new ArrayList<>();
+        final List<RevertPoint> revertPoints = new ArrayList<>();
+    }
+
+    static final class TaskLogChunk {
+        boolean ok;
+        String taskId = "";
+        boolean exists;
+        long sizeBytes;
+        long nextOffset;
+        long mtimeMs;
+        boolean running;
+        String content = "";
     }
 
     static final class QueuedMessage {
@@ -402,6 +440,10 @@ final class Models {
             return "waiting_input".equals(derivedState)
                 || "waiting_permission".equals(derivedState)
                 || "waiting_question".equals(derivedState);
+        }
+
+        boolean isNeedsAttention() {
+            return isWaiting() || isStopped();
         }
 
         String displayTitle() {
@@ -817,6 +859,7 @@ final class Models {
                             tc.args = to.optString("args", "");
                             tc.output = to.optString("output", "");
                             tc.status = to.optString("status", "DONE");
+                            tc.startedMs = to.optLong("startedMs", to.optLong("startedAtMs", 0L));
                             tc.subagentConvId = to.optString("subagentConvId", "");
                             parseQuestionsInto(to.optJSONArray("questions"), tc.questions);
 

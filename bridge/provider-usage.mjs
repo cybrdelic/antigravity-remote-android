@@ -270,7 +270,77 @@ export function antigravityUsage(payload, now=Date.now(), quotaSummary=null) {
   if (typeof promptCredits === 'number' && Number.isFinite(promptCredits)) creditParts.push(`${promptCredits} prompt`);
   if (typeof flowCredits === 'number' && Number.isFinite(flowCredits)) creditParts.push(`${flowCredits} flow credits`);
   if (creditParts.length) res.note = `Live Antigravity limits \u00b7 ${creditParts.join(' / ')}`;
+
+  // Extract official Antigravity banked quota resets if present on RetrieveUserQuotaSummaryResponse
+  const summarySrc = quotaSummary?.response || quotaSummary;
+  const rawBanked = Array.isArray(summarySrc?.bankedResets) ? summarySrc.bankedResets : [];
+  if (rawBanked.length > 0) {
+    res.bankedResets = rawBanked
+      .filter((br) => br && typeof br === 'object' && br.resetId)
+      .map((br) => ({
+        resetId: String(br.resetId || ''),
+        displayLabel: String(br.displayLabel || 'Banked quota reset'),
+        claimable: Boolean(br.claimable),
+        remainingCount: Number(br.remainingCount || 0),
+        ineligibleReason: String(br.ineligibleReason || ''),
+        expireTime: typeof br.expireTime === 'string' ? br.expireTime : '',
+        bucketIds: Array.isArray(br.bucketIds) ? br.bucketIds.map(String) : [],
+      }));
+  }
   return res;
+}
+
+export async function claimAntigravityBankedReset({
+  lsAddress = '',
+  csrfToken = '',
+  resolveEnv = null,
+  resetId = '',
+  project = '',
+  requestId = '',
+  fetchFn = fetch,
+  timeoutMs = 5000,
+} = {}) {
+  const cleanResetId = String(resetId || '').trim();
+  if (!cleanResetId) throw Object.assign(new Error('resetId is required'), { statusCode: 400 });
+  let addr = lsAddress;
+  let token = csrfToken;
+  if ((!addr || !token) && typeof resolveEnv === 'function') {
+    try {
+      const env = resolveEnv();
+      addr = env?.lsAddress || addr;
+      token = env?.csrfToken || token;
+    } catch {}
+  }
+  if (!addr || !token) throw Object.assign(new Error('Antigravity Language Server unavailable'), { statusCode: 503 });
+  const normAddr = String(addr).replace(/^localhost:/i, '127.0.0.1:');
+  const ac = new AbortController();
+  const timer = setTimeout(() => ac.abort(), Math.max(800, Math.min(12000, timeoutMs)));
+  try {
+    const reqBody = {
+      resetId: cleanResetId,
+      requestId: requestId || `cybr_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`,
+      ...(project ? { project: String(project) } : {}),
+    };
+    const resp = await fetchFn(`http://${normAddr}/exa.language_server_pb.LanguageServerService/ClaimBankedQuotaReset`, {
+      method: 'POST',
+      signal: ac.signal,
+      headers: {
+        'Content-Type': 'application/json',
+        'Connect-Protocol-Version': '1',
+        'x-antigravity-csrf-token': token,
+      },
+      body: JSON.stringify(reqBody),
+    });
+    const text = await resp.text();
+    let parsed = {};
+    try { parsed = text ? JSON.parse(text) : {}; } catch {}
+    if (!resp.ok) {
+      throw Object.assign(new Error(parsed?.message || `LS returned HTTP ${resp.status}`), { statusCode: resp.status });
+    }
+    return { ok: true, resetId: cleanResetId, quotaSummary: parsed?.quotaSummary || parsed?.quota_summary || parsed };
+  } finally {
+    clearTimeout(timer);
+  }
 }
 
 export async function antigravityRead({ lsAddress = '', csrfToken = '', resolveEnv = null, fetchFn = fetch, timeoutMs = 2500 } = {}) {

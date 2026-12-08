@@ -107,6 +107,9 @@ final class MediaViewer {
     private View prevBtn;
     private View nextBtn;
     private View zoomResetBtn;
+    private TextView compareBtn;
+    private boolean compareMode = false;
+    private int compareGalleryIdx = -1;
     private boolean chromeVisible = true;
 
     // Gallery & active item state
@@ -774,6 +777,24 @@ final class MediaViewer {
         zoomResetBtn = resetTv;
         navRow.addView(zoomResetBtn);
 
+        compareBtn = new TextView(ctx);
+        compareBtn.setText("Compare");
+        compareBtn.setTextColor(0xFF60A5FA);
+        compareBtn.setTextSize(12);
+        compareBtn.setPadding(dp(12), dp(6), dp(12), dp(6));
+        compareBtn.setBackground(Theme.rect(0xFF172133, 0xFF2F5596, dp(1), dp(8)));
+        LinearLayout.LayoutParams cmpLp = new LinearLayout.LayoutParams(
+            LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT);
+        cmpLp.leftMargin = dp(8);
+        compareBtn.setLayoutParams(cmpLp);
+        compareBtn.setVisibility(View.GONE);
+        Spring.attachPressSpring(compareBtn, 0.94f);
+        compareBtn.setOnClickListener(v -> {
+            haptics.tick(v);
+            toggleCompareMode();
+        });
+        navRow.addView(compareBtn);
+
         View spacer2 = new View(ctx);
         navRow.addView(spacer2, new LinearLayout.LayoutParams(0, dp(1), 1f));
 
@@ -885,6 +906,11 @@ final class MediaViewer {
         audioStage.setVisibility(mode == MODE_AUDIO ? View.VISIBLE : View.GONE);
         mediaControlsBox.setVisibility(isMedia ? View.VISIBLE : View.GONE);
         zoomResetBtn.setVisibility(isMedia ? View.GONE : View.VISIBLE);
+        if (compareBtn != null) {
+            boolean canCompare = (mode == MODE_IMAGE && countGalleryImages() >= 2);
+            compareBtn.setVisibility(canCompare ? View.VISIBLE : View.GONE);
+            updateCompareButtonUi();
+        }
         if (openExtBtn != null) openExtBtn.setVisibility(View.GONE);
         if (isMedia) {
             navRow.setVisibility(galleryItems.size() > 1 ? View.VISIBLE : View.GONE);
@@ -967,20 +993,48 @@ final class MediaViewer {
 
         showSpinner(true);
         zoomView.setBitmap(null);
+        zoomView.setCompareBitmap(null);
         final long gen = ++activeLoadGen;
         ioExecutor.execute(() -> {
             try {
                 byte[] raw = api.fetchRawBytes(url);
                 Bitmap bmp = ApiClient.decodeSampledBitmap(raw, 2200);
+                Bitmap beforeBmp = null;
+                int prevImgIdx = findCompareTargetIndex();
+                if (compareMode && prevImgIdx >= 0 && prevImgIdx != galleryIdx) {
+                    String bUrl = resolveMediaUrl(galleryItems.get(prevImgIdx));
+                    if (!bUrl.isEmpty()) {
+                        try {
+                            beforeBmp = ApiClient.decodeSampledBitmap(api.fetchRawBytes(bUrl), 2200);
+                        } catch (Exception ignored) {}
+                    }
+                }
+                final Bitmap finalBeforeBmp = beforeBmp;
+                final int finalPrevIdx = prevImgIdx;
                 mainHandler.post(() -> {
                     if (gen != activeLoadGen || !isVisible()) return;
                     showSpinner(false);
                     currentRawBytes = raw;
                     zoomView.setBitmap(bmp);
+                    if (compareMode && finalBeforeBmp != null) {
+                        zoomView.setCompareBitmap(finalBeforeBmp);
+                        compareGalleryIdx = finalPrevIdx;
+                    } else {
+                        compareMode = false;
+                        zoomView.setCompareBitmap(null);
+                    }
+                    updateCompareButtonUi();
                     Spring.pop(zoomView, 0.95f);
                     StringBuilder sub = new StringBuilder();
                     sub.append(bmp.getWidth()).append(" \u00d7 ").append(bmp.getHeight());
                     if (raw.length > 0) sub.append(" \u00b7 ").append(Models.formatBytesCompact(raw.length));
+                    if (item.mimeType != null && !item.mimeType.isEmpty()) {
+                        String shortFmt = item.mimeType.replace("image/", "").toUpperCase(Locale.US);
+                        sub.append(" \u00b7 ").append(shortFmt);
+                    }
+                    if (compareMode && finalPrevIdx >= 0) {
+                        sub.append(" \u00b7 Split vs #").append(finalPrevIdx + 1);
+                    }
                     subtitleTv.setText(sub.toString());
                 });
             } catch (Exception e) {
@@ -990,6 +1044,53 @@ final class MediaViewer {
                 });
             }
         });
+    }
+
+    private int countGalleryImages() {
+        int c = 0;
+        for (Models.MediaItem m : galleryItems) {
+            if (m != null && m.isImage()) c++;
+        }
+        return c;
+    }
+
+    private int findCompareTargetIndex() {
+        if (compareGalleryIdx >= 0 && compareGalleryIdx < galleryItems.size()
+                && compareGalleryIdx != galleryIdx && galleryItems.get(compareGalleryIdx).isImage()) {
+            return compareGalleryIdx;
+        }
+        for (int step = galleryIdx - 1; step >= 0; step--) {
+            if (galleryItems.get(step).isImage()) return step;
+        }
+        for (int step = galleryItems.size() - 1; step > galleryIdx; step--) {
+            if (galleryItems.get(step).isImage()) return step;
+        }
+        return -1;
+    }
+
+    private void updateCompareButtonUi() {
+        if (compareBtn == null) return;
+        if (compareMode) {
+            compareBtn.setText("Split On");
+            compareBtn.setTextColor(0xFFFFFFFF);
+            compareBtn.setBackground(Theme.rect(0xFF2F7CF6, 0xFF60A5FA, dp(1), dp(8)));
+        } else {
+            compareBtn.setText("Compare");
+            compareBtn.setTextColor(0xFF60A5FA);
+            compareBtn.setBackground(Theme.rect(0xFF172133, 0xFF2F5596, dp(1), dp(8)));
+        }
+    }
+
+    private void toggleCompareMode() {
+        if (mode != MODE_IMAGE || countGalleryImages() < 2) return;
+        compareMode = !compareMode;
+        if (!compareMode) {
+            compareGalleryIdx = -1;
+        } else {
+            compareGalleryIdx = findCompareTargetIndex();
+        }
+        updateCompareButtonUi();
+        loadCurrentGalleryItem();
     }
 
     private void startMediaPlayback(Models.MediaItem item, String relOrFullUrl, boolean isVideo) {
@@ -1547,6 +1648,13 @@ final class MediaViewer {
         private final GestureDetector gestureDetector;
 
         private Bitmap bitmap;
+        private Bitmap compareBitmap;
+        private float splitRatio = 0.5f;
+        private boolean draggingSplit = false;
+        private final Paint splitLinePaint = new Paint(Paint.ANTI_ALIAS_FLAG);
+        private final Paint splitKnobPaint = new Paint(Paint.ANTI_ALIAS_FLAG);
+        private final Paint labelBgPaint = new Paint(Paint.ANTI_ALIAS_FLAG);
+        private final Paint labelTextPaint = new Paint(Paint.ANTI_ALIAS_FLAG);
         private float baseScale = 1f;
         private float minScale = 1f;
         private float maxScale = 6f;
@@ -1556,6 +1664,14 @@ final class MediaViewer {
 
         ZoomImageView(Context ctx) {
             super(ctx);
+            splitLinePaint.setColor(0xEEFFFFFF);
+            splitLinePaint.setStrokeWidth(ctx.getResources().getDisplayMetrics().density * 2f);
+            splitKnobPaint.setColor(0xFF2F7CF6);
+            splitKnobPaint.setStyle(Paint.Style.FILL);
+            labelBgPaint.setColor(0xB00A0B0E);
+            labelTextPaint.setColor(0xFFF4F4F5);
+            labelTextPaint.setTextSize(ctx.getResources().getDisplayMetrics().scaledDensity * 10.5f);
+            labelTextPaint.setTypeface(Typeface.DEFAULT_BOLD);
             scaleDetector = new ScaleGestureDetector(ctx, new ScaleGestureDetector.SimpleOnScaleGestureListener() {
                 @Override
                 public boolean onScaleBegin(ScaleGestureDetector detector) {
@@ -1641,6 +1757,12 @@ final class MediaViewer {
             invalidate();
         }
 
+        void setCompareBitmap(Bitmap beforeBmp) {
+            this.compareBitmap = beforeBmp;
+            this.splitRatio = 0.5f;
+            invalidate();
+        }
+
         void resetZoom() {
             animateToFit();
         }
@@ -1653,6 +1775,28 @@ final class MediaViewer {
 
         @Override
         public boolean onTouchEvent(MotionEvent event) {
+            if (compareBitmap != null && bitmap != null && getWidth() > 0 && event.getPointerCount() == 1) {
+                float hitSlop = getResources().getDisplayMetrics().density * 28f;
+                float splitX = getWidth() * splitRatio;
+                int act = event.getActionMasked();
+                if (act == MotionEvent.ACTION_DOWN && Math.abs(event.getX() - splitX) <= hitSlop) {
+                    draggingSplit = true;
+                    return true;
+                }
+                if (draggingSplit) {
+                    if (act == MotionEvent.ACTION_MOVE) {
+                        splitRatio = Math.max(0.05f, Math.min(0.95f, event.getX() / getWidth()));
+                        invalidate();
+                        return true;
+                    }
+                    if (act == MotionEvent.ACTION_UP || act == MotionEvent.ACTION_CANCEL) {
+                        draggingSplit = false;
+                        return true;
+                    }
+                }
+            } else if (draggingSplit && event.getPointerCount() > 1) {
+                draggingSplit = false;
+            }
             boolean s = scaleDetector.onTouchEvent(event);
             boolean g = gestureDetector.onTouchEvent(event);
             return s || g || super.onTouchEvent(event);
@@ -1661,7 +1805,40 @@ final class MediaViewer {
         @Override
         protected void onDraw(Canvas canvas) {
             super.onDraw(canvas);
-            if (bitmap != null && !bitmap.isRecycled()) {
+            if (bitmap == null || bitmap.isRecycled()) return;
+            if (compareBitmap != null && !compareBitmap.isRecycled() && getWidth() > 0) {
+                float splitX = getWidth() * splitRatio;
+                Matrix beforeMatrix = new Matrix(drawMatrix);
+                if (compareBitmap.getWidth() != bitmap.getWidth() || compareBitmap.getHeight() != bitmap.getHeight()) {
+                    float sx = (float) bitmap.getWidth() / Math.max(1f, compareBitmap.getWidth());
+                    float sy = (float) bitmap.getHeight() / Math.max(1f, compareBitmap.getHeight());
+                    float s = Math.min(sx, sy);
+                    beforeMatrix.preScale(s, s);
+                }
+                canvas.save();
+                canvas.clipRect(0f, 0f, splitX, getHeight());
+                canvas.drawBitmap(compareBitmap, beforeMatrix, bmpPaint);
+                canvas.restore();
+
+                canvas.save();
+                canvas.clipRect(splitX, 0f, getWidth(), getHeight());
+                canvas.drawBitmap(bitmap, drawMatrix, bmpPaint);
+                canvas.restore();
+
+                float d = getResources().getDisplayMetrics().density;
+                canvas.drawLine(splitX, 0f, splitX, getHeight(), splitLinePaint);
+                float cy = getHeight() * 0.5f;
+                canvas.drawCircle(splitX, cy, 15f * d, splitKnobPaint);
+                canvas.drawCircle(splitX, cy, 15f * d, splitLinePaint);
+                float pillPad = 7f * d;
+                float topY = getHeight() * 0.14f;
+                RectF bRect = new RectF(12f * d, topY, 72f * d, topY + 22f * d);
+                canvas.drawRoundRect(bRect, 6f * d, 6f * d, labelBgPaint);
+                canvas.drawText("BEFORE", bRect.left + pillPad, bRect.top + 15f * d, labelTextPaint);
+                RectF aRect = new RectF(getWidth() - 68f * d, topY, getWidth() - 12f * d, topY + 22f * d);
+                canvas.drawRoundRect(aRect, 6f * d, 6f * d, labelBgPaint);
+                canvas.drawText("AFTER", aRect.left + pillPad, aRect.top + 15f * d, labelTextPaint);
+            } else {
                 canvas.drawBitmap(bitmap, drawMatrix, bmpPaint);
             }
         }
