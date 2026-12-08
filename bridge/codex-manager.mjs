@@ -583,6 +583,74 @@ async function readTokenUsageFromRollout(filePath) {
   return null;
 }
 
+export async function detectCodexExternalActivityFromFile(filePath, nowMs = Date.now()) {
+  if (!filePath || !fs.existsSync(filePath)) return { working: false, focus: "", startedMs: 0, openCallCount: 0, statSig: "" };
+  let fh;
+  try {
+    fh = await fsp.open(filePath, "r");
+    const st = await fh.stat();
+    const mtime = Math.round(st.mtimeMs);
+    const statSig = `${mtime}:${st.size}`;
+    if (!mtime || (nowMs - mtime) > 900_000) {
+      return { working: false, focus: "", startedMs: 0, openCallCount: 0, statSig };
+    }
+    const tailBytes = Math.min(st.size, 64 * 1024);
+    if (tailBytes <= 0) return { working: false, focus: "", startedMs: 0, openCallCount: 0, statSig };
+    const buf = Buffer.allocUnsafe(tailBytes);
+    await fh.read(buf, 0, tailBytes, st.size - tailBytes);
+    const lines = buf.toString("utf8").split(/\r?\n/);
+    const startIdx = st.size > tailBytes ? 1 : 0;
+
+    let activeTurn = false;
+    let startedMs = mtime;
+    const openCalls = new Map();
+    for (let i = startIdx; i < lines.length; i++) {
+      const line = lines[i].trim();
+      if (!line) continue;
+      let rec;
+      try { rec = JSON.parse(line); } catch { continue; }
+      const tsMs = rec.timestamp ? (Date.parse(rec.timestamp) || mtime) : mtime;
+      if (rec.type === "event_msg" && rec.payload) {
+        const pt = rec.payload.type;
+        if (pt === "task_started" || pt === "turn_started") {
+          activeTurn = true;
+          startedMs = tsMs;
+          openCalls.clear();
+        } else if (pt === "task_complete" || pt === "turn_complete" || pt === "turn_aborted") {
+          activeTurn = false;
+          openCalls.clear();
+        }
+      } else if (rec.type === "response_item" && rec.payload) {
+        const pt = rec.payload.type;
+        if ((pt === "function_call" || pt === "custom_tool_call") && rec.payload.call_id) {
+          openCalls.set(String(rec.payload.call_id), { name: String(rec.payload.name || "tool"), startedMs: tsMs });
+        } else if ((pt === "function_call_output" || pt === "custom_tool_call_output") && rec.payload.call_id) {
+          openCalls.delete(String(rec.payload.call_id));
+        }
+      }
+    }
+
+    if (openCalls.size > 0) {
+      const latest = Array.from(openCalls.values()).at(-1);
+      return {
+        working: true,
+        focus: `Running ${latest?.name || "tool"}…`,
+        startedMs: latest?.startedMs || startedMs,
+        openCallCount: openCalls.size,
+        statSig,
+      };
+    }
+    if (activeTurn && (nowMs - mtime) < 45_000) {
+      return { working: true, focus: "Working in Codex…", startedMs, openCallCount: 0, statSig };
+    }
+    return { working: false, focus: "", startedMs: 0, openCallCount: 0, statSig };
+  } catch {
+    return { working: false, focus: "", startedMs: 0, openCallCount: 0, statSig: "" };
+  } finally {
+    try { await fh?.close(); } catch {}
+  }
+}
+
 export class CodexManager {
   constructor({
     exe = "",
@@ -614,6 +682,7 @@ export class CodexManager {
     this.rawByConvId = new Map();
     this.metaByRawId = new Map();
     this.liveByRawId = new Map();
+    this.externalStateByRawId = new Map();
     this.tokenUsageByRawId = new Map();
     this.lastRateLimits = null;
   }
@@ -1135,7 +1204,14 @@ export class CodexManager {
     const statusType = thread.status?.type || "";
     const flags = Array.isArray(thread.status?.activeFlags) ? thread.status.activeFlags : [];
     const hasPendingPerm = live ? live.pendingPermissions.size > 0 : false;
-    const isRunning = Boolean(live?.running || statusType === "active");
+    const ext = !live?.running ? this.externalStateByRawId.get(rawId) : null;
+    const extWindowMs = ext?.openCallCount > 0 ? 900_000 : 45_000;
+    const extFresh = Boolean(ext?.working && !live?.stoppedMidTurn && (Date.now() - (ext.checkedAt || 0)) < extWindowMs);
+    const isRunning = Boolean(live?.running || statusType === "active" || extFresh);
+    const activeFocus = live?.currentFocus || (extFresh ? ext.focus : "") || (isRunning ? "Working in Codex…" : "");
+    const activeSinceMs = isRunning
+      ? Number((live?.activeStartedMs || 0) || (extFresh ? ext.startedMs : 0) || 0)
+      : 0;
 
     let derivedState = "idle";
     let statusLabel = "Ready";
@@ -1149,7 +1225,7 @@ export class CodexManager {
     } else if (isRunning) {
       derivedState = "running";
       statusLabel = "Working";
-      statusDetail = live?.currentFocus || "Active turn";
+      statusDetail = activeFocus || "Active turn";
     } else if (statusType === "systemError" || live?.stoppedMidTurn) {
       derivedState = live?.stoppedMidTurn ? "stopped" : "error";
       statusLabel = live?.stoppedMidTurn ? "Stopped" : "Error";
@@ -1212,9 +1288,9 @@ export class CodexManager {
         canGit: Boolean(cwd),
       },
       telemetry: {
-        currentFocus: live?.currentFocus || (isRunning ? "Working in Codex…" : ""),
+        currentFocus: activeFocus,
         lastTool: live?.lastTool || "",
-        stepCount: live?.liveTurn?.orderedIds?.length || live?.lastStepCount || 0,
+        stepCount: live?.liveTurn?.orderedIds?.length || live?.lastStepCount || ext?.openCallCount || 0,
         activeSteps: live?.activeSteps || [],
         artifactCount: 0,
         mediaCount: 0,
@@ -1230,7 +1306,7 @@ export class CodexManager {
         statusDetail,
         derivedState,
         isWorking: isRunning,
-        activeSinceMs: isRunning ? Number(live?.activeStartedMs || 0) : 0,
+        activeSinceMs,
         pendingPermissionCount: live ? live.pendingPermissions.size : 0,
         stoppedMidTurn: Boolean(live?.stoppedMidTurn),
         stopReason: live?.stopReason || "",
@@ -1252,10 +1328,33 @@ export class CodexManager {
       ...(searchTerm ? { searchTerm } : {}),
     });
     const list = Array.isArray(res?.data) ? res.data : [];
-    const rows = [];
+    const now = Date.now();
+    const toCheck = [];
     for (const thread of list) {
       if (!thread?.id || thread.ephemeral) continue;
       this.registerThreadMeta(thread);
+      const live = this.liveByRawId.get(thread.id);
+      const updMs = thread.updatedAt ? Number(thread.updatedAt) * 1000 : 0;
+      if (!archived && !live?.running && thread.status?.type !== "active" && thread.path && updMs && (now - updMs) < 900_000) {
+        let statSig = "";
+        try {
+          const st = fs.statSync(thread.path);
+          statSig = `${Math.round(st.mtimeMs)}:${st.size}`;
+        } catch {}
+        const prevExt = this.externalStateByRawId.get(thread.id);
+        const needCheck = statSig && (!prevExt || prevExt.statSig !== statSig || (prevExt.working && (now - prevExt.checkedAt) > 6000));
+        if (needCheck) toCheck.push(thread);
+      }
+    }
+    if (toCheck.length) {
+      await Promise.allSettled(toCheck.slice(0, 12).map(async (thread) => {
+        const ext = await detectCodexExternalActivityFromFile(thread.path, now);
+        this.externalStateByRawId.set(thread.id, { ...ext, checkedAt: now });
+      }));
+    }
+    const rows = [];
+    for (const thread of list) {
+      if (!thread?.id || thread.ephemeral) continue;
       rows.push(this.serializeConversation(thread, archived));
     }
     return {

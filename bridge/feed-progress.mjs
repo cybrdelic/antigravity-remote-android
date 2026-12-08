@@ -1,4 +1,111 @@
 import fs from "node:fs";
+import path from "node:path";
+
+/**
+ * Returns mtimeMs (> 0) if a background task log file exists under convDir/.system_generated/tasks
+ * and was modified within maxAgeMs; returns 0 otherwise.
+ */
+export function getActiveTaskLogMtimeMs(convDir, taskId, { maxAgeMs = 180_000, nowMs = Date.now() } = {}) {
+  if (!convDir || !taskId) return 0;
+  try {
+    const shortId = path.basename(String(taskId).trim());
+    for (const p of [
+      path.join(convDir, ".system_generated", "tasks", `${shortId}.log`),
+      path.join(convDir, ".system_generated", "tasks", shortId),
+    ]) {
+      if (!fs.existsSync(p)) continue;
+      const st = fs.statSync(p);
+      if (st.isFile() && (nowMs - st.mtimeMs) < maxAgeMs) {
+        return Math.round(st.mtimeMs);
+      }
+    }
+  } catch {}
+  return 0;
+}
+
+/**
+ * Inspects parsed transcript tail rows for unfinished non-daemon background tasks
+ * whose task logs are still active on disk (even after an intermediate status reply).
+ */
+export function detectRunningDesktopBackgroundTasks(
+  parsedRows,
+  {
+    convDir = "",
+    formatToolPresentGerund = null,
+    maxAgeMs = 180_000,
+    nowMs = Date.now(),
+  } = {},
+) {
+  const rows = Array.isArray(parsedRows) ? parsedRows : [];
+  if (!rows.length) return { runningTasks: [], latestTaskMtimeMs: 0 };
+
+  const taskDoneSet = new Set();
+  const candidates = [];
+  let pendingToolCalls = [];
+  let lastCancelIdx = -1;
+  const tailFloor = Math.max(0, rows.length - 20);
+
+  for (let i = 0; i < rows.length; i++) {
+    const row = rows[i];
+    if (!row || typeof row !== "object") continue;
+
+    if (row.type === "SYSTEM_MESSAGE" && typeof row.content === "string") {
+      const doneMatch = row.content.match(/Task id "([^"]+)" finished with result:/);
+      if (doneMatch && doneMatch[1]) {
+        taskDoneSet.add(doneMatch[1].trim());
+        continue;
+      }
+      if (
+        /\b(turn|run|execution|request)\s+(was\s+)?(interrupted|cancelled|canceled|aborted|stopped)\b/i.test(row.content)
+      ) {
+        lastCancelIdx = i;
+        pendingToolCalls = [];
+      }
+      continue;
+    }
+
+    if (row.type === "PLANNER_RESPONSE") {
+      pendingToolCalls = Array.isArray(row.tool_calls)
+        ? row.tool_calls.filter((tc) => tc && tc.name && tc.name !== "update_focus" && tc.name !== "update_steps")
+        : [];
+      continue;
+    }
+
+    if (row.type === "GENERIC") {
+      const paired = pendingToolCalls.shift();
+      if (i >= tailFloor && row.status === "RUNNING" && typeof row.content === "string") {
+        const tm = row.content.match(/task id:\s*([^\s\n]+)/i);
+        if (tm && tm[1]) {
+          const args = paired?.args || {};
+          const isDaemon = Boolean(args.IsDaemon === true || String(args.IsDaemon).toLowerCase() === "true");
+          if (!isDaemon) {
+            const detail = paired && typeof formatToolPresentGerund === "function"
+              ? formatToolPresentGerund(paired.name, args)
+              : "";
+            candidates.push({
+              taskId: tm[1].trim(),
+              rowIndex: i,
+              focus: detail || "Running background task",
+            });
+          }
+        }
+      }
+    }
+  }
+
+  const runningTasks = [];
+  let latestTaskMtimeMs = 0;
+  for (const cand of candidates) {
+    if (cand.rowIndex <= lastCancelIdx || taskDoneSet.has(cand.taskId)) continue;
+    const mtimeMs = getActiveTaskLogMtimeMs(convDir, cand.taskId, { maxAgeMs, nowMs });
+    if (mtimeMs > 0) {
+      runningTasks.push({ taskId: cand.taskId, focus: cand.focus, mtimeMs });
+      if (mtimeMs > latestTaskMtimeMs) latestTaskMtimeMs = mtimeMs;
+    }
+  }
+
+  return { runningTasks, latestTaskMtimeMs };
+}
 
 /**
  * Coordinates cache invalidation, debounced filesystem watchers, and live
@@ -9,8 +116,21 @@ export function createFeedCoordinator({
   readChatFeed,
   sseHub,
   desktopFeedPreviews = null,
+  quickCache = null,
 } = {}) {
   const pendingTimers = new Map();
+  const recentlyTouchedIds = new Map();
+
+  function markRecentlyTouched(convId) {
+    if (!convId) return;
+    const now = Date.now();
+    recentlyTouchedIds.set(convId, now);
+    if (recentlyTouchedIds.size > 64) {
+      for (const [k, ts] of recentlyTouchedIds) {
+        if (now - ts > 600_000) recentlyTouchedIds.delete(k);
+      }
+    }
+  }
 
   function invalidateScope(convId = "", scopePrefix = "") {
     if (!readChatFeed) return;
@@ -68,6 +188,7 @@ export function createFeedCoordinator({
     extractConvId = null,
     emitTranscriptDirty = false,
     delayMs = 220,
+    shouldInvalidateFeed = null,
     onChange = null,
   }) {
     if (!dir || !fs.existsSync(dir)) return null;
@@ -79,11 +200,18 @@ export function createFeedCoordinator({
         if (extractConvId && !convId) return;
         const debounceKey = `${scopePrefix}:${convId || "_all"}`;
         scheduleDebouncedWatchFire(debounceKey, delayMs, () => {
-          if (convId && desktopFeedPreviews) {
-            desktopFeedPreviews.delete(convId);
+          const allowInvalidate = typeof shouldInvalidateFeed === "function"
+            ? Boolean(shouldInvalidateFeed(convId, rel))
+            : true;
+          if (convId) {
+            desktopFeedPreviews?.delete(convId);
+            quickCache?.delete(convId);
+            markRecentlyTouched(convId);
           }
           if (onChange) onChange(convId, rel);
-          readChatFeed?.invalidate(scopePrefix);
+          if (allowInvalidate) {
+            readChatFeed?.invalidate(scopePrefix);
+          }
           if (emitTranscriptDirty && convId) {
             sseHub?.emit("transcript_dirty", { convId });
           }
@@ -101,6 +229,7 @@ export function createFeedCoordinator({
     handleBridgeEvent,
     notifyListChanged,
     watchDirectory,
+    recentlyTouchedIds,
   };
 }
 
@@ -118,6 +247,7 @@ export function enrichDesktopConversations(
     quickCache,
     desktopFeedPreviews,
     providerAnnotations,
+    extraConvIds = null,
     maxQuickParse = 24,
     nowMs = Date.now(),
   },
@@ -126,24 +256,29 @@ export function enrichDesktopConversations(
   return list.map((c, idx) => {
     const runState = c?.state?.runState || "RUN_STATE_IDLE";
     const isLive = runState === "RUN_STATE_RUNNING" || runState === "RUN_STATE_CANCELLING";
+    const extraTs = extraConvIds?.get ? extraConvIds.get(c.id) : 0;
+    const isRecentlyTouched = Boolean(extraTs && (nowMs - extraTs) < 600_000);
     const shouldParseQuick = typeof parseQuick === "function"
-      && (isLive || idx < maxQuickParse || Boolean(quickCache?.has(c.id)));
+      && (isLive || isRecentlyTouched || idx < maxQuickParse || Boolean(quickCache?.has(c.id)));
     let parsedQuick = shouldParseQuick ? parseQuick(c.id, runState) : quickCache?.get(c.id)?.result;
     let effectiveRunState = runState;
     let effectiveUpdateTime = c?.state?.updateTime || "";
     const lsUpdateMs = effectiveUpdateTime ? Date.parse(effectiveUpdateTime) : 0;
 
-    // Overlay fresher local transcript mtime/activity when slow desktop LS snapshot lags behind disk writes.
+    // Overlay fresher local transcript/task mtime & activity when slow desktop LS snapshot lags behind disk.
     if (parsedQuick?.logMtimeMs && (!lsUpdateMs || parsedQuick.logMtimeMs > lsUpdateMs + 1500)) {
       effectiveUpdateTime = new Date(parsedQuick.logMtimeMs).toISOString();
       if (
         effectiveRunState === "RUN_STATE_IDLE"
         && parsedQuick.isPendingTurnActivity
-        && (nowMs - parsedQuick.logMtimeMs) < 20_000
+        && (nowMs - parsedQuick.logMtimeMs) < 90_000
       ) {
         effectiveRunState = "RUN_STATE_RUNNING";
         parsedQuick = parseQuick(c.id, effectiveRunState);
       }
+    }
+    if (effectiveRunState === "RUN_STATE_IDLE" && (parsedQuick?.derivedState === "running" || parsedQuick?.isWorking)) {
+      effectiveRunState = "RUN_STATE_RUNNING";
     }
 
     const baseQuick = parsedQuick

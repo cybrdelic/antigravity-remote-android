@@ -7,8 +7,8 @@ import path from "node:path";
 import { EventEmitter } from "node:events";
 import { PassThrough } from "node:stream";
 import { createChatFeedCache } from "./chat-feed-cache.mjs";
-import { createFeedCoordinator, enrichDesktopConversations } from "./feed-progress.mjs";
-import { CodexManager, codexConvId } from "./codex-manager.mjs";
+import { createFeedCoordinator, detectRunningDesktopBackgroundTasks, enrichDesktopConversations } from "./feed-progress.mjs";
+import { CodexManager, codexConvId, detectCodexExternalActivityFromFile } from "./codex-manager.mjs";
 import { ClaudeManager, claudeConvId } from "./claude-manager.mjs";
 
 test("createFeedCoordinator invalidates feed scopes and forwards SSE events", () => {
@@ -336,4 +336,121 @@ test("CodexManager handles split multi-chunk JSON lines and oversize line recove
   // Stream remains clean for subsequent calls
   const listAgain = await codex.listThreads({ limit: 5 });
   assert.equal(listAgain.rows[0].annotations.title, "Split OK");
+});
+
+test("detectRunningDesktopBackgroundTasks tracks active non-daemon tasks after intermediate status replies", async () => {
+  const convDir = await fsp.mkdtemp(path.join(os.tmpdir(), "cybr-bgtask-"));
+  const tasksDir = path.join(convDir, ".system_generated", "tasks");
+  await fsp.mkdir(tasksDir, { recursive: true });
+  await fsp.writeFile(path.join(tasksDir, "task-241.log"), "building...\n", "utf8");
+  await fsp.writeFile(path.join(tasksDir, "task-daemon.log"), "listening\n", "utf8");
+
+  const baseRows = [
+    {
+      step_index: 239,
+      type: "PLANNER_RESPONSE",
+      tool_calls: [{ name: "run_command", args: { IsDaemon: true, toolSummary: "Start daemon" } }],
+    },
+    {
+      step_index: 239,
+      type: "GENERIC",
+      status: "RUNNING",
+      content: "Tool is running as a background task with task id: conv/task-daemon\nLog: ...",
+    },
+    {
+      step_index: 240,
+      type: "PLANNER_RESPONSE",
+      tool_calls: [{ name: "run_command", args: { toolSummary: "Rebuild and test RTX" } }],
+    },
+    {
+      step_index: 241,
+      type: "GENERIC",
+      status: "RUNNING",
+      content: "Tool is running as a background task with task id: conv/task-241\nTask logs: ...",
+    },
+    {
+      step_index: 242,
+      type: "PLANNER_RESPONSE",
+      content: "Testing 3x3 importance dilation on RTX now.",
+    },
+  ];
+
+  try {
+    const active = detectRunningDesktopBackgroundTasks(baseRows, {
+      convDir,
+      formatToolPresentGerund: (_n, args) => `Running ${args.toolSummary}`,
+    });
+    assert.equal(active.runningTasks.length, 1);
+    assert.equal(active.runningTasks[0].taskId, "conv/task-241");
+    assert.equal(active.runningTasks[0].focus, "Running Rebuild and test RTX");
+    assert.ok(active.latestTaskMtimeMs > 0);
+
+    // Promote RUN_STATE_RUNNING inside enrichDesktopConversations even when LS reports RUN_STATE_IDLE & matching timestamp
+    const enriched = enrichDesktopConversations(
+      [{ id: "conv", state: { runState: "RUN_STATE_IDLE", updateTime: new Date().toISOString() } }],
+      {
+        parseQuick: () => ({
+          derivedState: "running",
+          statusLabel: "Working",
+          isWorking: true,
+          currentFocus: active.runningTasks[0].focus,
+          stepCount: 243,
+          logMtimeMs: active.latestTaskMtimeMs,
+        }),
+        deriveStatusMetadata: () => ({ derivedState: "idle", statusLabel: "Idle" }),
+        quickCache: new Map(),
+        desktopFeedPreviews: new Map(),
+      },
+    );
+    assert.equal(enriched[0].state.runState, "RUN_STATE_RUNNING");
+    assert.equal(enriched[0].telemetry.derivedState, "running");
+    assert.equal(enriched[0].telemetry.isWorking, true);
+
+    // Once SYSTEM_MESSAGE reports completion, active background tasks drop to 0
+    const completedRows = [
+      ...baseRows,
+      {
+        step_index: 243,
+        type: "SYSTEM_MESSAGE",
+        content: 'Task id "conv/task-241" finished with result:\nCommand exited with code 0.',
+      },
+    ];
+    const done = detectRunningDesktopBackgroundTasks(completedRows, { convDir });
+    assert.equal(done.runningTasks.length, 0);
+  } finally {
+    await fsp.rm(convDir, { recursive: true, force: true });
+  }
+});
+
+test("detectCodexExternalActivityFromFile detects active external CLI/IDE turns and clears when completed", async () => {
+  const dir = await fsp.mkdtemp(path.join(os.tmpdir(), "cybr-codex-ext-"));
+  const file = path.join(dir, "rollout.jsonl");
+  try {
+    await fsp.writeFile(
+      file,
+      [
+        JSON.stringify({ type: "event_msg", timestamp: new Date().toISOString(), payload: { type: "task_started" } }),
+        JSON.stringify({ type: "response_item", timestamp: new Date().toISOString(), payload: { type: "function_call", call_id: "c1", name: "shell_command" } }),
+      ].join("\n") + "\n",
+      "utf8",
+    );
+    const active = await detectCodexExternalActivityFromFile(file, Date.now());
+    assert.equal(active.working, true);
+    assert.equal(active.openCallCount, 1);
+    assert.equal(active.focus, "Running shell_command…");
+
+    await fsp.appendFile(
+      file,
+      [
+        JSON.stringify({ type: "response_item", timestamp: new Date().toISOString(), payload: { type: "function_call_output", call_id: "c1", output: "ok" } }),
+        JSON.stringify({ type: "event_msg", timestamp: new Date().toISOString(), payload: { type: "task_complete" } }),
+      ].join("\n") + "\n",
+      "utf8",
+    );
+    const done = await detectCodexExternalActivityFromFile(file, Date.now());
+    assert.equal(done.working, false);
+    assert.equal(done.openCallCount, 0);
+  } finally {
+    await fsp.rm(dir, { recursive: true, force: true });
+  }
 });

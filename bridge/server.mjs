@@ -21,7 +21,7 @@ import { executeGitAction, inspectGitRepos } from "./git-workspace.mjs";
 import { buildHandoffPrompt, buildSseHub, cleanTitle, listProviderCommands, parseTaskLogTail } from "./conversation-tools.mjs";
 
 import { createChatFeedCache } from "./chat-feed-cache.mjs";
-import { createFeedCoordinator, enrichDesktopConversations } from "./feed-progress.mjs";
+import { createFeedCoordinator, detectRunningDesktopBackgroundTasks, enrichDesktopConversations } from "./feed-progress.mjs";
 
 const execFileAsync = promisify(execFile);
 const readChatFeed = createChatFeedCache();
@@ -226,6 +226,7 @@ const feedCoordinator = createFeedCoordinator({
   readChatFeed,
   sseHub,
   desktopFeedPreviews,
+  quickCache,
 });
 
 function handleBridgeEvent(ev) {
@@ -237,6 +238,7 @@ feedCoordinator.watchDirectory({
   scopePrefix: "desktop:",
   emitTranscriptDirty: true,
   delayMs: 180,
+  shouldInvalidateFeed: (convId) => Boolean(convId && !quickCache.has(convId)),
   extractConvId: (rel) => {
     const convId = rel.split("/")[0] || "";
     return (!convId || convId.startsWith("_") || convId.startsWith(".")) ? "" : convId;
@@ -1426,9 +1428,12 @@ function parseTranscriptQuick(convId, runState = "RUN_STATE_IDLE") {
   const logPath = path.join(convDir, ".system_generated", "logs", "transcript.jsonl");
   const fullPath = path.join(convDir, ".system_generated", "logs", "transcript_full.jsonl");
   const scratchDir = path.join(convDir, "scratch");
-  const cacheSig = `${runState}|${safeStatSig(logPath)}|${safeStatSig(fullPath)}|${safeStatSig(convDir)}|${safeStatSig(scratchDir)}`;
+  const tasksDir = path.join(convDir, ".system_generated", "tasks");
+  const cacheSig = `${runState}|${safeStatSig(logPath)}|${safeStatSig(fullPath)}|${safeStatSig(convDir)}|${safeStatSig(scratchDir)}|${safeStatSig(tasksDir)}`;
   const cached = quickCache.get(convId);
-  if (cached && cached.sig === cacheSig) return cached.result;
+  if (cached && cached.sig === cacheSig && (!cached.result?.isWorking || Date.now() - (cached.ts || 0) < 2500)) {
+    return cached.result;
+  }
   const artifacts = listArtifactFiles(convId);
   const result = {
     currentFocus: "",
@@ -1471,10 +1476,12 @@ function parseTranscriptQuick(convId, runState = "RUN_STATE_IDLE") {
     let questionSummary = "";
     let lastQuestionAnswered = false;
     let lastToolDetail = "";
+    const parsedRows = [];
 
     for (let i = 0; i < lines.length; i++) {
       let row;
       try { row = JSON.parse(lines[i]); } catch { continue; }
+      parsedRows.push(row);
       if (typeof row.step_index === "number" && row.step_index > maxStepIndex) {
         maxStepIndex = row.step_index;
       }
@@ -1611,8 +1618,21 @@ function parseTranscriptQuick(convId, runState = "RUN_STATE_IDLE") {
       result.contextPct = Math.min(100, Math.round((result.contextUsedTokens / result.contextLimitTokens) * 1000) / 10);
     }
 
+    const bg = detectRunningDesktopBackgroundTasks(parsedRows, {
+      convDir,
+      formatToolPresentGerund,
+    });
+    const hasBgRunning = bg.runningTasks.length > 0;
+    if (bg.latestTaskMtimeMs > (result.logMtimeMs || 0)) {
+      result.logMtimeMs = bg.latestTaskMtimeMs;
+    }
+    const effectiveRunState = (hasBgRunning && runState === "RUN_STATE_IDLE") ? "RUN_STATE_RUNNING" : runState;
+    if (hasBgRunning && !result.currentFocus) {
+      result.currentFocus = bg.runningTasks[bg.runningTasks.length - 1].focus;
+    }
+
     const questionPendingNow = lastHadQuestion && !lastQuestionAnswered && !hasCompletedTurn;
-    const stoppedMidTurn = runState === "RUN_STATE_IDLE" && !questionPendingNow && (pendingToolActivity || hasErrorOrCancel || lastWasUserOnly);
+    const stoppedMidTurn = effectiveRunState === "RUN_STATE_IDLE" && !questionPendingNow && !hasBgRunning && (pendingToolActivity || hasErrorOrCancel || lastWasUserOnly);
     if (stoppedMidTurn && !stopReason) {
       stopReason = lastWasUserOnly
         ? "Stopped before replying"
@@ -1622,7 +1642,7 @@ function parseTranscriptQuick(convId, runState = "RUN_STATE_IDLE") {
       ? Math.max(1, Math.round((lastEndMs - lastStartMs) / 1000))
       : 0;
 
-    const status = deriveStatusMetadata(runState, {
+    const status = deriveStatusMetadata(effectiveRunState, {
       currentFocus: result.currentFocus,
       lastTool: result.lastTool,
       lastToolDetail,
@@ -1630,14 +1650,14 @@ function parseTranscriptQuick(convId, runState = "RUN_STATE_IDLE") {
       stopReason,
       hasPendingQuestion: questionPendingNow,
       questionSummary,
-      hasPendingPlan: lastHadPlan && runState === "RUN_STATE_IDLE",
+      hasPendingPlan: lastHadPlan && effectiveRunState === "RUN_STATE_IDLE",
       hasCompletedTurn,
       lastDurationSec,
     });
-    result.isPendingTurnActivity = Boolean(!questionPendingNow && (pendingToolActivity || lastWasUserOnly) && !hasErrorOrCancel && !hasCompletedTurn);
+    result.isPendingTurnActivity = Boolean(hasBgRunning || (!questionPendingNow && (pendingToolActivity || lastWasUserOnly) && !hasErrorOrCancel && !hasCompletedTurn));
     Object.assign(result, status);
   } catch {}
-  lruSet(quickCache, convId, { sig: cacheSig, result }, 120);
+  lruSet(quickCache, convId, { sig: cacheSig, ts: Date.now(), result }, 120);
   return result;
 }
 
@@ -3198,6 +3218,7 @@ const server = http.createServer(async (req, res) => {
         quickCache,
         desktopFeedPreviews,
         providerAnnotations,
+        extraConvIds: feedCoordinator.recentlyTouchedIds,
       });
       const acpItems = acpManager.listConversationsAsBridgeItems(includeArchived).map((item) => ({
         ...item,
