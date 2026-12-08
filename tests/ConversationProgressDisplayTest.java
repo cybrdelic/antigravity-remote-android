@@ -74,6 +74,14 @@ final class ConversationProgressDisplayTest {
         eq(2, multi.pendingPermissions.get(1).pendingTotal);
         eq("Optimized", multi.pendingPermissions.get(1).questions.get(0).optionDescriptions.get(0));
 
+        long todayStart = Models.startOfLocalDayMs(System.currentTimeMillis());
+        Models.ConversationItem cToday = new Models.ConversationItem();
+        cToday.updateTime = java.time.Instant.now().toString();
+        Models.ConversationItem cOld = new Models.ConversationItem();
+        cOld.updateTime = "2020-01-01T12:00:00Z";
+        eq(true, Models.isConversationToday(cToday, todayStart));
+        eq(false, Models.isConversationToday(cOld, todayStart));
+
         System.out.println(count + " conversation progress display checks passed");
     }
 }

@@ -43,14 +43,13 @@ export function detectRunningDesktopBackgroundTasks(
   const candidates = [];
   let pendingToolCalls = [];
   let lastCancelIdx = -1;
-  const tailFloor = Math.max(0, rows.length - 20);
 
   for (let i = 0; i < rows.length; i++) {
     const row = rows[i];
     if (!row || typeof row !== "object") continue;
 
     if (row.type === "SYSTEM_MESSAGE" && typeof row.content === "string") {
-      const doneMatch = row.content.match(/Task id "([^"]+)" finished with result:/);
+      const doneMatch = row.content.match(/Task id "([^"]+)" (?:finished|was cancell?ed) with result:/);
       if (doneMatch && doneMatch[1]) {
         taskDoneSet.add(doneMatch[1].trim());
         continue;
@@ -70,11 +69,17 @@ export function detectRunningDesktopBackgroundTasks(
     }
 
     if (row.type === "GENERIC") {
+      if (row.status === "DONE" && typeof row.content === "string") {
+        const cancelMatch = row.content.match(/Task "([^"]+)" cancell?ed\./i);
+        if (cancelMatch && cancelMatch[1]) {
+          taskDoneSet.add(cancelMatch[1].trim());
+        }
+      }
       const paired = pendingToolCalls.shift();
       if (!paired || !paired.name || paired.name === "update_focus" || paired.name === "update_steps") {
         continue;
       }
-      if (i >= tailFloor && row.status === "RUNNING" && typeof row.content === "string") {
+      if (row.status === "RUNNING" && typeof row.content === "string") {
         const tm = row.content.match(/task id:\s*([^\s\n]+)/i);
         if (tm && tm[1]) {
           const args = paired?.args || {};

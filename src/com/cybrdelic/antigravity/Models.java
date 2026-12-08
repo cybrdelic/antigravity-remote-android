@@ -5,6 +5,7 @@ import org.json.JSONObject;
 import java.net.URLDecoder;
 import java.text.SimpleDateFormat;
 import java.util.ArrayList;
+import java.util.Calendar;
 import java.util.Date;
 import java.util.List;
 import java.util.Locale;
@@ -1221,6 +1222,23 @@ final class Models {
         } catch (Exception e) {
             return 0L;
         }
+    }
+
+    static long startOfLocalDayMs(long nowMs) {
+        Calendar cal = Calendar.getInstance();
+        cal.setTimeInMillis(nowMs);
+        cal.set(Calendar.HOUR_OF_DAY, 0);
+        cal.set(Calendar.MINUTE, 0);
+        cal.set(Calendar.SECOND, 0);
+        cal.set(Calendar.MILLISECOND, 0);
+        return cal.getTimeInMillis();
+    }
+
+    static boolean isConversationToday(ConversationItem c, long todayStartMs) {
+        if (c == null) return false;
+        long ts = parseIsoMs(c.updateTime);
+        if (ts <= 0L) ts = parseIsoMs(c.createTime);
+        return ts >= todayStartMs;
     }
 
     static String formatIsoRelativeShort(String iso) {

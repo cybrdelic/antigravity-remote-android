@@ -216,9 +216,14 @@ function parseJsonlChunkInto(text, entry, startRowPos) {
         entry.neededFullList.push({ stepIdx, rowPos });
       }
       if (obj.type === "SYSTEM_MESSAGE" && typeof obj.content === "string") {
-        const m = obj.content.match(/Task id "([^"]+)" finished with result:\s*([\s\S]*?)(?:\nLog:|$)/);
+        const m = obj.content.match(/Task id "([^"]+)" (?:finished|was cancell?ed) with result:\s*([\s\S]*?)(?:\nLog:|$)/);
         if (m && m[1]) {
           entry.taskDoneMap.set(m[1].trim(), m[2].trim());
+        }
+      } else if (obj.type === "GENERIC" && obj.status === "DONE" && typeof obj.content === "string") {
+        const cm = obj.content.match(/Task "([^"]+)" cancell?ed\./i);
+        if (cm && cm[1] && !entry.taskDoneMap.has(cm[1].trim())) {
+          entry.taskDoneMap.set(cm[1].trim(), obj.content.trim());
         }
       }
       rowPos++;

@@ -1163,7 +1163,7 @@ public class MainActivity extends Activity implements SheetsController.Host {
 
         filterTabViews.clear();
         String[][] tabs = {
-            {"all", "All"}, {"attention", "Attention"}, {"gemini", "Gemini"}, {"codex", "Codex"}, {"claude", "Claude"},
+            {"all", "All"}, {"today", "Today"}, {"attention", "Attention"}, {"gemini", "Gemini"}, {"codex", "Codex"}, {"claude", "Claude"},
             {"running", "Running"}, {"stopped", "Stopped"},
             {"pinned", "Pinned"}, {"starred", "Starred"}, {"archived", "Archived"}
         };
@@ -1447,7 +1447,9 @@ public class MainActivity extends Activity implements SheetsController.Host {
     }
 
     private void updateFilterStrip() {
+        long todayStartMs = Models.startOfLocalDayMs(System.currentTimeMillis());
         int allCount = 0;
+        int todayCount = 0;
         int attentionCount = 0;
         int geminiCount = 0;
         int runningCount = 0;
@@ -1457,6 +1459,7 @@ public class MainActivity extends Activity implements SheetsController.Host {
         for (Models.ConversationItem c : conversations) {
             if (!c.archived) {
                 allCount++;
+                if (Models.isConversationToday(c, todayStartMs)) todayCount++;
                 if (c.isNeedsAttention()) attentionCount++;
                 if (c.isRunning()) runningCount++;
                 else if (c.isStopped()) stoppedCount++;
@@ -1468,12 +1471,14 @@ public class MainActivity extends Activity implements SheetsController.Host {
         if (giBackdrop != null) {
             giBackdrop.setAgentActive(runningCount > 0);
         }
-        String fSig = allCount + "|" + attentionCount + "|" + geminiCount + "|" + runningCount + "|" + stoppedCount + "|" + codexCount + "|" + claudeCount + "|" + listFilter;
+        String fSig = allCount + "|" + todayCount + "|" + attentionCount + "|" + geminiCount + "|" + runningCount + "|" + stoppedCount + "|" + codexCount + "|" + claudeCount + "|" + listFilter;
         if (fSig.equals(lastFilterStripSig)) return;
         lastFilterStripSig = fSig;
 
         TextView allTab = filterTabViews.get("all");
         if (allTab != null) allTab.setText(allCount > 0 ? ("All " + allCount) : "All");
+        TextView todayTab = filterTabViews.get("today");
+        if (todayTab != null) todayTab.setText(todayCount > 0 ? ("Today " + todayCount) : "Today");
         TextView attTab = filterTabViews.get("attention");
         if (attTab != null) attTab.setText(attentionCount > 0 ? ("Attention " + attentionCount) : "Attention");
         TextView geminiTab = filterTabViews.get("gemini");
@@ -1570,38 +1575,35 @@ public class MainActivity extends Activity implements SheetsController.Host {
         refreshHomeBlurs();
     }
 
+    private boolean matchesListFilter(Models.ConversationItem c, long todayStartMs) {
+        if ("today".equals(listFilter) && !Models.isConversationToday(c, todayStartMs)) return false;
+        if ("running".equals(listFilter) && !c.isRunning()) return false;
+        if ("attention".equals(listFilter) && !c.isNeedsAttention()) return false;
+        if ("stopped".equals(listFilter) && !c.isStopped()) return false;
+        if ("codex".equals(listFilter) && !c.isCodex()) return false;
+        if ("claude".equals(listFilter) && !c.isClaude()) return false;
+        if ("gemini".equals(listFilter) && (c.isCodex() || c.isClaude())) return false;
+        if ("pinned".equals(listFilter) && !c.pinned) return false;
+        if ("starred".equals(listFilter) && !c.starred) return false;
+        if ("archived".equals(listFilter) && !c.archived) return false;
+        if (!"archived".equals(listFilter) && c.archived) return false;
+        return true;
+    }
+
     private void renderHomeListInternal() {
         if (homeListCol == null) return;
         List<Models.ConversationItem> src = "archived".equals(listFilter) ? archivedConversations : conversations;
         List<Models.ConversationItem> filtered = new ArrayList<>();
         String q = searchQuery.toLowerCase(Locale.US);
+        long todayStartMs = Models.startOfLocalDayMs(System.currentTimeMillis());
 
         if (!q.isEmpty() && q.equalsIgnoreCase(remoteSearchQuery) && !remoteSearchResults.isEmpty()) {
             for (Models.ConversationItem c : remoteSearchResults) {
-                if ("running".equals(listFilter) && !c.isRunning()) continue;
-                if ("attention".equals(listFilter) && !c.isNeedsAttention()) continue;
-                if ("stopped".equals(listFilter) && !c.isStopped()) continue;
-                if ("codex".equals(listFilter) && !c.isCodex()) continue;
-                if ("claude".equals(listFilter) && !c.isClaude()) continue;
-                if ("gemini".equals(listFilter) && (c.isCodex() || c.isClaude())) continue;
-                if ("pinned".equals(listFilter) && !c.pinned) continue;
-                if ("starred".equals(listFilter) && !c.starred) continue;
-                if ("archived".equals(listFilter) && !c.archived) continue;
-                if (!"archived".equals(listFilter) && c.archived) continue;
-                filtered.add(c);
+                if (matchesListFilter(c, todayStartMs)) filtered.add(c);
             }
         } else {
             for (Models.ConversationItem c : src) {
-                if ("running".equals(listFilter) && !c.isRunning()) continue;
-                if ("attention".equals(listFilter) && !c.isNeedsAttention()) continue;
-                if ("stopped".equals(listFilter) && !c.isStopped()) continue;
-                if ("codex".equals(listFilter) && !c.isCodex()) continue;
-                if ("claude".equals(listFilter) && !c.isClaude()) continue;
-                if ("gemini".equals(listFilter) && (c.isCodex() || c.isClaude())) continue;
-                if ("pinned".equals(listFilter) && !c.pinned) continue;
-                if ("starred".equals(listFilter) && !c.starred) continue;
-                if ("archived".equals(listFilter) && !c.archived) continue;
-                if (!"archived".equals(listFilter) && c.archived) continue;
+                if (!matchesListFilter(c, todayStartMs)) continue;
                 if (!q.isEmpty()) {
                     String hay = (c.displayTitle() + " " + c.providerLabel + " " + c.projectId + " " + c.cwd + " " + c.displayPreview() + " " + c.currentFocus)
                         .toLowerCase(Locale.US);

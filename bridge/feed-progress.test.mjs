@@ -514,6 +514,32 @@ test("detectRunningDesktopBackgroundTasks aligns update_steps/update_focus GENER
     assert.equal(active.runningTasks.length, 1);
     assert.equal(active.runningTasks[0].taskId, "conv/task-1518");
     assert.equal(active.runningTasks[0].focus, "Running Bake Mk18 render lighting");
+
+    // Verify long-lived background tasks >25 rows before tail stay active while killed tasks stay stopped
+    await fsp.writeFile(path.join(convDir, ".system_generated", "tasks", "task-123.log"), "old killed log\n", "utf8");
+    const longRows = [
+      {
+        step_index: 123,
+        type: "PLANNER_RESPONSE",
+        tool_calls: [{ name: "run_command", args: { IsDaemon: false, toolSummary: "Killed run" } }],
+      },
+      { step_index: 124, type: "GENERIC", status: "RUNNING", content: "Tool is running as a background task with task id: conv/task-123" },
+      { step_index: 125, type: "GENERIC", status: "DONE", content: 'Task "conv/task-123" cancelled.' },
+      {
+        step_index: 1515,
+        type: "PLANNER_RESPONSE",
+        tool_calls: [{ name: "run_command", args: { IsDaemon: false, toolSummary: "Long GPU training" } }],
+      },
+      { step_index: 1518, type: "GENERIC", status: "RUNNING", content: "Tool is running as a background task with task id: conv/task-1518" },
+      ...Array.from({ length: 30 }, (_, idx) => ({ step_index: 1520 + idx, type: "PLANNER_RESPONSE", content: `Step ${idx}` })),
+    ];
+    const longActive = detectRunningDesktopBackgroundTasks(longRows, {
+      convDir,
+      nowMs,
+      formatToolPresentGerund: (_n, args) => `Running ${args.toolSummary}`,
+    });
+    assert.equal(longActive.runningTasks.length, 1);
+    assert.equal(longActive.runningTasks[0].taskId, "conv/task-1518");
   } finally {
     await fsp.rm(convDir, { recursive: true, force: true });
   }

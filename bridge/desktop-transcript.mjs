@@ -326,6 +326,30 @@ function readFullLinesMap(convDir, neededIndices) {
   return map;
 }
 
+function getLatestTasksSignature(convDir) {
+  try {
+    const td = path.join(convDir, ".system_generated", "tasks");
+    if (!fs.existsSync(td)) return "";
+    let maxMtime = 0;
+    let totalSize = 0;
+    let count = 0;
+    for (const name of fs.readdirSync(td)) {
+      if (!name.endsWith(".log") && !name.startsWith("task-")) continue;
+      try {
+        const st = fs.statSync(path.join(td, name));
+        if (st.isFile()) {
+          count++;
+          totalSize += st.size;
+          if (st.mtimeMs > maxMtime) maxMtime = Math.round(st.mtimeMs);
+        }
+      } catch {}
+    }
+    return count ? `${count}:${maxMtime}:${totalSize}` : "";
+  } catch {
+    return "";
+  }
+}
+
 function isTaskLogRecentlyActive(convDir, taskId, maxAgeMs = 900_000) {
   if (!convDir || !taskId) return false;
   try {
@@ -734,16 +758,8 @@ export function createDesktopTranscriptTools({
     const logPath = path.join(convDir, ".system_generated", "logs", "transcript.jsonl");
     const scratchDir = path.join(convDir, "scratch");
     const artifacts = listArtifactFiles(convId);
-    let logSig = safeStatSig(logPath);
-    if (runState === "RUN_STATE_RUNNING") {
-      try {
-        const td = path.join(convDir, ".system_generated", "tasks");
-        if (fs.existsSync(td)) {
-          const names = fs.readdirSync(td);
-          if (names.length) logSig += "|" + safeStatSig(path.join(td, names[names.length - 1]));
-        }
-      } catch {}
-    }
+    const taskSig = getLatestTasksSignature(convDir);
+    const logSig = safeStatSig(logPath) + (taskSig ? `|${taskSig}` : "");
     const cacheSig = `${runState}|${logSig}|${safeStatSig(convDir)}|${safeStatSig(scratchDir)}`;
     const cached = quickCache.get(convId);
     if (cached && cached.sig === cacheSig) return cached.result;
@@ -894,7 +910,10 @@ export function createDesktopTranscriptTools({
       const hasBgRunning = bg.runningTasks.length > 0;
       if (bg.latestTaskMtimeMs > (result.logMtimeMs || 0)) result.logMtimeMs = bg.latestTaskMtimeMs;
       const effectiveRunState = (hasBgRunning && runState === "RUN_STATE_IDLE") ? "RUN_STATE_RUNNING" : runState;
-      if (hasBgRunning && !result.currentFocus) result.currentFocus = bg.runningTasks[bg.runningTasks.length - 1].focus;
+      const activeBgFocus = hasBgRunning ? bg.runningTasks[bg.runningTasks.length - 1].focus : "";
+      if (hasBgRunning && (!result.currentFocus || runState === "RUN_STATE_IDLE")) {
+        result.currentFocus = activeBgFocus;
+      }
 
       const questionPendingNow = lastHadQuestion && !lastQuestionAnswered && !hasCompletedTurn;
       const stoppedMidTurn = effectiveRunState === "RUN_STATE_IDLE" && !questionPendingNow && !hasBgRunning && (pendingToolActivity || hasErrorOrCancel || lastWasUserOnly);
@@ -904,7 +923,8 @@ export function createDesktopTranscriptTools({
       const lastDurationSec = (lastStartMs && lastEndMs >= lastStartMs) ? Math.max(1, Math.round((lastEndMs - lastStartMs) / 1000)) : 0;
 
       const status = deriveStatusMetadata(effectiveRunState, {
-        currentFocus: result.currentFocus, lastTool: result.lastTool, lastToolDetail,
+        currentFocus: (runState === "RUN_STATE_IDLE" && activeBgFocus) ? activeBgFocus : result.currentFocus,
+        lastTool: result.lastTool, lastToolDetail,
         stoppedMidTurn, stopReason, hasPendingQuestion: questionPendingNow, questionSummary,
         hasPendingPlan: lastHadPlan && effectiveRunState === "RUN_STATE_IDLE",
         hasCompletedTurn, lastDurationSec,
@@ -925,16 +945,7 @@ export function createDesktopTranscriptTools({
     const logPath = path.join(convDir, ".system_generated", "logs", "transcript.jsonl");
     const fullPath = path.join(convDir, ".system_generated", "logs", "transcript_full.jsonl");
     const scratchDir = path.join(convDir, "scratch");
-    let liveTaskSig = "";
-    if (isRunning) {
-      try {
-        const td = path.join(convDir, ".system_generated", "tasks");
-        if (fs.existsSync(td)) {
-          const names = fs.readdirSync(td);
-          if (names.length) liveTaskSig = safeStatSig(path.join(td, names[names.length - 1]));
-        }
-      } catch {}
-    }
+    const liveTaskSig = getLatestTasksSignature(convDir);
     const cacheSig = `${cacheMode}|${runState}|${safeStatSig(logPath)}|${safeStatSig(fullPath)}|${safeStatSig(convDir)}|${safeStatSig(scratchDir)}|${liveTaskSig}`;
     if (afterStep === -1) {
       const cached = transcriptCache.get(convId);
@@ -984,6 +995,15 @@ export function createDesktopTranscriptTools({
     let turnCount = 0, totalDurationSec = 0, lastDurationSec = 0;
     let lastWasUserOnly = false, lastHadQuestion = false, lastHadPlan = false;
     let hasCompletedTurn = false, hasErrorOrCancel = false, stopReason = "", lastToolDetail = "";
+    let lastTurnCancelIdx = -1;
+    for (let j = 0; j < rows.length; j++) {
+      const rj = rows[j];
+      if (rj?.type === "SYSTEM_MESSAGE" && typeof rj.content === "string"
+        && /\b(turn|run|execution|request)\s+(was\s+)?(interrupted|cancelled|canceled|aborted|stopped)\b/i.test(rj.content)
+        && !rj.content.includes("finished with result:")) {
+        lastTurnCancelIdx = j;
+      }
+    }
 
     let pending = null;
     const resetPending = () => {
@@ -1124,7 +1144,7 @@ export function createDesktopTranscriptTools({
               }
             }
           }
-          const activeBgTask = Boolean(taskId && i >= rows.length - 18 && !taskDoneMap.has(taskId) && isTaskLogRecentlyActive(convDir, taskId));
+          const activeBgTask = Boolean(taskId && i > lastTurnCancelIdx && !taskDoneMap.has(taskId) && isTaskLogRecentlyActive(convDir, taskId));
           const isQuestionCall = tc.name === "ask_question";
           const turnClosed = !activeBgTask && (!isRunning || (!isQuestionCall && Boolean(contentText)) || i < rows.length - 4);
           lastToolDetail = formatToolPresentGerund(tc.name, tc.args);
@@ -1231,8 +1251,11 @@ export function createDesktopTranscriptTools({
     const runningBgTasks = backgroundTasks.filter((t) => !t.isDaemon && t.status === "RUNNING");
     const effectiveRunState = (runningBgTasks.length > 0 && runState === "RUN_STATE_IDLE") ? "RUN_STATE_RUNNING" : runState;
     const realStoppedMidTurn = stoppedMidTurn && !pendingQuestion && runningBgTasks.length === 0;
+    const bgFocusStr = runningBgTasks.length > 0 && runningBgTasks[runningBgTasks.length - 1]?.summary
+      ? `Running ${runningBgTasks[runningBgTasks.length - 1].summary}` : "";
+    const effectiveFocus = (runState === "RUN_STATE_IDLE" && bgFocusStr) ? bgFocusStr : (latestFocus || bgFocusStr);
     const statusMeta = deriveStatusMetadata(effectiveRunState, {
-      currentFocus: latestFocus || (runningBgTasks[0]?.summary ? `Running ${runningBgTasks[0].summary}` : ""),
+      currentFocus: effectiveFocus,
       lastTool: backgroundTasks.length ? backgroundTasks[backgroundTasks.length - 1].summary : "",
       lastToolDetail, stoppedMidTurn: realStoppedMidTurn, stopReason,
       hasPendingQuestion: pendingQuestion, questionSummary,
@@ -1242,9 +1265,7 @@ export function createDesktopTranscriptTools({
 
     const payload = {
       items,
-      latestFocus: latestFocus || (statusMeta.derivedState === "running"
-        ? (statusMeta.statusDetail || (runningBgTasks[0]?.summary ? `Running ${runningBgTasks[0].summary}` : ""))
-        : ""),
+      latestFocus: effectiveFocus || (statusMeta.derivedState === "running" ? statusMeta.statusDetail : ""),
       activeSteps, artifacts, media: Array.from(mediaMap.values()), links: Array.from(linksMap.values()),
       filesChanged: finalizeFileChanges(allChangesMap), backgroundTasks,
       subagents: Array.from(subagentRefsMap.values()), referencedPaths: Array.from(referencedPaths),
