@@ -1,0 +1,58 @@
+package com.cybrdelic.antigravity;
+
+import java.util.Objects;
+import org.json.JSONObject;
+
+final class ConversationProgressDisplayTest {
+    private static int count = 0;
+
+    private static void eq(Object expected, Object actual) {
+        count++;
+        if (!Objects.equals(expected, actual)) {
+            throw new AssertionError("Expected <" + expected + "> but got <" + actual + ">");
+        }
+    }
+
+    public static void main(String[] args) throws Exception {
+        JSONObject liveJson = new JSONObject()
+            .put("id", "provider:native:codex:123")
+            .put("provider", "codex")
+            .put("state", new JSONObject().put("runState", "RUN_STATE_RUNNING").put("summary", "Fix login bug"))
+            .put("telemetry", new JSONObject()
+                .put("derivedState", "running")
+                .put("isWorking", true)
+                .put("stepCount", 4)
+                .put("currentFocus", "Editing ApiClient.java")
+                .put("statusLabel", "Working")
+                .put("statusDetail", "Active turn"));
+        Models.ConversationItem live = Models.parseConversation(liveJson);
+        eq(true, live.isRunning());
+        eq(4, live.stepCount);
+        eq("Step 4 \u00b7 Editing ApiClient.java", live.displayPreview());
+
+        live.currentFocus = "";
+        live.statusDetail = "";
+        eq("Step 4 in progress", live.displayPreview());
+
+        live.stepCount = 0;
+        live.statusDetail = "Working in Claude\u2026";
+        eq("Working in Claude\u2026", live.displayPreview());
+
+        JSONObject qJson = new JSONObject()
+            .put("id", "conv-gemini-q")
+            .put("provider", "gemini")
+            .put("state", new JSONObject().put("runState", "RUN_STATE_IDLE").put("summary", "Deploy app"))
+            .put("telemetry", new JSONObject()
+                .put("derivedState", "waiting_question")
+                .put("isWorking", false)
+                .put("stepCount", 6)
+                .put("statusLabel", "Input requested")
+                .put("statusDetail", "Confirm prod target?"));
+        Models.ConversationItem q = Models.parseConversation(qJson);
+        eq(false, q.isRunning());
+        eq(true, q.isWaiting());
+        eq("Confirm prod target?", q.displayPreview());
+
+        System.out.println(count + " conversation progress display checks passed");
+    }
+}

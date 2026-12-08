@@ -606,7 +606,9 @@ export class CodexManager {
     this.initPromise = null;
     this.nextRpcId = 1;
     this.pending = new Map();
-    this.buffer = Buffer.alloc(0);
+    this.chunks = [];
+    this.chunksBytes = 0;
+    this.discardingOversizeLine = false;
 
     // rawId -> meta record & live overlay
     this.rawByConvId = new Map();
@@ -614,6 +616,12 @@ export class CodexManager {
     this.liveByRawId = new Map();
     this.tokenUsageByRawId = new Map();
     this.lastRateLimits = null;
+  }
+
+  #resetStdoutBuffer() {
+    this.chunks = [];
+    this.chunksBytes = 0;
+    this.discardingOversizeLine = false;
   }
 
   isConfigured() {
@@ -633,7 +641,7 @@ export class CodexManager {
     this.proc = null;
     this.initialized = false;
     this.initPromise = null;
-    this.buffer = Buffer.alloc(0);
+    this.#resetStdoutBuffer();
     for (const [, p] of this.pending.entries()) {
       clearTimeout(p.timer);
       p.reject(err || new Error("Codex app-server disconnected"));
@@ -653,7 +661,7 @@ export class CodexManager {
         windowsHide: true,
       });
       this.proc = child;
-      this.buffer = Buffer.alloc(0);
+      this.#resetStdoutBuffer();
 
       child.on("error", (e) => {
         if (this.proc === child) this.cleanupProc(e);
@@ -666,23 +674,55 @@ export class CodexManager {
       });
       child.stdout.on("data", (chunk) => {
         if (this.proc !== child) return;
-        this.buffer = Buffer.concat([this.buffer, chunk]);
-        if (this.buffer.length > MAX_LINE_BUFFER_BYTES) {
-          this.buffer = Buffer.alloc(0);
-          return;
-        }
-        let eol;
-        while ((eol = this.buffer.indexOf(10)) !== -1) {
-          const line = this.buffer.subarray(0, eol).toString("utf8").trim();
-          this.buffer = this.buffer.subarray(eol + 1);
-          if (!line) continue;
-          let msg;
-          try {
-            msg = JSON.parse(line);
-          } catch {
-            continue;
+        let pos = 0;
+        while (pos < chunk.length) {
+          const eol = chunk.indexOf(10, pos);
+          if (eol === -1) {
+            const rem = chunk.length - pos;
+            if (!this.discardingOversizeLine) {
+              if (this.chunksBytes + rem > MAX_LINE_BUFFER_BYTES) {
+                const head = (this.chunks[0] || chunk.subarray(pos)).subarray(0, 128).toString("utf8");
+                const m = head.match(/"id"\s*:\s*(\d+)/);
+                if (m) {
+                  const rpcId = Number(m[1]);
+                  const rec = this.pending.get(rpcId);
+                  if (rec) {
+                    this.pending.delete(rpcId);
+                    if (rec.timer) clearTimeout(rec.timer);
+                    rec.reject(new Error(`Oversize Codex RPC response: ${rec.method}`));
+                  }
+                }
+                this.chunks = [];
+                this.chunksBytes = 0;
+                this.discardingOversizeLine = true;
+              } else {
+                this.chunks.push(pos === 0 ? chunk : chunk.subarray(pos));
+                this.chunksBytes += rem;
+              }
+            }
+            break;
           }
-          this.handleMessage(msg);
+          if (this.discardingOversizeLine) {
+            this.#resetStdoutBuffer();
+          } else {
+            let line;
+            if (this.chunks.length === 0) {
+              line = chunk.subarray(pos, eol).toString("utf8").trim();
+            } else {
+              const tail = chunk.subarray(pos, eol);
+              this.chunks.push(tail);
+              line = Buffer.concat(this.chunks, this.chunksBytes + tail.length).toString("utf8").trim();
+              this.chunks = [];
+              this.chunksBytes = 0;
+            }
+            if (line) {
+              try {
+                const msg = JSON.parse(line);
+                this.handleMessage(msg);
+              } catch {}
+            }
+          }
+          pos = eol + 1;
         }
       });
 
@@ -777,6 +817,10 @@ export class CodexManager {
         sandbox: meta.sandbox || "workspace-write",
         activeTurnId: "",
         running: false,
+        activeStartedMs: 0,
+        lastListDirtyEmitMs: 0,
+        lastTool: "",
+        lastStepCount: 0,
         currentFocus: "",
         lastReplySnippet: "",
         stoppedMidTurn: false,
@@ -790,6 +834,16 @@ export class CodexManager {
       this.rawByConvId.set(live.convId, rawId);
     }
     return live;
+  }
+
+  #emitProgressEvents(live, immediateList = false, throttleMs = 850) {
+    if (!live) return;
+    this.onEvent?.({ type: "transcript_dirty", convId: live.convId });
+    const now = Date.now();
+    if (immediateList || now - (live.lastListDirtyEmitMs || 0) >= throttleMs) {
+      live.lastListDirtyEmitMs = now;
+      this.onEvent?.({ type: "conversations_dirty", convId: live.convId });
+    }
   }
 
   ensureLiveTurn(live) {
@@ -936,18 +990,20 @@ export class CodexManager {
       live.activeTurnId = String(params.turn?.id || "");
       live.running = true;
       live.activeStartedMs = Date.now();
+      live.lastStepCount = 0;
+      live.lastTool = "";
       live.stoppedMidTurn = false;
       live.stopReason = "";
       live.currentFocus = "Thinking…";
       const lt = this.ensureLiveTurn(live);
       lt.id = live.activeTurnId || lt.id;
-      this.onEvent?.({ type: "transcript_dirty", convId: live.convId });
-      this.onEvent?.({ type: "conversations_dirty", convId: live.convId });
+      this.#emitProgressEvents(live, true);
       return;
     }
 
     if (method === "turn/completed") {
       const status = params.turn?.status || "completed";
+      live.lastStepCount = live.liveTurn?.orderedIds?.length || live.lastStepCount || 0;
       live.running = false;
       live.activeTurnId = "";
       live.activeStartedMs = 0;
@@ -959,8 +1015,7 @@ export class CodexManager {
         live.stopReason = params.turn?.error?.message || (status === "interrupted" ? "Stopped by user" : "Turn failed");
       }
       this.onEvent?.({ type: "turn_completed", convId: live.convId, status });
-      this.onEvent?.({ type: "transcript_dirty", convId: live.convId });
-      this.onEvent?.({ type: "conversations_dirty", convId: live.convId });
+      this.#emitProgressEvents(live, true);
       if (this.onTurnCompleted) {
         try { this.onTurnCompleted(live.convId, status); } catch {}
       }
@@ -972,7 +1027,7 @@ export class CodexManager {
         title: String(p.step || ""),
         status: p.status === "completed" ? "completed" : (p.status === "inProgress" ? "running" : "pending"),
       }));
-      this.onEvent?.({ type: "transcript_dirty", convId: live.convId });
+      this.#emitProgressEvents(live, true);
       return;
     }
 
@@ -981,10 +1036,11 @@ export class CodexManager {
       const item = params.item;
       lt.itemsById.set(item.id, { startedAtMs: Date.now(), ...item });
       if (!lt.orderedIds.includes(item.id)) lt.orderedIds.push(item.id);
+      live.lastTool = String(item.type || "");
       if (item.type === "commandExecution") live.currentFocus = `Running ${clip(item.command, 60)}`;
       else if (item.type === "fileChange") live.currentFocus = "Editing files…";
       else if (item.type === "webSearch") live.currentFocus = `Searching ${clip(item.query, 60)}`;
-      this.onEvent?.({ type: "transcript_dirty", convId: live.convId });
+      this.#emitProgressEvents(live, true);
       return;
     }
 
@@ -996,7 +1052,7 @@ export class CodexManager {
       if (item.type === "agentMessage" && item.text) {
         live.lastReplySnippet = cleanTitle(item.text, "");
       }
-      this.onEvent?.({ type: "transcript_dirty", convId: live.convId });
+      this.#emitProgressEvents(live, true);
       return;
     }
 
@@ -1011,7 +1067,7 @@ export class CodexManager {
       existing.text = `${existing.text || ""}${params.delta || ""}`;
       live.lastReplySnippet = cleanTitle(existing.text, "");
       live.currentFocus = "Writing response…";
-      this.onEvent?.({ type: "transcript_dirty", convId: live.convId });
+      this.#emitProgressEvents(live, false);
       return;
     }
 
@@ -1027,7 +1083,7 @@ export class CodexManager {
       if (!targetArr.length) targetArr.push("");
       targetArr[0] += params.delta || "";
       live.currentFocus = "Reasoning…";
-      this.onEvent?.({ type: "transcript_dirty", convId: live.convId });
+      this.#emitProgressEvents(live, false);
       return;
     }
 
@@ -1156,9 +1212,9 @@ export class CodexManager {
         canGit: Boolean(cwd),
       },
       telemetry: {
-        currentFocus: live?.currentFocus || "",
-        lastTool: "",
-        stepCount: 0,
+        currentFocus: live?.currentFocus || (isRunning ? "Working in Codex…" : ""),
+        lastTool: live?.lastTool || "",
+        stepCount: live?.liveTurn?.orderedIds?.length || live?.lastStepCount || 0,
         activeSteps: live?.activeSteps || [],
         artifactCount: 0,
         mediaCount: 0,
@@ -1173,6 +1229,8 @@ export class CodexManager {
         statusLabel,
         statusDetail,
         derivedState,
+        isWorking: isRunning,
+        activeSinceMs: isRunning ? Number(live?.activeStartedMs || 0) : 0,
         pendingPermissionCount: live ? live.pendingPermissions.size : 0,
         stoppedMidTurn: Boolean(live?.stoppedMidTurn),
         stopReason: live?.stopReason || "",
@@ -1219,7 +1277,7 @@ export class CodexManager {
         sortDirection: "desc",
         itemsView: "full",
         ...(cursor ? { cursor } : {}),
-      }).catch(() => this.sendRequest("thread/turns/list", {
+      }, Math.min(this.timeoutMs, 6000)).catch(() => this.sendRequest("thread/turns/list", {
         threadId: rawId,
         limit: lim,
         sortDirection: "desc",
@@ -1577,10 +1635,12 @@ export class CodexManager {
       });
     }
     live.running = false;
+    live.activeStartedMs = 0;
     live.stoppedMidTurn = true;
     live.stopReason = "Stopped by user";
     live.currentFocus = "";
     live.pendingPermissions.clear();
+    this.#emitProgressEvents(live, true);
     return { ok: true };
   }
 
@@ -1608,6 +1668,7 @@ export class CodexManager {
       });
       live.currentFocus = cancelled ? "Input cancelled" : "Resuming after input…";
       live.updateTime = new Date().toISOString();
+      this.#emitProgressEvents(live, true);
       return { ok: true };
     }
 
@@ -1619,6 +1680,7 @@ export class CodexManager {
     });
     live.currentFocus = cancelled ? "Permission denied" : "Resuming after approval…";
     live.updateTime = new Date().toISOString();
+    this.#emitProgressEvents(live, true);
     return { ok: true };
   }
 

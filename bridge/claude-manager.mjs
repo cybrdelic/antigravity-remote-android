@@ -286,6 +286,9 @@ export class ClaudeManager {
         approvalMode: "ask",
         running: false,
         activeStartedMs: 0,
+        lastListDirtyEmitMs: 0,
+        lastTool: "",
+        lastStepCount: 0,
         _turnCompletedEmitted: false,
         stoppedMidTurn: false,
         stopReason: "",
@@ -303,6 +306,16 @@ export class ClaudeManager {
       this.rawByConvId.set(live.convId, rawId);
     }
     return live;
+  }
+
+  #emitProgressEvents(live, immediateList = false, throttleMs = 850) {
+    if (!live) return;
+    this.onEvent?.({ type: "transcript_dirty", convId: live.convId });
+    const now = Date.now();
+    if (immediateList || now - (live.lastListDirtyEmitMs || 0) >= throttleMs) {
+      live.lastListDirtyEmitMs = now;
+      this.onEvent?.({ type: "conversations_dirty", convId: live.convId });
+    }
   }
 
   serializeConversation(info, archivedOverride = null) {
@@ -345,7 +358,7 @@ export class ClaudeManager {
     const activeSinceMs = isRunning
       ? Number((live?.activeStartedMs || 0) || (extFresh ? ext.startedMs : 0) || diskMs || 0)
       : 0;
-    const focusText = live?.currentFocus || (extFresh ? ext.focus : "") || "";
+    const focusText = live?.currentFocus || (extFresh ? ext.focus : "") || (isRunning ? "Working in Claude…" : "");
 
     let derivedState = "idle";
     let statusLabel = "Ready";
@@ -359,6 +372,7 @@ export class ClaudeManager {
     } else if (isRunning) {
       derivedState = "running";
       statusLabel = "Working";
+      statusDetail = focusText;
     } else if (live?.stoppedMidTurn) {
       derivedState = "stopped";
       statusLabel = "Stopped";
@@ -418,8 +432,8 @@ export class ClaudeManager {
       },
       telemetry: {
         currentFocus: focusText,
-        lastTool: "",
-        stepCount: 0,
+        lastTool: live?.lastTool || "",
+        stepCount: live?.liveAssistant?.steps?.length || live?.lastStepCount || ext?.openToolCount || 0,
         activeSteps: [],
         artifactCount: 0,
         mediaCount: 0,
@@ -465,20 +479,23 @@ export class ClaudeManager {
       const live = this.liveByRawId.get(info.sessionId);
       const mtime = Number(info.lastModified || 0);
       if (!live?.query && !live?.stoppedMidTurn && mtime && (now - mtime) < 900_000) {
-        recentToCheck.push(info);
+        const cachedExt = this.externalStateByRawId.get(info.sessionId);
+        const needCheck = !cachedExt
+          || cachedExt.diskMtime !== mtime
+          || (cachedExt.working && now - (cachedExt.checkedAt || 0) > 6000);
+        if (needCheck) {
+          recentToCheck.push(info);
+        }
       }
       rows.push({ info, isArch });
     }
     if (recentToCheck.length) {
-      await Promise.allSettled(recentToCheck.slice(0, 6).map(async (info) => {
+      await Promise.allSettled(recentToCheck.slice(0, 20).map(async (info) => {
         try {
+          const mtime = Number(info.lastModified || 0);
           const msgs = await sdk.getSessionMessages(info.sessionId, { includeSystemMessages: false });
-          const ext = detectClaudeExternalActivity(Array.isArray(msgs) ? msgs.slice(-32) : [], info.lastModified, now);
-          if (ext.working) {
-            this.externalStateByRawId.set(info.sessionId, { ...ext, checkedAt: now });
-          } else {
-            this.externalStateByRawId.delete(info.sessionId);
-          }
+          const ext = detectClaudeExternalActivity(Array.isArray(msgs) ? msgs.slice(-32) : [], mtime, now);
+          this.externalStateByRawId.set(info.sessionId, { ...ext, diskMtime: mtime, checkedAt: now });
         } catch {}
       }));
     }
@@ -910,6 +927,7 @@ export class ClaudeManager {
             if (!live.activeStartedMs) live.activeStartedMs = Date.now();
           } else if (msg.state === "idle") {
             const wasWorking = live.running;
+            live.lastStepCount = live.liveAssistant?.steps?.length || live.lastStepCount || 0;
             live.running = false;
             live.activeStartedMs = 0;
             live.liveAssistant = null;
@@ -919,7 +937,7 @@ export class ClaudeManager {
               this.#emitTurnCompleted(live, live.stoppedMidTurn ? "stopped" : "completed");
             }
           }
-          this.onEvent?.({ type: "transcript_dirty", convId: live.convId });
+          this.#emitProgressEvents(live, true);
           continue;
         }
 
@@ -928,6 +946,7 @@ export class ClaudeManager {
           if (!live.liveAssistant) {
             live.liveAssistant = { startedMs: Date.now(), text: "", thinking: "", steps: [] };
           }
+          let isStepStart = false;
           if (ev.type === "content_block_delta" && ev.delta) {
             if (ev.delta.type === "text_delta" && ev.delta.text) {
               live.liveAssistant.text += ev.delta.text;
@@ -939,6 +958,7 @@ export class ClaudeManager {
             }
           } else if (ev.type === "content_block_start" && ev.content_block?.type === "tool_use") {
             const name = String(ev.content_block.name || "tool");
+            live.lastTool = name;
             live.currentFocus = `Running ${name}…`;
             live.liveAssistant.steps.push({
               name,
@@ -949,12 +969,14 @@ export class ClaudeManager {
               startedMs: Date.now(),
               isReadOnly: name === "Read" || name === "Grep" || name === "Glob",
             });
+            isStepStart = true;
           }
-          this.onEvent?.({ type: "transcript_dirty", convId: live.convId });
+          this.#emitProgressEvents(live, isStepStart);
           continue;
         }
 
         if (msg.type === "result") {
+          live.lastStepCount = live.liveAssistant?.steps?.length || live.lastStepCount || 0;
           live.running = false;
           live.activeStartedMs = 0;
           live.liveAssistant = null;
@@ -1110,6 +1132,8 @@ export class ClaudeManager {
     const content = blocks.length === 1 && blocks[0].type === "text" ? blocks[0].text : blocks;
     live.running = true;
     live.activeStartedMs = Date.now();
+    live.lastStepCount = 0;
+    live.lastTool = "";
     live._turnCompletedEmitted = false;
     live.stoppedMidTurn = false;
     live.stopReason = "";
@@ -1125,6 +1149,7 @@ export class ClaudeManager {
       parent_tool_use_id: null,
       session_id: rawId,
     });
+    this.#emitProgressEvents(live, true);
     return { ok: true };
   }
 
@@ -1152,6 +1177,7 @@ export class ClaudeManager {
     live.currentFocus = "";
     live.liveAssistant = null;
     this.externalStateByRawId.delete(rawId);
+    this.#emitProgressEvents(live, true);
     return { ok: true };
   }
 
@@ -1182,6 +1208,7 @@ export class ClaudeManager {
       }
       live.currentFocus = cancelled ? "Question dismissed" : "Resuming with answer…";
       live.updateTime = new Date().toISOString();
+      this.#emitProgressEvents(live, true);
       return { ok: true };
     }
 
@@ -1197,6 +1224,7 @@ export class ClaudeManager {
       live.currentFocus = "Resuming after approval…";
     }
     live.updateTime = new Date().toISOString();
+    this.#emitProgressEvents(live, true);
     return { ok: true };
   }
 

@@ -365,10 +365,19 @@ public class MainActivity extends Activity implements SheetsController.Host {
                 main.postDelayed(this, running ? 1000L : 4200L);
             } else {
                 fetchConversations(false);
-                main.postDelayed(this, 3200L);
+                main.postDelayed(this, anyHomeConversationActive() ? 1500L : 3500L);
             }
         }
     };
+
+    private boolean anyHomeConversationActive() {
+        for (Models.ConversationItem c : conversations) {
+            if (!c.archived && (c.isRunning() || c.isStopping() || c.isWaiting())) {
+                return true;
+            }
+        }
+        return false;
+    }
 
     @Override
     protected void onCreate(Bundle savedInstanceState) {
@@ -1676,9 +1685,8 @@ public class MainActivity extends Activity implements SheetsController.Host {
         sig.append(listFilter).append('|').append(q).append('|').append(homeSortByRecent).append('|')
            .append(collapsedProjects.toString()).append('|').append(filtered.size());
         for (Models.ConversationItem c : filtered) {
-            sig.append(';').append(c.id).append('|').append(c.updateTime).append('|').append(c.derivedState)
-               .append('|').append(c.displayTitle()).append('|').append(c.displayPreview())
-               .append('|').append(c.pinned).append('|').append(c.starred);
+            sig.append(';').append(c.id).append('|').append(c.updateTime).append('|')
+               .append(conversationProgressSig(c));
         }
         String newHomeSig = sig.toString();
         if (lastHomeGrouped && newHomeSig.equals(lastHomeListSig)) return;
@@ -1907,13 +1915,23 @@ public class MainActivity extends Activity implements SheetsController.Host {
         return h;
     }
 
+    private String conversationProgressSig(Models.ConversationItem c) {
+        String rel = Models.formatIsoRelativeShort(c.updateTime);
+        String preview = c.displayPreview();
+        String title = c.displayTitle();
+        return title + "|" + c.provider + "|" + c.derivedState + "|" + c.statusLabel + "|" + c.statusDetail
+            + "|" + c.currentFocus + "|" + c.lastTool + "|" + c.stepCount + "|" + c.activeSteps.size()
+            + "|" + c.isRunning() + "|" + c.isStopping() + "|" + c.isWaiting() + "|" + c.queuedCount
+            + "|" + c.activeModel + "|" + Math.round(c.contextPct) + "|" + rel + "|" + preview
+            + "|" + c.pinned + "|" + c.starred + "|" + c.archived + "|" + unreadFinishedIds.contains(c.id);
+    }
+
     private void bindHomeRow(HomeRowHolder h, Models.ConversationItem c) {
         h.boundItem = c;
         String rel = Models.formatIsoRelativeShort(c.updateTime);
         String preview = c.displayPreview();
         String title = c.displayTitle();
-        String rowSig = title + "|" + c.provider + "|" + c.derivedState + "|" + c.isRunning() + "|" + c.queuedCount + "|" + rel + "|" + preview
-            + "|" + c.pinned + "|" + c.starred + "|" + c.archived + "|" + unreadFinishedIds.contains(c.id)
+        String rowSig = conversationProgressSig(c)
             + "|" + homeSelectMode + "|" + selectedHomeIds.contains(c.id) + "|" + searchQuery;
         if (rowSig.equals(h.lastRenderSig)) return;
         h.lastRenderSig = rowSig;
@@ -3231,9 +3249,14 @@ public class MainActivity extends Activity implements SheetsController.Host {
         transitionToHome();
         applyPreferredModelForProvider(selectedProvider);
         syncComposerLabels();
+        sortConversationsList(conversations);
+        updateHomeConnState();
+        updateFilterStrip();
+        renderHomeList();
+        startSseStream();
         fetchConversations(false);
         main.removeCallbacks(pollRunnable);
-        main.postDelayed(pollRunnable, 3200L);
+        main.postDelayed(pollRunnable, anyHomeConversationActive() ? 1500L : 3500L);
     }
 
     private void updateChatHeaderState(Models.ConversationItem conv, Models.TranscriptPayload payload) {
@@ -5095,6 +5118,9 @@ public class MainActivity extends Activity implements SheetsController.Host {
                     Set<String> nowRunningIds = new LinkedHashSet<>();
                     for (Models.ConversationItem c : active) {
                         if (c.isRunning()) nowRunningIds.add(c.id);
+                        if (c.isRunning() || c.isStopping() || c.isWaiting()) {
+                            unreadFinishedIds.remove(c.id);
+                        }
                     }
                     for (String prevRunId : prevRunningIds) {
                         if (!nowRunningIds.contains(prevRunId) && (!inChatScreen || !prevRunId.equals(openConvId))) {
@@ -5164,13 +5190,14 @@ public class MainActivity extends Activity implements SheetsController.Host {
     private void schedulePrewarmTopChats() {
         if (destroyed || inChatScreen) return;
         final List<String> toWarm = new ArrayList<>();
+        int scanned = 0;
         for (Models.ConversationItem c : conversations) {
             if (c.archived || c.id.isEmpty() || c.id.startsWith("_pending_")) continue;
-            String key = c.id + "|" + (c.updateTime != null ? c.updateTime : "");
-            if (prewarmedConvKeys.contains(key) && api.getCachedTranscript(c.id) != null) continue;
-            prewarmedConvKeys.add(key);
+            if (++scanned > 3) break;
+            if (c.isRunning() || prewarmedConvKeys.contains(c.id)) continue;
+            prewarmedConvKeys.add(c.id);
             toWarm.add(c.id);
-            if (toWarm.size() >= 3) break;
+            if (toWarm.size() >= 2) break;
         }
         if (toWarm.isEmpty()) return;
         prewarmExec.execute(() -> {
@@ -5252,6 +5279,7 @@ public class MainActivity extends Activity implements SheetsController.Host {
                         haptics.confirm(rootFrame);
                     }
                     wasOpenConvRunning = nowRunning;
+                    syncOpenConvToHomeList(payload);
                     updateHomeConnState();
                     if (!sameCachedObj || renderedTurnViews.isEmpty()) {
                         renderTranscriptUI(payload, scrollOnInitial);
@@ -5291,6 +5319,44 @@ public class MainActivity extends Activity implements SheetsController.Host {
                 });
             }
         });
+    }
+
+    private void syncOpenConvToHomeList(Models.TranscriptPayload payload) {
+        if (payload == null || payload.conversation == null || payload.conversation.id == null || payload.conversation.id.isEmpty()) {
+            return;
+        }
+        Models.ConversationItem updated = payload.conversation;
+        List<Models.ConversationItem> targetList = updated.archived ? archivedConversations : conversations;
+        Models.ConversationItem target = null;
+        for (Models.ConversationItem c : targetList) {
+            if (updated.id.equals(c.id)) {
+                target = c;
+                break;
+            }
+        }
+        if (target == null) return;
+        target.derivedState = !payload.derivedState.isEmpty() ? payload.derivedState : updated.derivedState;
+        target.statusLabel = !payload.statusLabel.isEmpty() ? payload.statusLabel : updated.statusLabel;
+        target.statusDetail = !payload.statusDetail.isEmpty() ? payload.statusDetail : updated.statusDetail;
+        target.isWorking = payload.isWorking || updated.isRunning();
+        target.runState = target.isWorking ? "RUN_STATE_RUNNING"
+            : ("stopping".equals(target.derivedState) ? "RUN_STATE_CANCELLING" : "RUN_STATE_IDLE");
+        if (payload.activeSinceMs > 0L) target.activeSinceMs = payload.activeSinceMs;
+        if (!payload.latestFocus.isEmpty()) target.currentFocus = payload.latestFocus;
+        else if (!updated.currentFocus.isEmpty()) target.currentFocus = updated.currentFocus;
+        else if (!target.isWorking) target.currentFocus = "";
+        if (!updated.lastTool.isEmpty()) target.lastTool = updated.lastTool;
+        if (updated.stepCount > 0) target.stepCount = updated.stepCount;
+        else if (!payload.items.isEmpty()) target.stepCount = Math.max(target.stepCount, payload.items.size());
+        if (!updated.lastReplySnippet.isEmpty()) target.lastReplySnippet = updated.lastReplySnippet;
+        if (!updated.updateTime.isEmpty()) target.updateTime = updated.updateTime;
+        if (payload.queue != null) target.queuedCount = payload.queue.items.size();
+        if (payload.context != null) {
+            if (!payload.context.activeModel.isEmpty()) target.activeModel = payload.context.activeModel;
+            if (payload.context.contextPct > 0.0) target.contextPct = payload.context.contextPct;
+        }
+        if (target.isRunning()) prevRunningIds.add(target.id);
+        else prevRunningIds.remove(target.id);
     }
 
     private void loadOlderTranscriptPage(final String convId, final String cursor) {
@@ -6472,6 +6538,34 @@ public class MainActivity extends Activity implements SheetsController.Host {
         if (!destroyed && resumed) startSseStream();
     };
 
+    private boolean homeListSseRefreshPending = false;
+    private long lastHomeListSseRefreshMs = 0L;
+    private final Runnable homeListSseRefreshRunnable = () -> {
+        homeListSseRefreshPending = false;
+        if (!destroyed && resumed && !inChatScreen) {
+            lastHomeListSseRefreshMs = System.currentTimeMillis();
+            fetchConversations(false);
+        }
+    };
+
+    private void scheduleHomeListSseRefresh(boolean immediate) {
+        if (destroyed || !resumed || inChatScreen) return;
+        long now = System.currentTimeMillis();
+        long elapsed = now - lastHomeListSseRefreshMs;
+        if (immediate && elapsed >= 650L) {
+            main.removeCallbacks(homeListSseRefreshRunnable);
+            homeListSseRefreshPending = false;
+            lastHomeListSseRefreshMs = now;
+            fetchConversations(false);
+            return;
+        }
+        if (!homeListSseRefreshPending) {
+            homeListSseRefreshPending = true;
+            long delay = immediate ? Math.max(120L, 650L - elapsed) : 700L;
+            main.postDelayed(homeListSseRefreshRunnable, delay);
+        }
+    }
+
     private void startSseStream() {
         main.removeCallbacks(sseReconnectRunnable);
         stopSseStream();
@@ -6494,17 +6588,33 @@ public class MainActivity extends Activity implements SheetsController.Host {
                     if ("commands_changed".equals(eventType) && openConvId != null
                             && (evConv.isEmpty() || evConv.equals(openConvId))) {
                         fetchConversationCommands(openConvId);
-                    } else if ("transcript_dirty".equals(eventType) || "turn_completed".equals(eventType)
-                            || "permission_request".equals(eventType)) {
+                    } else if ("turn_completed".equals(eventType)) {
                         if (inChatScreen && openConvId != null && (evConv.isEmpty() || evConv.equals(openConvId))) {
                             fetchTranscript(openConvId, false);
-                        } else if ("turn_completed".equals(eventType) && !evConv.isEmpty()
-                                && (!inChatScreen || !evConv.equals(openConvId))) {
+                        }
+                        if (!evConv.isEmpty() && (!inChatScreen || !evConv.equals(openConvId))) {
                             unreadFinishedIds.add(evConv);
-                            fetchConversations(false);
+                        }
+                        if (!inChatScreen) {
+                            scheduleHomeListSseRefresh(true);
+                        }
+                    } else if ("permission_request".equals(eventType)) {
+                        if (inChatScreen && openConvId != null && (evConv.isEmpty() || evConv.equals(openConvId))) {
+                            fetchTranscript(openConvId, false);
+                        } else if (!inChatScreen) {
+                            if (!evConv.isEmpty()) unreadFinishedIds.remove(evConv);
+                            scheduleHomeListSseRefresh(true);
+                        }
+                    } else if ("transcript_dirty".equals(eventType)) {
+                        if (inChatScreen && openConvId != null && (evConv.isEmpty() || evConv.equals(openConvId))) {
+                            fetchTranscript(openConvId, false);
+                        } else if (!inChatScreen) {
+                            scheduleHomeListSseRefresh(false);
                         }
                     } else if ("conversations_dirty".equals(eventType)) {
-                        if (!inChatScreen) fetchConversations(false);
+                        if (!inChatScreen) {
+                            scheduleHomeListSseRefresh(true);
+                        }
                     }
                 });
             }
@@ -6519,6 +6629,8 @@ public class MainActivity extends Activity implements SheetsController.Host {
     }
 
     private void stopSseStream() {
+        main.removeCallbacks(homeListSseRefreshRunnable);
+        homeListSseRefreshPending = false;
         ApiClient.SseSubscription sub = activeSse;
         activeSse = null;
         if (sub != null) {

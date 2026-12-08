@@ -331,7 +331,7 @@ final class ApiClient {
         String key = "list:" + includeArchived;
         String cachedEtag = listCache.containsKey(key) ? listEtags.get(key) : null;
         RawHttpResp resp = requestApiWithEtag(
-            "/api/conversations?pageSize=40&includeArchived=" + includeArchived,
+            "/api/conversations?pageSize=25&includeArchived=" + includeArchived,
             "GET", null, 16000, cachedEtag);
         if (resp.notModified) {
             List<Models.ConversationItem> cached = listCache.get(key);

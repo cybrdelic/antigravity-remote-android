@@ -472,8 +472,21 @@ final class Models {
             if (matchSnippet != null && !matchSnippet.isEmpty()) {
                 return matchSnippet;
             }
-            if (isRunning() && currentFocus != null && !currentFocus.isEmpty()) {
-                return currentFocus;
+            if (isRunning()) {
+                String focus = (currentFocus != null && !currentFocus.trim().isEmpty())
+                    ? currentFocus.trim()
+                    : ((statusDetail != null && !statusDetail.trim().isEmpty()) ? statusDetail.trim() : "");
+                if (stepCount > 0) {
+                    return !focus.isEmpty()
+                        ? ("Step " + stepCount + " \u00b7 " + focus)
+                        : ("Step " + stepCount + " in progress");
+                }
+                if (!focus.isEmpty()) {
+                    return focus;
+                }
+            }
+            if (isStopping() && statusDetail != null && !statusDetail.isEmpty()) {
+                return statusDetail;
             }
             if (isStopped() && statusDetail != null && !statusDetail.isEmpty()) {
                 return statusDetail;

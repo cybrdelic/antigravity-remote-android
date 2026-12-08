@@ -21,6 +21,7 @@ import { executeGitAction, inspectGitRepos } from "./git-workspace.mjs";
 import { buildHandoffPrompt, buildSseHub, cleanTitle, listProviderCommands, parseTaskLogTail } from "./conversation-tools.mjs";
 
 import { createChatFeedCache } from "./chat-feed-cache.mjs";
+import { createFeedCoordinator, enrichDesktopConversations } from "./feed-progress.mjs";
 
 const execFileAsync = promisify(execFile);
 const readChatFeed = createChatFeedCache();
@@ -36,6 +37,9 @@ const AGENTAPI_BAT = process.env.ANTIGRAVITY_AGENTAPI_BAT || path.join(HOME_DIR,
 const artifactCache = new Map();
 const quickCache = new Map();
 const transcriptCache = new Map();
+const desktopFeedPreviews = new Map();
+let desktopFeedPreviewJob = null;
+const DESKTOP_FEED_TAIL_BYTES = 64 * 1024;
 let usageMemo = { ts: 0, sig: "", data: null };
 
 function safeStatSig(targetPath) {
@@ -218,24 +222,40 @@ if (nativeHistoryConfig.claudeEnabled === true) {
 const messageQueue = new MessageQueueManager();
 const queueDrainCooldown = new Map();
 const sseHub = buildSseHub({ heartbeatMs: 12000, coalesceMs: 200 });
+const feedCoordinator = createFeedCoordinator({
+  readChatFeed,
+  sseHub,
+  desktopFeedPreviews,
+});
 
 function handleBridgeEvent(ev) {
-  if (!ev || !ev.type) return;
-  sseHub.emit(ev.type, ev);
+  feedCoordinator.handleBridgeEvent(ev);
 }
 
-try {
-  if (fs.existsSync(BRAIN_ROOT)) {
-    const watcher = fs.watch(BRAIN_ROOT, { recursive: true }, (_eventType, filename) => {
-      const rel = String(filename || "").replace(/\\/g, "/");
-      const convId = rel.split("/")[0] || "";
-      if (!convId || convId.startsWith("_") || convId.startsWith(".")) return;
-      sseHub.emit("transcript_dirty", { convId });
-      sseHub.emit("conversations_dirty", { convId });
-    });
-    if (typeof watcher.unref === "function") watcher.unref();
-  }
-} catch {}
+feedCoordinator.watchDirectory({
+  dir: BRAIN_ROOT,
+  scopePrefix: "desktop:",
+  emitTranscriptDirty: true,
+  delayMs: 180,
+  extractConvId: (rel) => {
+    const convId = rel.split("/")[0] || "";
+    return (!convId || convId.startsWith("_") || convId.startsWith(".")) ? "" : convId;
+  },
+});
+
+feedCoordinator.watchDirectory({
+  dir: path.join(HOME_DIR, ".claude", "projects"),
+  scopePrefix: "claude:",
+  emitTranscriptDirty: false,
+  delayMs: 320,
+});
+
+feedCoordinator.watchDirectory({
+  dir: path.join(HOME_DIR, ".codex", "sessions"),
+  scopePrefix: "codex:",
+  emitTranscriptDirty: false,
+  delayMs: 320,
+});
 
 const codexManager = new CodexManager({
   exe: nativeHistoryConfig.codexExecutable || "",
@@ -365,12 +385,14 @@ async function drainConversationQueue(id) {
       approvalMode: item.approvalMode,
       mode: item.mode || "send",
     });
+    feedCoordinator.notifyListChanged(id, { extraEvents: ["transcript_dirty"] });
     return true;
   } catch (err) {
     if (err?.statusCode !== 404 && err?.statusCode !== 405 && err?.statusCode !== 400) {
       messageQueue.requeueFront(id, item);
       messageQueue.setPaused(id, true);
     }
+    feedCoordinator.notifyListChanged(id, { extraEvents: ["transcript_dirty"] });
     return false;
   } finally {
     messageQueue.markDispatching(id, false);
@@ -1031,21 +1053,67 @@ function classifyToolCall(convId, name, rawArgs, resRow, convStopped) {
   };
 }
 
+function readTailLinesSync(filePath, maxTailBytes = 256 * 1024) {
+  const fd = fs.openSync(filePath, "r");
+  try {
+    const st = fs.fstatSync(fd);
+    const mtimeMs = Math.round(st.mtimeMs);
+    if (!st.size) return { size: 0, mtimeMs, lines: [], truncatedHead: false };
+    const start = Math.max(0, st.size - maxTailBytes);
+    const len = st.size - start;
+    const buf = Buffer.allocUnsafe(len);
+    const bytesRead = fs.readSync(fd, buf, 0, len, start);
+    const lines = buf.subarray(0, bytesRead).toString("utf8").split(/\r?\n/);
+    if (start > 0 && lines.length) lines.shift();
+    return { size: st.size, mtimeMs, lines: lines.filter(Boolean), truncatedHead: start > 0 };
+  } finally {
+    fs.closeSync(fd);
+  }
+}
+
 function readFullLinesMap(convDir, neededIndices) {
   const map = new Map();
   if (!neededIndices.size) return map;
   const fullPath = path.join(convDir, ".system_generated", "logs", "transcript_full.jsonl");
   if (!fs.existsSync(fullPath)) return map;
   try {
-    const raw = fs.readFileSync(fullPath, "utf8");
-    const lines = raw.split(/\r?\n/);
-    for (const idx of neededIndices) {
-      const line = lines[idx];
+    const tail = readTailLinesSync(fullPath, 384 * 1024);
+    for (let i = tail.lines.length - 1; i >= 0; i--) {
+      const line = tail.lines[i];
       if (!line) continue;
       try {
         const obj = JSON.parse(line);
-        map.set(obj.step_index ?? idx, obj);
+        const key = obj.step_index;
+        if (key !== undefined && neededIndices.has(key)) {
+          map.set(key, obj);
+          if (map.size >= neededIndices.size) return map;
+        }
       } catch {}
+    }
+    if (!tail.truncatedHead) {
+      for (const idx of neededIndices) {
+        if (map.has(idx)) continue;
+        const line = tail.lines[idx];
+        if (!line) continue;
+        try {
+          const obj = JSON.parse(line);
+          map.set(obj.step_index ?? idx, obj);
+        } catch {}
+      }
+      return map;
+    }
+    if (map.size < neededIndices.size) {
+      const raw = fs.readFileSync(fullPath, "utf8");
+      const lines = raw.split(/\r?\n/);
+      for (const idx of neededIndices) {
+        if (map.has(idx)) continue;
+        const line = lines[idx];
+        if (!line) continue;
+        try {
+          const obj = JSON.parse(line);
+          map.set(obj.step_index ?? idx, obj);
+        } catch {}
+      }
     }
   } catch {}
   return map;
@@ -1305,18 +1373,16 @@ function cleanMarkdownSnippet(text, maxLen = 180) {
     .slice(0, maxLen);
 }
 
-const desktopFeedPreviews = new Map();
-let desktopFeedPreviewJob = null;
-const DESKTOP_FEED_TAIL_BYTES = 64 * 1024;
-
 async function refreshDesktopFeedPreview(item) {
   const id = String(item?.id || "");
   if (!/^[A-Za-z0-9_-]{8,128}$/.test(id)) return;
-  const signature = String(item?.state?.updateTime || "");
-  const cached = desktopFeedPreviews.get(id);
-  if (cached?.signature === signature && Date.now() - cached.checked < 60000) return;
-  let preview = "";
+  const runState = String(item?.state?.runState || "");
   const directory = path.join(BRAIN_ROOT, id, ".system_generated", "logs");
+  const signature = `${item?.state?.updateTime || ""}|${runState}|${safeStatSig(path.join(directory, "transcript.jsonl"))}`;
+  const cached = desktopFeedPreviews.get(id);
+  const ttlMs = runState === "RUN_STATE_RUNNING" ? 1200 : 60000;
+  if (cached?.signature === signature && Date.now() - cached.checked < ttlMs) return;
+  let preview = "";
   for (const filename of ["transcript.jsonl", "transcript_full.jsonl"]) {
     let file;
     try {
@@ -1386,9 +1452,11 @@ function parseTranscriptQuick(convId, runState = "RUN_STATE_IDLE") {
     return { ...result, ...deriveStatusMetadata(runState, {}) };
   }
   try {
-    const raw = fs.readFileSync(logPath, "utf8");
-    const lines = raw.split(/\r?\n/).filter(Boolean);
-    result.stepCount = lines.length;
+    const tail = readTailLinesSync(logPath, 256 * 1024);
+    result.logMtimeMs = tail.mtimeMs;
+    const lines = tail.lines;
+    const truncatedHead = tail.truncatedHead;
+    let maxStepIndex = -1;
     let lastWasUserOnly = false;
     let pendingToolActivity = false;
     let hasCompletedTurn = false;
@@ -1407,6 +1475,9 @@ function parseTranscriptQuick(convId, runState = "RUN_STATE_IDLE") {
     for (let i = 0; i < lines.length; i++) {
       let row;
       try { row = JSON.parse(lines[i]); } catch { continue; }
+      if (typeof row.step_index === "number" && row.step_index > maxStepIndex) {
+        maxStepIndex = row.step_index;
+      }
       const tsMs = row.created_at ? Date.parse(row.created_at) : 0;
 
       if (row.type === "USER_INPUT") {
@@ -1508,12 +1579,15 @@ function parseTranscriptQuick(convId, runState = "RUN_STATE_IDLE") {
       }
     }
 
+    result.stepCount = maxStepIndex >= 0 ? (maxStepIndex + 1) : lines.length;
+
     if (lastPlannerRow && Array.isArray(lastPlannerRow.truncated_fields)) {
       const needTools = lastPlannerRow.truncated_fields.includes("tool_calls");
       const needContent = lastPlannerRow.truncated_fields.includes("content");
-      if (needTools || needContent) {
-        const fm = readFullLinesMap(convDir, new Set([lastPlannerIdx]));
-        const full = fm.get(lastPlannerRow.step_index ?? lastPlannerIdx);
+      const fullLookupKey = lastPlannerRow.step_index ?? (truncatedHead ? null : lastPlannerIdx);
+      if ((needTools || needContent) && fullLookupKey !== null) {
+        const fm = readFullLinesMap(convDir, new Set([fullLookupKey]));
+        const full = fm.get(fullLookupKey);
         if (full && needTools && Array.isArray(full.tool_calls)) {
           for (const tc of full.tool_calls) {
             if (tc && tc.name === "ask_question") {
@@ -1560,6 +1634,7 @@ function parseTranscriptQuick(convId, runState = "RUN_STATE_IDLE") {
       hasCompletedTurn,
       lastDurationSec,
     });
+    result.isPendingTurnActivity = Boolean(!questionPendingNow && (pendingToolActivity || lastWasUserOnly) && !hasErrorOrCancel && !hasCompletedTurn);
     Object.assign(result, status);
   } catch {}
   lruSet(quickCache, convId, { sig: cacheSig, result }, 120);
@@ -3058,12 +3133,12 @@ const server = http.createServer(async (req, res) => {
 
     if (req.method === "GET" && pathname === "/api/conversations") {
       const includeArchived = url.searchParams.get("includeArchived") === "true";
-      const pageSize = Math.min(100, Math.max(1, Number(url.searchParams.get("pageSize") || 40)));
+      const pageSize = Math.min(100, Math.max(1, Number(url.searchParams.get("pageSize") || 25)));
       const view = includeArchived ? "archive" : "active";
       const reads = [[
         "Antigravity", readChatFeed("desktop:" + view + ":" + pageSize,
           () => callConversationService("ListConversations", { pageSize, includeArchived },
-            AbortSignal.timeout(20000))),
+            AbortSignal.timeout(30000))),
       ]];
       if (codexManager.isConfigured() || claudeManager.isConfigured()) {
         if (codexManager.isConfigured()) {
@@ -3117,31 +3192,12 @@ const server = http.createServer(async (req, res) => {
       const feedStatus = results.some(result => result.delayed) ? "partial" : "ready";
       const convs = Array.isArray(data.conversations) ? data.conversations : [];
       scheduleDesktopFeedPreviews(convs);
-      const enriched = convs.map((c) => {
-        const quick = { ...(quickCache.get(c.id)?.result || {}), ...deriveStatusMetadata(c.state?.runState || "RUN_STATE_IDLE", {}) };
-        const preview = desktopFeedPreviews.get(c.id)?.preview;
-        if (preview) quick.lastReplySnippet = preview;
-        const desktopAnn = providerAnnotations.get(c.id) || {};
-        if (desktopAnn.model) {
-          quick.activeModel = desktopAnn.model;
-        }
-        return {
-          ...c,
-          provider: c.provider || "gemini",
-          providerLabel: c.providerLabel || "Gemini",
-          source: "desktop",
-          ...(desktopAnn.model || desktopAnn.effort || desktopAnn.approvalMode
-            ? {
-                annotations: {
-                  ...(c.annotations || {}),
-                  ...(desktopAnn.model ? { model: desktopAnn.model } : {}),
-                  ...(desktopAnn.effort ? { effort: desktopAnn.effort } : {}),
-                  ...(desktopAnn.approvalMode ? { approvalMode: desktopAnn.approvalMode } : {}),
-                },
-              }
-            : {}),
-          telemetry: quick,
-        };
+      const enriched = enrichDesktopConversations(convs, {
+        parseQuick: parseTranscriptQuick,
+        deriveStatusMetadata,
+        quickCache,
+        desktopFeedPreviews,
+        providerAnnotations,
       });
       const acpItems = acpManager.listConversationsAsBridgeItems(includeArchived).map((item) => ({
         ...item,
@@ -3221,8 +3277,12 @@ const server = http.createServer(async (req, res) => {
     if (req.method === "GET" && pathname === "/api/usage") {
       let convs = [];
       try {
-        const data = await callConversationService("ListConversations", { pageSize: 100, includeArchived: false });
-        convs = Array.isArray(data.conversations) ? data.conversations : [];
+        const desktop = await readChatFeed("desktop:active:25", () =>
+          callConversationService("ListConversations", { pageSize: 25, includeArchived: false },
+            AbortSignal.timeout(30000)));
+        convs = desktop.available && Array.isArray(desktop.data?.conversations)
+          ? desktop.data.conversations
+          : [];
       } catch {}
       const claudeMeta = await getClaudePlanCached();
       const summary = computeUsageSummary(convs, claudeMeta.plan);
@@ -3777,13 +3837,16 @@ const server = http.createServer(async (req, res) => {
     if (req.method === "POST" && permMatch) {
       const id = decodeURIComponent(permMatch[1]);
       const body = await readJsonBody(req);
+      let out;
       if (isNativeCodexId(id) && codexManager.isConfigured()) {
-        return sendJson(res, 200, codexManager.resolvePermission(id, body.requestId, body));
+        out = codexManager.resolvePermission(id, body.requestId, body);
+      } else if (isNativeClaudeId(id) && claudeManager.isConfigured()) {
+        out = claudeManager.resolvePermission(id, body.requestId, body);
+      } else {
+        out = acpManager.resolvePermission(id, body.requestId, body);
       }
-      if (isNativeClaudeId(id) && claudeManager.isConfigured()) {
-        return sendJson(res, 200, claudeManager.resolvePermission(id, body.requestId, body));
-      }
-      return sendJson(res, 200, acpManager.resolvePermission(id, body.requestId, body));
+      feedCoordinator.notifyListChanged(id, { extraEvents: ["transcript_dirty"] });
+      return sendJson(res, 200, out);
     }
 
     const btwMatch = pathname.match(/^\/api\/conversations\/([^/]+)\/btw$/);
@@ -3857,6 +3920,7 @@ const server = http.createServer(async (req, res) => {
                 approvalMode: item.approvalMode,
                 mode: body.action === "steer" ? "steer" : (item.mode || "send"),
               });
+              feedCoordinator.notifyListChanged(id, { extraEvents: ["transcript_dirty"] });
               return sendJson(res, 200, { ok: true, dispatched, queue: removed.queue });
             } catch (err) {
               messageQueue.requeueFront(id, item);
@@ -3869,6 +3933,7 @@ const server = http.createServer(async (req, res) => {
             ...(typeof body.index === "number" ? { index: body.index } : {}),
             ...(typeof body.mode === "string" ? { mode: body.mode } : {}),
           });
+          feedCoordinator.notifyListChanged(id, { extraEvents: ["transcript_dirty"] });
           return sendJson(res, 200, { ok: true, ...result });
         } catch (err) {
           return sendJson(res, err?.statusCode || 400, { error: err?.message || "Queue update failed" });
@@ -3877,6 +3942,7 @@ const server = http.createServer(async (req, res) => {
       if (req.method === "DELETE") {
         try {
           const result = messageQueue.removeItem(id, qid);
+          feedCoordinator.notifyListChanged(id, { extraEvents: ["transcript_dirty"] });
           return sendJson(res, 200, { ok: true, ...result });
         } catch (err) {
           return sendJson(res, err?.statusCode || 404, { error: err?.message || "Queue item not found" });
@@ -3905,6 +3971,7 @@ const server = http.createServer(async (req, res) => {
           if (!result.queue.paused) {
             scheduleQueueDrain(id, 120);
           }
+          feedCoordinator.notifyListChanged(id, { extraEvents: ["transcript_dirty"] });
           return sendJson(res, 200, { ok: true, ...result });
         } catch (err) {
           return sendJson(res, err?.statusCode || 400, { error: err?.message || "Failed to enqueue message" });
@@ -3915,10 +3982,12 @@ const server = http.createServer(async (req, res) => {
         const paused = Boolean(body.paused);
         const queue = messageQueue.setPaused(id, paused);
         if (!paused) scheduleQueueDrain(id, 100);
+        feedCoordinator.notifyListChanged(id, { extraEvents: ["transcript_dirty"] });
         return sendJson(res, 200, { ok: true, queue });
       }
       if (req.method === "DELETE") {
         const queue = messageQueue.clearQueue(id);
+        feedCoordinator.notifyListChanged(id, { extraEvents: ["transcript_dirty"] });
         return sendJson(res, 200, { ok: true, queue });
       }
     }
@@ -3931,32 +4000,41 @@ const server = http.createServer(async (req, res) => {
       try {
         if (cmd === "compact") {
           if (isNativeCodexId(id) && codexManager.isConfigured()) {
-            return sendJson(res, 200, await codexManager.compactThread(id));
+            const out = await codexManager.compactThread(id);
+            feedCoordinator.notifyListChanged(id, { extraEvents: ["transcript_dirty"] });
+            return sendJson(res, 200, out);
           }
           if (isNativeClaudeId(id) && claudeManager.isConfigured()) {
-            return sendJson(res, 200, await claudeManager.compactSession(id));
+            const out = await claudeManager.compactSession(id);
+            feedCoordinator.notifyListChanged(id, { extraEvents: ["transcript_dirty"] });
+            return sendJson(res, 200, out);
           }
           return sendJson(res, 400, { error: "/compact is supported on Codex and Claude Code sessions." });
         }
         if (cmd === "review") {
           if (isNativeCodexId(id) && codexManager.isConfigured()) {
-            return sendJson(res, 200, await codexManager.reviewThread(id, {
+            const out = await codexManager.reviewThread(id, {
               delivery: body.delivery || "inline",
               scope: body.scope || "uncommitted",
               branch: body.branch || "",
               commitSha: body.commitSha || "",
               instructions: body.instructions || body.args || "",
-            }));
+            });
+            feedCoordinator.notifyListChanged(id, { extraEvents: ["transcript_dirty"] });
+            return sendJson(res, 200, out);
           }
           const prompt = body.args
             ? `Review these changes carefully and summarize bugs, edge cases, and fixes:\n${body.args}`
             : "Review all uncommitted git changes in this repository and summarize issues, bugs, and suggested fixes.";
           const dispatched = await dispatchMessageToConversation(id, { prompt });
+          feedCoordinator.notifyListChanged(id, { extraEvents: ["transcript_dirty"] });
           return sendJson(res, 200, { ok: true, command: "review", dispatched });
         }
         if (cmd === "revert") {
           if (isNativeCodexId(id) && codexManager.isConfigured()) {
-            return sendJson(res, 200, await codexManager.revertThread(id, { beforeTurnId: body.beforeTurnId || body.turnId || "" }));
+            const out = await codexManager.revertThread(id, { beforeTurnId: body.beforeTurnId || body.turnId || "" });
+            feedCoordinator.notifyListChanged(id, { extraEvents: ["transcript_dirty"] });
+            return sendJson(res, 200, out);
           }
           return sendJson(res, 400, { error: "/revert is supported on Codex threads." });
         }
@@ -3997,14 +4075,19 @@ const server = http.createServer(async (req, res) => {
       const qState = messageQueue.getQueue(id);
       if (isNativeCodexId(id)) {
         if (!codexManager.isConfigured()) return sendJson(res, 405, { error: "Codex runtime disabled." });
-        return sendJson(res, 200, { ...(await codexManager.stopTurn(id)), queue: qState });
+        const stopped = await codexManager.stopTurn(id);
+        feedCoordinator.notifyListChanged(id, { extraEvents: ["transcript_dirty"] });
+        return sendJson(res, 200, { ...stopped, queue: qState });
       }
       if (isNativeClaudeId(id)) {
         if (!claudeManager.isConfigured()) return sendJson(res, 405, { error: "Claude Code runtime disabled." });
-        return sendJson(res, 200, { ...(await claudeManager.stopTurn(id)), queue: qState });
+        const stopped = await claudeManager.stopTurn(id);
+        feedCoordinator.notifyListChanged(id, { extraEvents: ["transcript_dirty"] });
+        return sendJson(res, 200, { ...stopped, queue: qState });
       }
       if (id.startsWith("acp:")) {
         const result = await acpManager.cancelSession(id);
+        feedCoordinator.notifyListChanged(id, { extraEvents: ["transcript_dirty"] });
         return sendJson(res, 200, { ...result, queue: qState });
       }
       const result = await runAgentApi([
@@ -4013,6 +4096,8 @@ const server = http.createServer(async (req, res) => {
         id,
         "[MOBILE_STOP] STOP IMMEDIATELY: Cancel your current task, cancel any active goal, and yield back to the user now without taking further actions.",
       ]);
+      quickCache.delete(id);
+      feedCoordinator.notifyListChanged(id, { extraEvents: ["transcript_dirty"] });
       return sendJson(res, 200, { ok: true, conversationId: id, mode: "stop_signal_sent", result, queue: qState });
     }
 
@@ -4322,7 +4407,18 @@ server.listen(config.port, "0.0.0.0", () => {
   console.log(`LAN: http://${config.lanHost}:${config.port} | Tailscale: http://${config.tailscaleHost}:${config.port}`);
   console.log(`LS connected: ${Boolean(lsEnv.lsAddress && lsEnv.csrfToken)}`);
   setTimeout(() => {
-    if (codexManager.isConfigured()) codexManager.listThreads({ limit: 25, archived: false }).catch(() => {});
-    if (claudeManager.isConfigured()) claudeManager.listSessions({ limit: 30, archived: false }).catch(() => {});
+    readChatFeed("desktop:active:25", () => callConversationService("ListConversations", { pageSize: 25, includeArchived: false }, AbortSignal.timeout(30000))).catch(() => {});
+    if (codexManager.isConfigured()) {
+      readChatFeed("codex:active", async () => {
+        const active = await codexManager.listThreads({ limit: 35, archived: false });
+        return { rows: active.rows, nextCursors: { codex: active.nextCursor || "" } };
+      }).catch(() => {});
+    }
+    if (claudeManager.isConfigured()) {
+      readChatFeed("claude:active", async () => {
+        const active = await claudeManager.listSessions({ limit: 45, archived: false });
+        return { rows: active.rows, nextCursors: { claude: active.nextCursor || "" } };
+      }).catch(() => {});
+    }
   }, 150).unref?.();
 });
