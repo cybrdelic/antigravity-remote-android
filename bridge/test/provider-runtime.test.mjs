@@ -311,8 +311,8 @@ test("detectClaudeExternalActivity detects open external tool_use vs finished tu
   assert.ok(active.focus.includes("Bash"));
 
   const stale = detectClaudeExternalActivity([
-    { type: "assistant", timestamp: new Date(now - 45000).toISOString(), message: { role: "assistant", stop_reason: null, content: [{ type: "tool_use", id: "t1", name: "Bash", input: {} }] } },
-  ], now - 40000, now);
+    { type: "assistant", timestamp: new Date(now - 960000).toISOString(), message: { role: "assistant", stop_reason: null, content: [{ type: "tool_use", id: "t1", name: "Bash", input: {} }] } },
+  ], now - 950000, now);
   assert.equal(stale.working, false);
 
   const done = detectClaudeExternalActivity([
@@ -611,4 +611,30 @@ test("antigravityUsage normalizes GetUserStatus + RetrieveUserQuotaSummary (5h a
   assert.ok(Date.parse(res.windows[1].resetAt) > Date.parse("2026-12-10T00:00:00Z"));
   assert.equal(res.windows[2].label, "Antigravity Claude · 5h");
   assert.equal(res.windows[3].label, "Antigravity Claude · Weekly");
+});
+
+test("detectClaudeExternalActivity preserves long-running open tool renders beyond 25s up to 15m", () => {
+  const now = Date.parse("2026-12-08T10:15:00Z");
+  const twoMinAgo = now - 120_000;
+  const openRenderEntries = [
+    { type: "user", timestamp: new Date(twoMinAgo - 1000).toISOString(), message: { role: "user", content: "render scene" } },
+    {
+      type: "assistant",
+      timestamp: new Date(twoMinAgo).toISOString(),
+      message: {
+        role: "assistant",
+        content: [{ type: "tool_use", id: "tu_render_1", name: "Bash", input: { command: "blender -b scene.blend" } }],
+      },
+    },
+  ];
+  const active = detectClaudeExternalActivity(openRenderEntries, twoMinAgo, now);
+  assert.equal(active.working, true);
+  assert.equal(active.openToolCount, 1);
+  assert.match(active.focus, /Bash/);
+
+  const idleNoToolEntries = [
+    { type: "user", timestamp: new Date(twoMinAgo - 1000).toISOString(), message: { role: "user", content: "hi" } },
+  ];
+  const staleThinking = detectClaudeExternalActivity(idleNoToolEntries, twoMinAgo, now);
+  assert.equal(staleThinking.working, false);
 });

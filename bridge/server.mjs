@@ -788,6 +788,22 @@ function formatToolPresentGerund(name, rawArgs) {
   return `Running ${humanizeToolName(name)}`;
 }
 
+function isTaskLogRecentlyActive(convDir, taskId, maxAgeMs = 180_000) {
+  if (!convDir || !taskId) return false;
+  try {
+    const shortId = path.basename(String(taskId).trim());
+    for (const p of [
+      path.join(convDir, ".system_generated", "tasks", `${shortId}.log`),
+      path.join(convDir, ".system_generated", "tasks", shortId),
+    ]) {
+      if (!fs.existsSync(p)) continue;
+      const st = fs.statSync(p);
+      if (st.isFile() && (Date.now() - st.mtimeMs) < maxAgeMs) return true;
+    }
+  } catch {}
+  return false;
+}
+
 function readTaskLogTail(convDir, taskId, maxChars = 2200) {
   if (!convDir || !taskId) return "";
   try {
@@ -1837,8 +1853,9 @@ function parseTranscriptFull(convId, afterStep = -1, runState = "RUN_STATE_IDLE"
             }
           }
         }
-        // Only the tail of an actively running conversation can genuinely be RUNNING; historical turns are closed when idle or once text was emitted
-        const turnClosed = !isRunning || Boolean(contentText) || i < rows.length - 4;
+        const activeBgTask = Boolean(taskId && !taskDoneMap.has(taskId) && isTaskLogRecentlyActive(convDir, taskId));
+        // Only the tail of an actively running conversation (or an active background render/task log) can genuinely be RUNNING
+        const turnClosed = !activeBgTask && (!isRunning || Boolean(contentText) || i < rows.length - 4);
         lastToolDetail = formatToolPresentGerund(tc.name, tc.args);
         const toolItem = classifyToolCall(convId, tc.name, tc.args, resRow, turnClosed);
         if (taskId && (toolItem.status === "RUNNING" || toolItem.status === "DAEMON")) {
@@ -1971,23 +1988,28 @@ function parseTranscriptFull(convId, afterStep = -1, runState = "RUN_STATE_IDLE"
     }
   }
 
-  const realStoppedMidTurn = stoppedMidTurn && !pendingQuestion;
-  const statusMeta = deriveStatusMetadata(runState, {
-    currentFocus: latestFocus,
+  const runningBgTasks = backgroundTasks.filter((t) => !t.isDaemon && t.status === "RUNNING");
+  const effectiveRunState = (runningBgTasks.length > 0 && runState === "RUN_STATE_IDLE")
+    ? "RUN_STATE_RUNNING"
+    : runState;
+  const realStoppedMidTurn = stoppedMidTurn && !pendingQuestion && runningBgTasks.length === 0;
+  const statusMeta = deriveStatusMetadata(effectiveRunState, {
+    currentFocus: latestFocus || (runningBgTasks[0]?.summary ? `Running ${runningBgTasks[0].summary}` : ""),
     lastTool: backgroundTasks.length ? backgroundTasks[backgroundTasks.length - 1].summary : "",
     lastToolDetail,
     stoppedMidTurn: realStoppedMidTurn,
     stopReason,
     hasPendingQuestion: pendingQuestion,
     questionSummary,
-    hasPendingPlan: lastHadPlan && !isRunning,
+    hasPendingPlan: lastHadPlan && !isRunning && runningBgTasks.length === 0,
     hasCompletedTurn,
     lastDurationSec,
   });
 
   const payload = {
     items,
-    latestFocus,
+    latestFocus: statusMeta.derivedState === "running" && !latestFocus && runningBgTasks[0]?.summary
+      ? `Running ${runningBgTasks[0].summary}` : latestFocus,
     activeSteps,
     artifacts,
     media: Array.from(mediaMap.values()),

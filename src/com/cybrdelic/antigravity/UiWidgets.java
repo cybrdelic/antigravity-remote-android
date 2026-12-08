@@ -1,11 +1,17 @@
 package com.cybrdelic.antigravity;
 
+import android.animation.ValueAnimator;
 import android.content.ClipData;
 import android.content.ClipboardManager;
 import android.content.Context;
 import android.graphics.Bitmap;
+import android.graphics.Canvas;
 import android.graphics.Color;
+import android.graphics.LinearGradient;
+import android.graphics.Paint;
+import android.graphics.Shader;
 import android.graphics.Typeface;
+import android.view.animation.LinearInterpolator;
 import android.os.Handler;
 import android.os.Looper;
 import android.text.SpannableStringBuilder;
@@ -208,10 +214,10 @@ final class UiWidgets {
     static View buildContextMeterBar(Context ctx, Theme theme, double pct) {
         double clamped = Math.max(0.0, Math.min(100.0, pct));
         FrameLayout track = new FrameLayout(ctx);
-        track.setBackgroundColor(theme.BORDER_SUBTLE);
+        track.setBackground(Theme.rect(Theme.withAlpha(theme.INK, 18), Color.TRANSPARENT, 0, Theme.dp(ctx, 99)));
         int fillColor = clamped >= 90.0 ? theme.RED : (clamped >= 75.0 ? theme.AMBER : theme.BLUE);
         View fill = new View(ctx);
-        fill.setBackgroundColor(fillColor);
+        fill.setBackground(Theme.rect(fillColor, Color.TRANSPARENT, 0, Theme.dp(ctx, 99)));
         track.post(() -> {
             int w = track.getWidth();
             if (w > 0) {
@@ -221,6 +227,151 @@ final class UiWidgets {
         });
         track.addView(fill, new FrameLayout.LayoutParams(0, ViewGroup.LayoutParams.MATCH_PARENT));
         return track;
+    }
+
+    /** Flush edge-to-edge liquid-glass progress hairline & live working beam for the chat top bar. */
+    static final class HeaderProgressLine extends View {
+        private final Theme theme;
+        private final Paint trackPaint = new Paint(Paint.ANTI_ALIAS_FLAG);
+        private final Paint fillPaint = new Paint(Paint.ANTI_ALIAS_FLAG);
+        private final Paint shimmerPaint = new Paint(Paint.ANTI_ALIAS_FLAG);
+        private double targetPct = 0.0;
+        private double currentPct = 0.0;
+        private boolean working = false;
+        private float shimmerPhase = 0f;
+        private ValueAnimator shimmerAnim;
+        private ValueAnimator pctAnim;
+
+        HeaderProgressLine(Context ctx, Theme theme) {
+            super(ctx);
+            this.theme = theme;
+        }
+
+        void setState(double pct, boolean isWorking) {
+            double clamped = Math.max(0.0, Math.min(100.0, pct));
+            boolean pctChanged = Math.abs(clamped - targetPct) > 0.1;
+            targetPct = clamped;
+            if (pctChanged) {
+                if (pctAnim != null) pctAnim.cancel();
+                final double start = currentPct;
+                pctAnim = ValueAnimator.ofFloat(0f, 1f);
+                pctAnim.setDuration(320L);
+                pctAnim.addUpdateListener(a -> {
+                    float f = (Float) a.getAnimatedValue();
+                    currentPct = start + (targetPct - start) * f;
+                    invalidate();
+                });
+                pctAnim.start();
+            }
+            if (working != isWorking) {
+                working = isWorking;
+                if (working) startShimmer();
+                else stopShimmer();
+                invalidate();
+            } else if (working && (shimmerAnim == null || !shimmerAnim.isRunning()) && isAttachedToWindow()) {
+                startShimmer();
+            }
+        }
+
+        private void startShimmer() {
+            if (shimmerAnim != null) shimmerAnim.cancel();
+            shimmerAnim = ValueAnimator.ofFloat(0f, 1f);
+            shimmerAnim.setDuration(1350L);
+            shimmerAnim.setRepeatCount(ValueAnimator.INFINITE);
+            shimmerAnim.setInterpolator(new LinearInterpolator());
+            shimmerAnim.addUpdateListener(a -> {
+                shimmerPhase = (Float) a.getAnimatedValue();
+                invalidate();
+            });
+            shimmerAnim.start();
+        }
+
+        private void stopShimmer() {
+            if (shimmerAnim != null) {
+                shimmerAnim.cancel();
+                shimmerAnim = null;
+            }
+        }
+
+        @Override
+        protected void onAttachedToWindow() {
+            super.onAttachedToWindow();
+            if (working) startShimmer();
+        }
+
+        @Override
+        protected void onDetachedFromWindow() {
+            stopShimmer();
+            if (pctAnim != null) {
+                pctAnim.cancel();
+                pctAnim = null;
+            }
+            super.onDetachedFromWindow();
+        }
+
+        @Override
+        protected void onDraw(Canvas canvas) {
+            int w = getWidth();
+            int h = getHeight();
+            if (w <= 0 || h <= 0) return;
+
+            trackPaint.setColor(Theme.withAlpha(theme.INK, theme.lightMode ? 16 : 18));
+            canvas.drawRect(0f, 0f, w, h, trackPaint);
+
+            if (currentPct > 0.4) {
+                int baseCol = currentPct >= 90.0 ? theme.RED : (currentPct >= 75.0 ? theme.AMBER : theme.BLUE);
+                float fillW = Math.max(h * 2f, (float) (w * (currentPct / 100.0)));
+                int c0 = Theme.withAlpha(baseCol, theme.lightMode ? 48 : 42);
+                int c1 = Theme.withAlpha(baseCol, theme.lightMode ? 190 : 182);
+                int c2 = Theme.withAlpha(baseCol, 0);
+                float featherStop = fillW > 18f ? Math.max(0.75f, (fillW - 14f) / fillW) : 0.85f;
+                fillPaint.setShader(new LinearGradient(0f, 0f, fillW, 0f,
+                    new int[]{c0, c1, c2},
+                    new float[]{0f, featherStop, 1f}, Shader.TileMode.CLAMP));
+                canvas.drawRect(0f, 0f, fillW, h, fillPaint);
+            }
+
+            if (working) {
+                int beamCol = theme.GREEN;
+                float span = Math.max(w * 0.34f, 120f);
+                float startX = -span + (w + span) * shimmerPhase;
+                float endX = startX + span;
+                shimmerPaint.setShader(new LinearGradient(startX, 0f, endX, 0f,
+                    new int[]{
+                        Theme.withAlpha(beamCol, 0),
+                        Theme.withAlpha(beamCol, theme.lightMode ? 205 : 225),
+                        Theme.withAlpha(theme.INK, theme.lightMode ? 160 : 190),
+                        Theme.withAlpha(beamCol, 0)
+                    },
+                    new float[]{0f, 0.48f, 0.72f, 1f}, Shader.TileMode.CLAMP));
+                canvas.drawRect(Math.max(0f, startX), 0f, Math.min(w, endX), h, shimmerPaint);
+            }
+        }
+    }
+
+    static LinearLayout buildTurnLiveIndicator(Context ctx, Theme theme, String title, String focus) {
+        LinearLayout box = new LinearLayout(ctx);
+        box.setOrientation(LinearLayout.HORIZONTAL);
+        box.setGravity(Gravity.CENTER_VERTICAL);
+        box.setPadding(Theme.dp(ctx, 4), Theme.dp(ctx, 10), Theme.dp(ctx, 4), Theme.dp(ctx, 10));
+
+        View dot = new View(ctx);
+        dot.setBackground(Theme.circle(theme.GREEN, Color.TRANSPARENT, 0));
+        LinearLayout.LayoutParams dLp = new LinearLayout.LayoutParams(Theme.dp(ctx, 6), Theme.dp(ctx, 6));
+        dLp.rightMargin = Theme.dp(ctx, 9);
+        box.addView(dot, dLp);
+
+        String lbl = (title != null && !title.isEmpty()) ? title : "Working";
+        TextView tTv = boldText(ctx, lbl, 13f, theme.INK);
+        box.addView(tTv);
+
+        if (focus != null && !focus.trim().isEmpty()) {
+            TextView fTv = text(ctx, "  \u00b7  " + focus.trim(), 12.5f, theme.MUTED, false);
+            fTv.setSingleLine(true);
+            fTv.setEllipsize(TextUtils.TruncateAt.END);
+            box.addView(fTv, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+        }
+        return box;
     }
 
     static View buildChecklistStrip(Context ctx, Theme theme, List<Models.StepItem> steps,

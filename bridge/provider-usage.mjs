@@ -38,8 +38,10 @@ const CLAUDE_SDK_WINDOW_META = {
 
 function windowOf({id,label,scope,used,remaining,resetAt,windowMinutes}) {
   if (!safeId(id) || (pct(used) === null && pct(remaining) === null)) return null;
-  return {id,label,scope,unit:'percent',usedPercent:pct(used) ?? (100-remaining),
-    remainingPercent:pct(remaining) ?? (100-used),resetAt:iso(resetAt),windowMinutes:mins(windowMinutes)};
+  const u = pct(used);
+  const r = pct(remaining);
+  return {id,label,scope,unit:'percent',usedPercent:u ?? Math.round((100-r)*10)/10,
+    remainingPercent:r ?? Math.round((100-u)*10)/10,resetAt:iso(resetAt),windowMinutes:mins(windowMinutes)};
 }
 
 export function codexUsage(data, now=Date.now()) {

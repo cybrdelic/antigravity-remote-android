@@ -219,6 +219,8 @@ public class MainActivity extends Activity implements SheetsController.Host {
     private FrameLayout chatOverviewBtn;
     private View chatOverviewDot;
     private FrameLayout chatCtxBarHost;
+    private UiWidgets.HeaderProgressLine chatHeaderProgressLine;
+    private View liveWorkingStreamRow;
     private ScrollView chatScroll;
     private LinearLayout chatStreamCol;
     private FrameLayout scrollDownBtn;
@@ -286,8 +288,9 @@ public class MainActivity extends Activity implements SheetsController.Host {
                 if (activeTranscript != null && activeTranscript.conversation != null) {
                     refreshLiveStatusUi(activeTranscript.conversation, activeTranscript);
                 }
-                boolean running = activeTranscript != null && activeTranscript.conversation != null
-                    && activeTranscript.conversation.isRunning();
+                boolean running = wasOpenConvRunning || (activeTranscript != null
+                    && (activeTranscript.isWorking || "running".equals(activeTranscript.derivedState)
+                    || (activeTranscript.conversation != null && activeTranscript.conversation.isRunning())));
                 main.postDelayed(this, running ? 1000L : 4200L);
             } else {
                 fetchConversations(false);
@@ -1879,20 +1882,18 @@ public class MainActivity extends Activity implements SheetsController.Host {
             ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
         chatTopChrome.addView(chatFindBar);
 
-        // Context Meter Hairline Track inset neatly inside floating header
+        // Flush edge-to-edge Liquid Glass Progress Line / Context Hairline (zero gaps)
         chatCtxBarHost = new FrameLayout(this);
         chatCtxBarHost.setClickable(true);
         chatCtxBarHost.setOnClickListener(v -> {
             haptics.tick(v);
             onOpenUsageSheet();
         });
-        LinearLayout.LayoutParams ctxBarLp = new LinearLayout.LayoutParams(
-            ViewGroup.LayoutParams.MATCH_PARENT, Math.max(2, dp(1.5f)));
-        ctxBarLp.leftMargin = dp(16);
-        ctxBarLp.rightMargin = dp(16);
-        ctxBarLp.bottomMargin = dp(4);
-        chatTopChrome.addView(chatCtxBarHost, ctxBarLp);
-        refreshChatContextBar(0.0);
+        chatHeaderProgressLine = new UiWidgets.HeaderProgressLine(this, theme);
+        chatCtxBarHost.addView(chatHeaderProgressLine, matchFrame());
+        chatTopChrome.addView(chatCtxBarHost, new LinearLayout.LayoutParams(
+            ViewGroup.LayoutParams.MATCH_PARENT, Math.max(2, dp(2f))));
+        refreshChatContextBar(0.0, false);
 
         // Layer 3: Refracting Liquid Glass Scroll-to-Bottom Orb
         scrollDownBtn = new FrameLayout(this);
@@ -2208,9 +2209,13 @@ public class MainActivity extends Activity implements SheetsController.Host {
     }
 
     private void refreshChatContextBar(double pct) {
-        if (chatCtxBarHost == null) return;
-        chatCtxBarHost.removeAllViews();
-        chatCtxBarHost.addView(UiWidgets.buildContextMeterBar(this, theme, pct), matchFrame());
+        refreshChatContextBar(pct, false);
+    }
+
+    private void refreshChatContextBar(double pct, boolean working) {
+        if (chatHeaderProgressLine != null) {
+            chatHeaderProgressLine.setState(pct, working);
+        }
     }
 
     private void cycleComposerTarget() {
@@ -2835,7 +2840,7 @@ public class MainActivity extends Activity implements SheetsController.Host {
             } else {
                 chatSubtitleTv.setVisibility(View.GONE);
             }
-            refreshChatContextBar(ctxPct);
+            refreshChatContextBar(ctxPct, running);
         }
         if (chatOverviewDot != null && payload != null) {
             boolean wasDot = chatOverviewDot.getVisibility() == View.VISIBLE;
@@ -3188,13 +3193,32 @@ public class MainActivity extends Activity implements SheetsController.Host {
         renderChecklistStrip(payload);
         renderBottomLiveAndQueue(conv, payload);
 
+        boolean isWorkingNow = "running".equals(payload.derivedState) || payload.isWorking
+            || (conv != null && conv.isRunning());
+        int itemCnt = payload.items.size();
+        String tailSig = "";
+        if (itemCnt > 0) {
+            Models.TimelineItem tail = payload.items.get(itemCnt - 1);
+            int stepCnt = tail.activity != null ? tail.activity.steps.size() : 0;
+            String lastSt = stepCnt > 0 ? tail.activity.steps.get(stepCnt - 1).status : "";
+            int lastOutHash = stepCnt > 0 && tail.activity.steps.get(stepCnt - 1).output != null
+                ? tail.activity.steps.get(stepCnt - 1).output.hashCode() : 0;
+            tailSig = tail.kind + ":" + tail.isLive + ":" + (tail.text != null ? tail.text.length() : 0)
+                + ":" + stepCnt + ":" + lastSt + ":" + lastOutHash;
+        }
         StringBuilder sig = new StringBuilder();
         sig.append(convId).append('|').append(payload.totalSteps).append('|')
+           .append(itemCnt).append('|').append(isWorkingNow).append('|')
            .append(payload.derivedState).append('|')
            .append(payload.statusDetail).append('|')
            .append(payload.latestFocus).append('|')
+           .append(tailSig).append('|')
+           .append(payload.context != null ? payload.context.totalDurationSec : 0).append('|')
+           .append(payload.backgroundTasks.size()).append('|')
+           .append(payload.pendingPermissions.size()).append('|')
            .append(payload.media.size()).append('|')
            .append(payload.artifacts.size()).append('|')
+           .append(payload.subagents.size()).append('|')
            .append(payload.queue != null ? payload.queue.items.size() : 0).append('|')
            .append(showThinking).append('|')
            .append(showTools).append('|')
@@ -3220,8 +3244,15 @@ public class MainActivity extends Activity implements SheetsController.Host {
             lastPermSig = "";
             cachedPermView = null;
             stoppedBannerView = null;
+            liveWorkingStreamRow = null;
             chatStreamCol.removeAllViews();
-            chatStreamCol.addView(UiWidgets.text(this, "Waiting for agent response\u2026", 13.5f, theme.FAINT, false));
+            if (isWorkingNow) {
+                liveWorkingStreamRow = UiWidgets.buildTurnLiveIndicator(this, theme,
+                    "Working", payload.latestFocus);
+                chatStreamCol.addView(liveWorkingStreamRow);
+            } else {
+                chatStreamCol.addView(UiWidgets.text(this, "Waiting for agent response\u2026", 13.5f, theme.FAINT, false));
+            }
             return;
         }
 
@@ -3238,6 +3269,10 @@ public class MainActivity extends Activity implements SheetsController.Host {
         if (stoppedBannerView != null && stoppedBannerView.getParent() == chatStreamCol) {
             chatStreamCol.removeView(stoppedBannerView);
         }
+        if (liveWorkingStreamRow != null && liveWorkingStreamRow.getParent() == chatStreamCol) {
+            chatStreamCol.removeView(liveWorkingStreamRow);
+        }
+        liveWorkingStreamRow = null;
         String cursorToLoad = !olderNextCursor.isEmpty() ? olderNextCursor : payload.nextCursor;
         boolean showOlderBtn = !cursorToLoad.isEmpty() && (payload.hasMoreOlder || !olderNextCursor.isEmpty());
         if (showOlderBtn) {
@@ -3372,6 +3407,19 @@ public class MainActivity extends Activity implements SheetsController.Host {
         } else {
             lastPermSig = "";
             cachedPermView = null;
+        }
+
+        // Inline live progress indicator when working/rendering and no live assistant turn is visible yet
+        if (isWorkingNow) {
+            Models.TimelineItem lastItem = payload.items.get(payload.items.size() - 1);
+            boolean hasLiveCard = "assistant".equals(lastItem.kind) && lastItem.isLive
+                && ((lastItem.text != null && !lastItem.text.trim().isEmpty())
+                || (lastItem.activity != null && !lastItem.activity.steps.isEmpty()));
+            if (!hasLiveCard) {
+                liveWorkingStreamRow = UiWidgets.buildTurnLiveIndicator(this, theme,
+                    "Working", payload.latestFocus);
+                chatStreamCol.addView(liveWorkingStreamRow);
+            }
         }
 
         // Clear Stopped Banner with 1-tap Continue / Retry
@@ -4292,6 +4340,10 @@ public class MainActivity extends Activity implements SheetsController.Host {
             }
             if (liveStatusDot != null && liveStatusBanner != null && liveStatusBanner.getVisibility() == View.VISIBLE) {
                 liveStatusDot.setAlpha(v);
+            }
+            if (liveWorkingStreamRow instanceof ViewGroup && liveWorkingStreamRow.getParent() != null
+                    && ((ViewGroup) liveWorkingStreamRow).getChildCount() > 0) {
+                ((ViewGroup) liveWorkingStreamRow).getChildAt(0).setAlpha(v);
             }
         });
         pulseAnim.start();

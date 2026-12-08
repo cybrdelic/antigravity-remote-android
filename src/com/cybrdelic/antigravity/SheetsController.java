@@ -587,6 +587,13 @@ final class SheetsController {
         }
     }
 
+    private static String formatResetCountdown(Instant now, Instant reset) {
+        long mins = Math.max(1L, Duration.between(now, reset).toMinutes());
+        if (mins >= 1440) return (mins / 1440) + "d " + ((mins % 1440) / 60) + "h";
+        if (mins >= 60) return (mins / 60) + "h " + (mins % 60) + "m";
+        return mins + "m";
+    }
+
     private Models.ProviderUsageEntry findProviderUsage(Models.UsageSummary usage, String accountId) {
         if (usage == null || usage.byProvider == null) return null;
         String match = "claude-code".equals(accountId) ? "claude" : accountId;
@@ -701,11 +708,8 @@ final class SheetsController {
                     row.addView(bar, bLp);
 
                     if (w.reset != null && w.reset.isAfter(now)) {
-                        long mins = Math.max(1L, Duration.between(now, w.reset).toMinutes());
-                        String resetStr = mins >= 1440
-                            ? ((mins / 1440) + "d " + ((mins % 1440) / 60) + "h")
-                            : (mins >= 60 ? ((mins / 60) + "h " + (mins % 60) + "m") : (mins + "m"));
-                        TextView rTv = UiWidgets.text(ctx, "Resets in " + resetStr, 10.5f, th.FAINT, false);
+                        TextView rTv = UiWidgets.text(ctx, "Resets in " + formatResetCountdown(now, w.reset),
+                            10.5f, th.FAINT, false);
                         rTv.setPadding(0, Theme.dp(ctx, 3), 0, 0);
                         row.addView(rTv);
                     }

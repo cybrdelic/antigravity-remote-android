@@ -336,7 +336,8 @@ export class ClaudeManager {
       : false;
     const ext = !live?.query ? this.externalStateByRawId.get(rawId) : null;
     const diskMs = Number(info.lastModified || 0);
-    const extFresh = Boolean(ext?.working && !live?.stoppedMidTurn && (Date.now() - Math.max(ext.checkedAt || 0, diskMs)) < 25_000);
+    const extWindowMs = ext?.openToolCount > 0 ? 900_000 : 25_000;
+    const extFresh = Boolean(ext?.working && !live?.stoppedMidTurn && (Date.now() - Math.max(ext.checkedAt || 0, diskMs)) < extWindowMs);
     const isRunning = live?.query ? Boolean(live.running) : (Boolean(live?.running) || extFresh);
     const activeSinceMs = isRunning
       ? Number((live?.activeStartedMs || 0) || (extFresh ? ext.startedMs : 0) || diskMs || 0)
@@ -449,6 +450,8 @@ export class ClaudeManager {
       offset: Math.max(0, Number(offset) || 0),
     });
     const rows = [];
+    const recentToCheck = [];
+    const now = Date.now();
     for (const info of Array.isArray(list) ? list : []) {
       if (!info?.sessionId) continue;
       this.registerSessionMeta(info);
@@ -456,9 +459,27 @@ export class ClaudeManager {
       const ann = this.annotations?.get(convId) || {};
       const isArch = ann.archived !== undefined ? Boolean(ann.archived) : Boolean(info.archived);
       if (Boolean(archived) !== isArch) continue;
-      rows.push(this.serializeConversation(info, isArch));
+      const live = this.liveByRawId.get(info.sessionId);
+      const mtime = Number(info.lastModified || 0);
+      if (!live?.query && !live?.stoppedMidTurn && mtime && (now - mtime) < 900_000) {
+        recentToCheck.push(info);
+      }
+      rows.push({ info, isArch });
     }
-    return { rows, nextCursor: "" };
+    if (recentToCheck.length) {
+      await Promise.allSettled(recentToCheck.slice(0, 6).map(async (info) => {
+        try {
+          const msgs = await sdk.getSessionMessages(info.sessionId, { includeSystemMessages: false });
+          const ext = detectClaudeExternalActivity(Array.isArray(msgs) ? msgs.slice(-32) : [], info.lastModified, now);
+          if (ext.working) {
+            this.externalStateByRawId.set(info.sessionId, { ...ext, checkedAt: now });
+          } else {
+            this.externalStateByRawId.delete(info.sessionId);
+          }
+        } catch {}
+      }));
+    }
+    return { rows: rows.map((r) => this.serializeConversation(r.info, r.isArch)), nextCursor: "" };
   }
 
   async getTranscriptPayload(convId, { limit = 80, cursor = "" } = {}) {

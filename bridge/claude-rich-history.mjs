@@ -335,7 +335,7 @@ function mapClaudeToolUse(block, ctx) {
 
 export function detectClaudeExternalActivity(entries, lastModifiedMs = 0, nowMs = Date.now()) {
   const mtime = Number(lastModifiedMs || 0);
-  if (!mtime || nowMs - mtime > 25_000) {
+  if (!mtime || nowMs - mtime > 900_000) {
     return { working: false, focus: "", startedMs: 0, openToolCount: 0 };
   }
   const openTools = new Map();
@@ -372,6 +372,9 @@ export function detectClaudeExternalActivity(entries, lastModifiedMs = 0, nowMs 
       startedMs: latest?.startedMs || mtime,
       openToolCount: openTools.size,
     };
+  }
+  if (nowMs - mtime > 25_000) {
+    return { working: false, focus: "", startedMs: 0, openToolCount: 0 };
   }
   if (lastMainEntry?.type === "user") {
     const startedMs = lastMainEntry.timestamp ? (Date.parse(lastMainEntry.timestamp) || mtime) : mtime;
