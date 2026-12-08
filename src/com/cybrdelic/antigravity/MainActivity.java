@@ -653,10 +653,26 @@ public class MainActivity extends Activity implements SheetsController.Host {
         Window w = getWindow();
         if (w == null) return;
         w.setBackgroundDrawable(new ColorDrawable(theme.BG));
+        applySystemBarsCompat(w);
+    }
+
+    @SuppressWarnings("deprecation")
+    private void extractLegacyWindowInsets(WindowInsets insets) {
+        insetLeft = insets.getSystemWindowInsetLeft();
+        insetTop = insets.getSystemWindowInsetTop();
+        insetRight = insets.getSystemWindowInsetRight();
+        insetBottom = insets.getSystemWindowInsetBottom();
+        imeBottom = 0;
+    }
+
+    @SuppressWarnings("deprecation")
+    private void applySystemBarsCompat(Window w) {
         if (Build.VERSION.SDK_INT >= 30) {
-            w.setDecorFitsSystemWindows(false);
-            w.setStatusBarColor(Color.TRANSPARENT);
-            w.setNavigationBarColor(Color.TRANSPARENT);
+            if (Build.VERSION.SDK_INT < 35) {
+                w.setDecorFitsSystemWindows(false);
+                w.setStatusBarColor(Color.TRANSPARENT);
+                w.setNavigationBarColor(Color.TRANSPARENT);
+            }
             WindowInsetsController ic = w.getInsetsController();
             if (ic != null) {
                 int flags = WindowInsetsController.APPEARANCE_LIGHT_STATUS_BARS
@@ -763,11 +779,7 @@ public class MainActivity extends Activity implements SheetsController.Host {
                 insetBottom = bars.bottom;
                 imeBottom = ime.bottom;
             } else {
-                insetLeft = insets.getSystemWindowInsetLeft();
-                insetTop = insets.getSystemWindowInsetTop();
-                insetRight = insets.getSystemWindowInsetRight();
-                insetBottom = insets.getSystemWindowInsetBottom();
-                imeBottom = 0;
+                extractLegacyWindowInsets(insets);
             }
             imeVisible = imeBottom > dp(80);
             applyInsets();
@@ -4271,22 +4283,6 @@ public class MainActivity extends Activity implements SheetsController.Host {
         return box;
     }
 
-    private void cycleProjectSelection() {
-        List<String> projs = new ArrayList<>();
-        projs.add("outside-of-project");
-        for (Models.ConversationItem c : conversations) {
-            if (c.projectId != null && !c.projectId.isEmpty() && !projs.contains(c.projectId)) {
-                projs.add(c.projectId);
-            }
-        }
-        int cur = projs.indexOf(selectedProject);
-        selectedProject = projs.get((cur + 1) % projs.size());
-        if (projectBarLabel != null) {
-            Spring.flipSwap(projectBarLabel, () -> projectBarLabel.setText(selectedProject));
-        }
-        toast("Project: " + selectedProject);
-    }
-
     private void launchVoiceDictation() {
         try {
             Intent intent = new Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH);
@@ -5474,6 +5470,7 @@ public class MainActivity extends Activity implements SheetsController.Host {
         pulseAnim.start();
     }
 
+    @SuppressWarnings("deprecation")
     @Override
     public void onBackPressed() {
         if (mediaViewer != null && mediaViewer.isVisible()) {

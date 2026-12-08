@@ -21,7 +21,7 @@ import java.io.OutputStream;
 import java.net.ConnectException;
 import java.net.HttpURLConnection;
 import java.net.NoRouteToHostException;
-import java.net.URL;
+import java.net.URI;
 import java.net.URLEncoder;
 import java.net.UnknownHostException;
 import java.nio.charset.StandardCharsets;
@@ -675,7 +675,7 @@ final class ApiClient {
             HttpURLConnection conn = null;
             boolean streamStarted = false;
             try {
-                conn = (HttpURLConnection) new URL(route.base + path).openConnection();
+                conn = (HttpURLConnection) URI.create(route.base + path).toURL().openConnection();
                 conn.setInstanceFollowRedirects(false);
                 conn.setRequestMethod("POST");
                 conn.setConnectTimeout(route.connectMs);
@@ -1070,7 +1070,7 @@ final class ApiClient {
                     if (attempt == null) continue;
                     HttpURLConnection tryConn = null;
                     try {
-                        tryConn = (HttpURLConnection) new URL(route.base + rel).openConnection();
+                        tryConn = (HttpURLConnection) URI.create(route.base + rel).toURL().openConnection();
                         tryConn.setInstanceFollowRedirects(false);
                         sub.setConn(tryConn);
                         tryConn.setRequestMethod("GET");
@@ -1295,7 +1295,7 @@ final class ApiClient {
                                    OutputStream out, long maxBytes) throws Exception {
         HttpURLConnection conn = null;
         try {
-            conn = (HttpURLConnection) new URL(fullUrl).openConnection();
+            conn = (HttpURLConnection) URI.create(fullUrl).toURL().openConnection();
             conn.setInstanceFollowRedirects(true);
             conn.setRequestMethod("GET");
             conn.setConnectTimeout(connectTimeoutMs);
@@ -1508,7 +1508,7 @@ final class ApiClient {
         boolean mutating = isMutatingMethod(method);
         boolean requestSent = false;
         try {
-            conn = (HttpURLConnection) new URL(fullUrl).openConnection();
+            conn = (HttpURLConnection) URI.create(fullUrl).toURL().openConnection();
             conn.setInstanceFollowRedirects(false);
             conn.setRequestMethod(method);
             conn.setConnectTimeout(connectTimeoutMs);
@@ -1563,7 +1563,7 @@ final class ApiClient {
     private byte[] rawBytes(String fullUrl, boolean sendAuth, int connectTimeoutMs, int readTimeoutMs) throws Exception {
         HttpURLConnection conn = null;
         try {
-            conn = (HttpURLConnection) new URL(fullUrl).openConnection();
+            conn = (HttpURLConnection) URI.create(fullUrl).toURL().openConnection();
             conn.setInstanceFollowRedirects(true);
             conn.setRequestMethod("GET");
             conn.setConnectTimeout(connectTimeoutMs);

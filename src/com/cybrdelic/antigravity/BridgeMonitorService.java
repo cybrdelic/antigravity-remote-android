@@ -45,11 +45,7 @@ public final class BridgeMonitorService extends Service {
         Intent i = new Intent(ctx, BridgeMonitorService.class);
         try {
             if (enabled) {
-                if (Build.VERSION.SDK_INT >= 26) {
-                    ctx.startForegroundService(i);
-                } else {
-                    ctx.startService(i);
-                }
+                ctx.startForegroundService(i);
             } else {
                 ctx.stopService(i);
             }
@@ -107,7 +103,6 @@ public final class BridgeMonitorService extends Service {
     }
 
     private void ensureChannels() {
-        if (Build.VERSION.SDK_INT < 26) return;
         NotificationManager nm = (NotificationManager) getSystemService(NOTIFICATION_SERVICE);
         if (nm == null) return;
         NotificationChannel svc = new NotificationChannel(
@@ -135,9 +130,7 @@ public final class BridgeMonitorService extends Service {
         if (stopped) return;
         NotificationManager nm = (NotificationManager) getSystemService(NOTIFICATION_SERVICE);
         if (nm == null) return;
-        Notification.Builder b = (Build.VERSION.SDK_INT >= 26)
-            ? new Notification.Builder(this, CHANNEL_ALERTS)
-            : new Notification.Builder(this);
+        Notification.Builder b = new Notification.Builder(this, CHANNEL_ALERTS);
         b.setContentTitle(title)
             .setContentText(body)
             .setStyle(new Notification.BigTextStyle().bigText(body))

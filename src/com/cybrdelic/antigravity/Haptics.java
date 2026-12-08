@@ -22,7 +22,7 @@ final class Haptics {
             VibratorManager vm = (VibratorManager) ctx.getSystemService(Context.VIBRATOR_MANAGER_SERVICE);
             if (vm != null) v = vm.getDefaultVibrator();
         } else {
-            v = (Vibrator) ctx.getSystemService(Context.VIBRATOR_SERVICE);
+            v = resolveLegacyVibrator(ctx);
         }
         vibrator = (v != null && v.hasVibrator()) ? v : null;
         boolean prims = false;
@@ -125,9 +125,14 @@ final class Haptics {
         } catch (Exception ignored) {}
     }
 
+    @SuppressWarnings("deprecation")
+    private static Vibrator resolveLegacyVibrator(Context ctx) {
+        return (Vibrator) ctx.getSystemService(Context.VIBRATOR_SERVICE);
+    }
+
     private void fallback(View v, int code) {
         if (v != null) {
-            v.performHapticFeedback(code, HapticFeedbackConstants.FLAG_IGNORE_GLOBAL_SETTING);
+            v.performHapticFeedback(code, HapticFeedbackConstants.FLAG_IGNORE_VIEW_SETTING);
         }
     }
 }

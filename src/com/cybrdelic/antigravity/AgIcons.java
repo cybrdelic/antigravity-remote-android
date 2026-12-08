@@ -39,6 +39,7 @@ final class AgIcons extends Drawable {
     @Override public int getIntrinsicHeight() { return intrinsic; }
     @Override public void setAlpha(int a) { p.setAlpha(a); fillP.setAlpha(a); }
     @Override public void setColorFilter(ColorFilter cf) { p.setColorFilter(cf); fillP.setColorFilter(cf); }
+    @SuppressWarnings("deprecation")
     @Override public int getOpacity() { return PixelFormat.TRANSLUCENT; }
 
     @Override

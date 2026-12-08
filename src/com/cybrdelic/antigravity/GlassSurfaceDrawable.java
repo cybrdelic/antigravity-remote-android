@@ -284,6 +284,7 @@ final class GlassSurfaceDrawable extends Drawable {
 
             @Override public void setAlpha(int alpha) { p.setAlpha(alpha); }
             @Override public void setColorFilter(ColorFilter cf) { p.setColorFilter(cf); }
+            @SuppressWarnings("deprecation")
             @Override public int getOpacity() { return PixelFormat.TRANSLUCENT; }
         };
     }
@@ -441,5 +442,6 @@ final class GlassSurfaceDrawable extends Drawable {
         sheenPaint.setColorFilter(cf);
         rimPaint.setColorFilter(cf);
     }
+    @SuppressWarnings("deprecation")
     @Override public int getOpacity() { return PixelFormat.TRANSLUCENT; }
 }

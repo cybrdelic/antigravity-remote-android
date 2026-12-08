@@ -7,11 +7,12 @@ import android.content.ContentValues;
 import android.content.Context;
 import android.content.Intent;
 import android.graphics.Bitmap;
+import android.graphics.BlendMode;
+import android.graphics.BlendModeColorFilter;
 import android.graphics.Canvas;
 import android.graphics.Color;
 import android.graphics.Matrix;
 import android.graphics.Paint;
-import android.graphics.PorterDuff;
 import android.graphics.RectF;
 import android.graphics.SurfaceTexture;
 import android.graphics.Typeface;
@@ -25,6 +26,7 @@ import android.os.Handler;
 import android.os.ParcelFileDescriptor;
 import android.provider.MediaStore;
 import android.text.TextUtils;
+import android.util.TypedValue;
 import android.view.GestureDetector;
 import android.view.Gravity;
 import android.view.MotionEvent;
@@ -621,10 +623,10 @@ final class MediaViewer {
         seekBar = new SeekBar(ctx);
         seekBar.setMax(1000);
         if (seekBar.getProgressDrawable() != null) {
-            seekBar.getProgressDrawable().setColorFilter(0xFF3B82F6, PorterDuff.Mode.SRC_IN);
+            seekBar.getProgressDrawable().setColorFilter(new BlendModeColorFilter(0xFF3B82F6, BlendMode.SRC_IN));
         }
         if (seekBar.getThumb() != null) {
-            seekBar.getThumb().setColorFilter(0xFF60A5FA, PorterDuff.Mode.SRC_IN);
+            seekBar.getThumb().setColorFilter(new BlendModeColorFilter(0xFF60A5FA, BlendMode.SRC_IN));
         }
         seekBar.setOnSeekBarChangeListener(new SeekBar.OnSeekBarChangeListener() {
             @Override
@@ -1425,12 +1427,21 @@ final class MediaViewer {
         mediaPlaying = false;
         mediaCompleted = false;
         if (mediaPlayer != null) {
-            MediaPlayer old = mediaPlayer;
+            releasePlayer(mediaPlayer);
             mediaPlayer = null;
-            try { old.setSurface(null); } catch (Exception ignored) {}
-            try { old.reset(); } catch (Exception ignored) {}
-            try { old.release(); } catch (Exception ignored) {}
         }
+    }
+
+    private static void releasePlayer(MediaPlayer player) {
+        if (player == null) return;
+        try { player.setSurface(null); } catch (Exception ignored) {}
+        try { player.reset(); } catch (Exception ignored) {}
+        try { player.release(); } catch (Exception ignored) {}
+    }
+
+    private static void closeQuietly(AutoCloseable c) {
+        if (c == null) return;
+        try { c.close(); } catch (Exception ignored) {}
     }
 
     private void releaseVideoSurface() {
@@ -1503,14 +1514,10 @@ final class MediaViewer {
     }
 
     private synchronized void closePdf() {
-        if (pdfRenderer != null) {
-            try { pdfRenderer.close(); } catch (Exception ignored) {}
-            pdfRenderer = null;
-        }
-        if (pdfFd != null) {
-            try { pdfFd.close(); } catch (Exception ignored) {}
-            pdfFd = null;
-        }
+        closeQuietly(pdfRenderer);
+        pdfRenderer = null;
+        closeQuietly(pdfFd);
+        pdfFd = null;
         if (activePdfBitmap != null) {
             if (!activePdfBitmap.isRecycled()) activePdfBitmap.recycle();
             activePdfBitmap = null;
@@ -1670,7 +1677,8 @@ final class MediaViewer {
             splitKnobPaint.setStyle(Paint.Style.FILL);
             labelBgPaint.setColor(0xB00A0B0E);
             labelTextPaint.setColor(0xFFF4F4F5);
-            labelTextPaint.setTextSize(ctx.getResources().getDisplayMetrics().scaledDensity * 10.5f);
+            labelTextPaint.setTextSize(TypedValue.applyDimension(
+                TypedValue.COMPLEX_UNIT_SP, 10.5f, ctx.getResources().getDisplayMetrics()));
             labelTextPaint.setTypeface(Typeface.DEFAULT_BOLD);
             scaleDetector = new ScaleGestureDetector(ctx, new ScaleGestureDetector.SimpleOnScaleGestureListener() {
                 @Override
