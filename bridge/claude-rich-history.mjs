@@ -1,5 +1,6 @@
 import { randomBytes } from "node:crypto";
 import path from "node:path";
+import { buildEditDiffSnippet, clip, stringifyCompact } from "./shared-utils.mjs";
 
 export const IMAGE_MAX_BYTES = 2 * 1024 * 1024;
 const PAGE_MAX_BYTES = 5 * 1024 * 1024;
@@ -11,21 +12,6 @@ const WRAPPER_BLOCK_RE = /<(?:system-reminder|local-command(?:-caveat|-stdout)?|
 const LOOSE_WRAPPER_TAG_RE = /<(?:system-reminder|local-command(?:-caveat|-stdout)?|command-(?:name|message|args)|user-prompt-submit-hook|available-deferred-tools)\b/i;
 
 const plain = (s, n = 4096) => (typeof s === "string" ? s.slice(0, n) : "");
-
-function clip(s, maxLen = 180) {
-  const str = typeof s === "string" ? s : String(s ?? "");
-  return str.length > maxLen ? `${str.slice(0, maxLen)}…` : str;
-}
-
-function stringifyCompact(value, maxLen = 1400) {
-  if (value === undefined || value === null) return "";
-  if (typeof value === "string") return clip(value, maxLen);
-  try {
-    return clip(JSON.stringify(value, null, 2), maxLen);
-  } catch {
-    return clip(String(value), maxLen);
-  }
-}
 
 export function safeMarkdown(source, n = 16384) {
   if (typeof source !== "string") return "";
@@ -120,19 +106,18 @@ export class ClaudeImagePool {
 }
 
 function buildEditDiff(oldStr, newStr) {
-  const oldLines = typeof oldStr === "string" ? oldStr.split(/\r?\n/) : [];
-  const newLines = typeof newStr === "string" ? newStr.split(/\r?\n/) : [];
+  const { oldLines, newLines, snippet } = buildEditDiffSnippet(oldStr, newStr, {
+    maxOldLines: 18,
+    maxNewLines: 22,
+    spaced: false,
+    ellipsisStyle: "dots",
+  });
   const added = newLines.filter((l, i) => oldLines[i] !== l).length || (newLines.length > oldLines.length ? newLines.length - oldLines.length : 0);
   const removed = oldLines.filter((l, i) => newLines[i] !== l).length || (oldLines.length > newLines.length ? oldLines.length - newLines.length : 0);
-  const diffLines = [];
-  for (const l of oldLines.slice(0, 18)) diffLines.push(`-${l}`);
-  if (oldLines.length > 18) diffLines.push(`... (${oldLines.length - 18} more removed lines)`);
-  for (const l of newLines.slice(0, 22)) diffLines.push(`+${l}`);
-  if (newLines.length > 22) diffLines.push(`... (${newLines.length - 22} more added lines)`);
   return {
     addedLines: Math.max(added, newLines.length && !oldLines.length ? newLines.length : 0),
     removedLines: Math.max(removed, oldLines.length && !newLines.length ? oldLines.length : 0),
-    diffSnippet: clip(diffLines.join("\n"), 2500),
+    diffSnippet: clip(snippet, 2500),
   };
 }
 

@@ -2,6 +2,7 @@ import { spawn, execFile } from "node:child_process";
 import fs from "node:fs";
 import path from "node:path";
 import os from "node:os";
+import { stringifyCompact as sharedStringifyCompact } from "./shared-utils.mjs";
 
 const HOME = os.homedir();
 
@@ -48,16 +49,7 @@ function formatAcpStepLabel(kind, status, title) {
   return title ? String(title).slice(0, 32) : "Step";
 }
 
-function stringifyCompact(obj, maxLen = 3500) {
-  if (obj === undefined || obj === null) return "";
-  if (typeof obj === "string") return obj.length > maxLen ? obj.slice(0, maxLen) + "\n…(truncated)" : obj;
-  try {
-    const s = JSON.stringify(obj, null, 2);
-    return s.length > maxLen ? s.slice(0, maxLen) + "\n…(truncated)" : s;
-  } catch {
-    return String(obj).slice(0, maxLen);
-  }
-}
+const stringifyCompact = (obj, maxLen = 3500) => sharedStringifyCompact(obj, maxLen, "\n…(truncated)");
 
 export class AcpManager {
   constructor() {

@@ -1,10 +1,10 @@
 import { spawn } from "node:child_process";
-import { createHash } from "node:crypto";
 import fs from "node:fs";
 import fsp from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { codexUsage } from "./provider-usage.mjs";
+import { cleanTitle as stripTitle, clip, inferContextLimit, sha32, stringifyCompact, toIsoFromMs, toIsoFromSeconds } from "./shared-utils.mjs";
 
 const CLIENT_INFO = {
   name: "cybrremote",
@@ -13,10 +13,6 @@ const CLIENT_INFO = {
 };
 
 const MAX_LINE_BUFFER_BYTES = 32 * 1024 * 1024;
-
-function sha32(value) {
-  return createHash("sha256").update(String(value || "")).digest("hex").slice(0, 32);
-}
 
 export function isValidCodexModelId(model) {
   const m = String(model || "").trim();
@@ -51,50 +47,8 @@ export function codexConvId(rawThreadId) {
   return `provider:native:codex:${sha32(rawThreadId)}`;
 }
 
-function clip(text, maxLen = 180) {
-  const s = typeof text === "string" ? text : String(text ?? "");
-  return s.length > maxLen ? `${s.slice(0, maxLen)}…` : s;
-}
-
-function stringifyCompact(value, maxLen = 1400) {
-  if (value === undefined || value === null) return "";
-  if (typeof value === "string") return clip(value, maxLen);
-  try {
-    return clip(JSON.stringify(value, null, 2), maxLen);
-  } catch {
-    return clip(String(value), maxLen);
-  }
-}
-
-function toIsoFromSeconds(sec) {
-  if (typeof sec !== "number" || !Number.isFinite(sec) || sec <= 0) return "";
-  return new Date(sec * 1000).toISOString();
-}
-
-function toIsoFromMs(ms) {
-  if (typeof ms !== "number" || !Number.isFinite(ms) || ms <= 0) return "";
-  return new Date(ms).toISOString();
-}
-
-function cleanTitle(raw, fallback = "Codex session") {
-  let s = typeof raw === "string" ? raw : "";
-  s = s.replace(/<environment_context>[\s\S]*?<\/environment_context>/gi, " ")
-    .replace(/<user_instructions>[\s\S]*?<\/user_instructions>/gi, " ")
-    .replace(/[\x00-\x1f\x7f]+/g, " ")
-    .replace(/\s+/g, " ")
-    .trim();
-  if (!s) return fallback;
-  return s.length > 88 ? `${s.slice(0, 88)}…` : s;
-}
-
-function inferCodexContextLimit(model) {
-  const m = String(model || "").toLowerCase();
-  if (m.includes("5.3") || m.includes("5.4")) return 272000;
-  if (m.includes("5.2") || m.includes("5.1")) return 258400;
-  if (m.includes("codex") || m.includes("gpt-5")) return 258400;
-  if (m.includes("o3") || m.includes("o4")) return 200000;
-  return 258400;
-}
+const cleanTitle = (raw, fallback = "Codex session") => stripTitle(raw, fallback, { maxLen: 88, stripXml: true });
+const inferCodexContextLimit = (model) => inferContextLimit(model, 258400);
 
 function countDiffLines(diff) {
   let added = 0;

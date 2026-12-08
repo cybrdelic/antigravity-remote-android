@@ -1,12 +1,14 @@
 // CLAUDE_RICH_V1
 import { ClaudeImagePool, claudeRichItems, safeMarkdown } from "./claude-rich-history.mjs";
-import { createHash, randomBytes } from "node:crypto";
+import { randomBytes } from "node:crypto";
 import { spawn } from "node:child_process";
 import path from "node:path";
+import { runOneShotJsonRpc } from "./codex-rpc.mjs";
+import { sha32 } from "./shared-utils.mjs";
 
 const names={codex:"Codex",claude:"Claude Code"};
 const clip=(s,n)=>typeof s==="string"?s.slice(0,n):"";
-const hash=s=>createHash("sha256").update(s).digest("hex").slice(0,32);
+const hash=sha32;
 const instant=(n,mult)=>Number.isFinite(n)&&Math.abs(n*mult)<=864e13?new Date(n*mult).toISOString():"";
 const own=(o,k)=>Object.hasOwn(o,k);
 const idOK=s=>typeof s==="string"&&/^[a-zA-Z0-9_-]{1,120}$/.test(s);
@@ -20,47 +22,39 @@ export function codexStdio(executable,{timeout=6500,spawnProcess=spawn}={}) {
     throw Error("Configure an absolute path to the Codex executable (not a .cmd wrapper).");
   return (method,params)=>new Promise((resolve,reject)=>{
     if (!codexReadOnly.has(method)) return reject(Error("Unsupported read-only method"));
-    const child=spawnProcess(executable,["app-server","--listen","stdio://"],{shell:false,windowsHide:true,stdio:["pipe","pipe","ignore"]});
-    let buffered=Buffer.alloc(0), total=0, stage=0, closed=false, timeoutTimer;
-    const done=(err,result)=>{
-      if(closed) return;
-      closed=true;
-      clearTimeout(timeoutTimer);
-      child.stdin.destroy();
-      child.kill();
+    let stage=0, settled=false;
+    const finish=(err,result,stop)=>{
+      if(settled) return;
+      settled=true;
+      stop?.();
       err?reject(err):resolve(result);
     };
-    const send=o=>child.stdin.write(JSON.stringify(o)+"\n");
-    child.stdin.on("error",()=>done(Error("Codex unavailable")));
-    child.on("error",()=>done(Error("Codex unavailable")));
-    child.on("close",()=>done(Error("Codex ended early")));
-    timeoutTimer=setTimeout(()=>done(Error("Codex timeout")),timeout);
-    child.stdout.on("data",part=>{
-      if(closed) return;
-      total+=part.length;
-      if(total>2*1024*1024) return done(Error("Codex response exceeds 2 MiB"));
-      buffered=Buffer.concat([buffered,part]);
-      let idx;
-      while((idx=buffered.indexOf(10))!==-1&&!closed){
-        const line=buffered.subarray(0,idx);
-        buffered=buffered.subarray(idx+1);
-        if (!line.length) continue;
+    const rpc=runOneShotJsonRpc({
+      executable,
+      args:["app-server","--listen","stdio://"],
+      spawnProcess,
+      timeoutMs:timeout,
+      maxBytes:2*1024*1024,
+      onStart:(send)=>send({id:1,method:"initialize",params:{clientInfo:{name:"cybrremote_history",title:"CYBR Remote history",version:"1.0.0"},capabilities:{experimentalApi:true}}}),
+      onTimeout:()=>finish(Error("Codex timeout"),null,rpc.stop),
+      onProcessError:(e)=>finish(Error(e?.code==="OVERSIZE"?"Codex response exceeds 2 MiB":"Codex unavailable"),null,rpc.stop),
+      onClose:()=>finish(Error("Codex ended early"),null,rpc.stop),
+      onLine:(line)=>{
         let row;
-        try { row=JSON.parse(line); } catch { return done(Error("Invalid Codex protocol")); }
-        if(row?.method&&row.id!=null) return done(Error("Unexpected Codex request"));
+        try { row=JSON.parse(line); } catch { return finish(Error("Invalid Codex protocol"),null,rpc.stop); }
+        if(row?.method&&row.id!=null) return finish(Error("Unexpected Codex request"),null,rpc.stop);
         if (row?.id===1&&stage===0) {
-          if(row.error||!row.result) return done(Error("Codex initialize failed"));
+          if(row.error||!row.result) return finish(Error("Codex initialize failed"),null,rpc.stop);
           stage=1;
-          send({method:"initialized",params:{}});
-          send({id:2,method,params});
+          rpc.send({method:"initialized",params:{}});
+          rpc.send({id:2,method,params});
         } else if(row?.id===2&&stage===1) {
-          if(row.error) return done(Object.assign(Error("Codex history request failed"),{providerCode:row.error.code}));
-          if(!row.result) return done(Error("Invalid Codex response"));
-          return done(null,row.result);
+          if(row.error) return finish(Object.assign(Error("Codex history request failed"),{providerCode:row.error.code}),null,rpc.stop);
+          if(!row.result) return finish(Error("Invalid Codex response"),null,rpc.stop);
+          return finish(null,row.result,rpc.stop);
         }
-      }
+      },
     });
-    send({id:1,method:"initialize",params:{clientInfo:{name:"cybrremote_history",title:"CYBR Remote history",version:"1.0.0"},capabilities:{experimentalApi:true}}});
   });
 }
 

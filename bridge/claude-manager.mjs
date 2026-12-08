@@ -1,4 +1,4 @@
-import { createHash, randomUUID } from "node:crypto";
+import { randomUUID } from "node:crypto";
 import fs from "node:fs";
 import fsp from "node:fs/promises";
 import os from "node:os";
@@ -6,23 +6,10 @@ import path from "node:path";
 import { ClaudeImagePool, claudeRichItems, detectClaudeExternalActivity, safeMarkdown } from "./claude-rich-history.mjs";
 import { readLocalClaudeModelCatalogue } from "./provider-models.mjs";
 import { claudeUsage, writeUsageCapture } from "./provider-usage.mjs";
-
-function sha32(value) {
-  return createHash("sha256").update(String(value || "")).digest("hex").slice(0, 32);
-}
+import { clip, sha32, toIsoFromMs } from "./shared-utils.mjs";
 
 export function claudeConvId(rawSessionId) {
   return `provider:native:claude:${sha32(rawSessionId)}`;
-}
-
-function clip(s, maxLen = 180) {
-  const str = typeof s === "string" ? s : String(s ?? "");
-  return str.length > maxLen ? `${str.slice(0, maxLen)}…` : str;
-}
-
-function toIsoFromMs(ms) {
-  if (typeof ms !== "number" || !Number.isFinite(ms) || ms <= 0) return "";
-  return new Date(ms).toISOString();
 }
 
 function inferClaudeContextLimit(model) {

@@ -1,10 +1,8 @@
 import fs from "node:fs";
 import path from "node:path";
+import { cleanTitle } from "./shared-utils.mjs";
 
-export function cleanTitle(raw, fallback = "") {
-  const s = String(raw || "").replace(/\s+/g, " ").trim();
-  return s || fallback;
-}
+export { cleanTitle };
 
 export function clip(raw, maxLen = 200) {
   const s = String(raw || "");

@@ -1,5 +1,6 @@
 import { spawn } from 'node:child_process';
 import { createHash } from 'node:crypto';
+import { runOneShotJsonRpc } from './codex-rpc.mjs';
 
 const META = {
   codex: ['codex-app-server', 'needs-managed-session'],
@@ -87,38 +88,34 @@ export function claudeModels(rows) {
 export function readCodexModels({ spawnProcess = spawn, exe = process.env.CYBR_CODEX_EXE ||
   (process.platform==='win32'?'codex.exe':'codex'), timeoutMs = 2400 } = {}) {
   return new Promise(resolve=>{
-    const rows=[], cursors=new Set(); let child, finished=false, state=0, buffer='', received=0;
-    const timeout=setTimeout(()=>finish('offline'),Math.max(50,Math.min(8000,timeoutMs)));
+    const rows=[], cursors=new Set(); let finished=false, state=0, rpc=null;
     function finish(status) {
       if(finished)return;
       finished=true;
-      clearTimeout(timeout);
-      try {child?.kill();} catch {}
+      rpc?.stop();
       const models=(status==='ok'||status==='partial')?codexModels(rows):[];
       resolve(output('codex',models.length?status:status==='ok'||status==='partial'?'unavailable':status,models));
     }
-    const send=value=>{
-      try { child.stdin.write(JSON.stringify(value)+'\n'); }
-      catch { finish('offline'); }
-    };
     const page=cursor=>{
       state++;
-      send({jsonrpc:'2.0',id:state,method:'model/list',params:{limit:32,includeHidden:false,...(cursor?{cursor}:{})}});
+      rpc.send({jsonrpc:'2.0',id:state,method:'model/list',params:{limit:32,includeHidden:false,...(cursor?{cursor}:{})}});
     };
-    try {child=spawnProcess(exe,['app-server'],{stdio:['pipe','pipe','ignore'],shell:false,windowsHide:true});}
-    catch {finish('unavailable');return;}
-    child.on('error',e=>finish(e.code==='ENOENT'?'unsupported':'offline'));
-    child.on('close',()=>finish('offline'));
-    child.stdin.on('error',()=>finish('offline'));
-    child.stdout.setEncoding('utf8');
-    child.stdout.on('data',chunk=>{
-      received+=Buffer.byteLength(chunk);buffer+=chunk;
-      if(received>262144){finish('unavailable');return;}
-      let eol;
-      while(!finished&&(eol=buffer.indexOf('\n'))>=0) {
-        const line=buffer.slice(0,eol);buffer=buffer.slice(eol+1);
-        let msg;try{msg=JSON.parse(line);}catch{continue;}
-        if(msg?.id!==state || msg?.method) continue; // Do not act on requests from app-server.
+    rpc = runOneShotJsonRpc({
+      executable: exe,
+      args: ['app-server'],
+      spawnProcess,
+      timeoutMs,
+      maxBytes: 262144,
+      onStart: (send) => {
+        state = 1;
+        send({jsonrpc:'2.0',id:1,method:'initialize',params:{clientInfo:{name:'cybr-remote',version:'1.0.0'}}});
+      },
+      onTimeout: () => finish('offline'),
+      onClose: () => finish('offline'),
+      onProcessError: (e) => finish(e?.code==='ENOENT'?'unsupported':e?.code==='OVERSIZE'?'unavailable':'offline'),
+      onLine: (line) => {
+        let msg;try{msg=JSON.parse(line);}catch{return;}
+        if(msg?.id!==state || msg?.method) return;
         if(msg.error) {
           const code=msg.error.code, message=String(msg.error.message||'');
           finish(code===401 || /not logged in|authentication required|sign in/i.test(message)?'auth_required'
@@ -127,9 +124,9 @@ export function readCodexModels({ spawnProcess = spawn, exe = process.env.CYBR_C
         }
         if(!msg.result || typeof msg.result!=='object'){finish('unavailable');return;}
         if(state===1) {
-          send({jsonrpc:'2.0',method:'initialized'});
+          rpc.send({jsonrpc:'2.0',method:'initialized'});
           page();
-          continue;
+          return;
         }
         const part=msg.result.data;
         if(!Array.isArray(part) || part.length>32){finish('unavailable');return;}
@@ -139,12 +136,10 @@ export function readCodexModels({ spawnProcess = spawn, exe = process.env.CYBR_C
         if(typeof cursor!=='string'||!cursor.length||cursor.length>256||cursors.has(cursor)) {
           finish('unavailable');return;
         }
-        if(state===5){finish('partial');return;} // At most four list requests.
+        if(state===5){finish('partial');return;}
         cursors.add(cursor);page(cursor);
-      }
+      },
     });
-    state=1;
-    send({jsonrpc:'2.0',id:1,method:'initialize',params:{clientInfo:{name:'cybr-remote',version:'1.0.0'}}});
   });
 }
 
