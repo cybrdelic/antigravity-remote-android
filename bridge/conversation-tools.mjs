@@ -299,7 +299,9 @@ export function buildHandoffPrompt({
   lines.push(`Continuing work handed off from ${prov}: "${headerTitle}".`);
   if (cwd) lines.push(`Working directory: ${cwd}`);
 
-  const timeline = Array.isArray(transcript?.timeline) ? transcript.timeline : [];
+  const timeline = Array.isArray(transcript?.timeline) && transcript.timeline.length
+    ? transcript.timeline
+    : (Array.isArray(transcript?.items) ? transcript.items : []);
   const recent = timeline.slice(-6);
   const summaryLines = [];
   const touchedFiles = new Set();
@@ -310,7 +312,7 @@ export function buildHandoffPrompt({
         if (f?.path || f?.name) touchedFiles.add(f.path || f.name);
       }
     }
-    const rawText = String(item.text || "").replace(/\s+/g, " ").trim();
+    const rawText = String(item.text || "").replace(/^\[MOBILE_USER\]\s*/i, "").replace(/\s+/g, " ").trim();
     if (!rawText) continue;
     const role = item.kind === "user" ? "User" : "Assistant";
     summaryLines.push(`- ${role}: ${clip(rawText, 380)}`);

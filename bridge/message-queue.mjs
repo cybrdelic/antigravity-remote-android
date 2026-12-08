@@ -75,12 +75,44 @@ export class MessageQueueManager {
   getAllQueuedConvIds() {
     this.#ensureLoaded();
     const out = [];
+    const now = Date.now();
     for (const [convId, rec] of this.#queues.entries()) {
       if (!rec.paused && rec.items.length > 0 && !this.#inFlightDispatch.has(convId)) {
-        out.push(convId);
+        const nextAt = Number(rec.items[0]?.nextRetryAt || 0);
+        if (nextAt <= now) out.push(convId);
       }
     }
     return out;
+  }
+
+  canAttempt(convId) {
+    this.#ensureLoaded();
+    const rec = this.#queues.get(convId);
+    if (!rec || rec.paused || !rec.items.length) return false;
+    return Number(rec.items[0]?.nextRetryAt || 0) <= Date.now();
+  }
+
+  recordRetryOrPause(convId, item, { error = "", maxAttempts = 3, baseDelayMs = 4000, pauseImmediately = false } = {}) {
+    this.#ensureLoaded();
+    if (!item) return { paused: true, attempts: 0 };
+    const attempts = Number(item.attempts || 0) + 1;
+    const retryable = !pauseImmediately && attempts < maxAttempts;
+    const delayMs = baseDelayMs * Math.pow(3, attempts - 1);
+    const updated = {
+      ...item,
+      attempts,
+      lastError: String(error || "").slice(0, 200),
+      nextRetryAt: retryable ? (Date.now() + delayMs) : 0,
+    };
+    let rec = this.#queues.get(convId);
+    if (!rec) {
+      rec = { paused: !retryable, items: [] };
+      this.#queues.set(convId, rec);
+    }
+    rec.items.unshift(updated);
+    rec.paused = !retryable;
+    this.#save(convId);
+    return { paused: rec.paused, attempts, nextRetryInMs: retryable ? delayMs : 0 };
   }
 
   enqueue(convId, { prompt = "", text = "", attachments = [], mode = "send", model = "", effort = "", approvalMode = "" } = {}) {

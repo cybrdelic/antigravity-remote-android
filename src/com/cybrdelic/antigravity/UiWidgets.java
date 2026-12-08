@@ -559,6 +559,61 @@ final class UiWidgets {
         return card;
     }
 
+    static View buildDesktopTakeoverBanner(Context ctx, Theme theme, String detail,
+                                           Runnable onTakeoverAcp, Haptics haptics) {
+        LinearLayout card = new LinearLayout(ctx);
+        card.setOrientation(LinearLayout.VERTICAL);
+        card.setPadding(Theme.dp(ctx, 13), Theme.dp(ctx, 11), Theme.dp(ctx, 13), Theme.dp(ctx, 11));
+        card.setBackground(Theme.rect(theme.BLUE_SUBTLE, theme.BLUE,
+            Math.max(1, Theme.dp(ctx, 1f)), Theme.dp(ctx, 12)));
+
+        LinearLayout hdr = new LinearLayout(ctx);
+        hdr.setOrientation(LinearLayout.HORIZONTAL);
+        hdr.setGravity(Gravity.CENTER_VERTICAL);
+        ImageView iv = new ImageView(ctx);
+        iv.setImageDrawable(new AgIcons("fork", theme.BLUE_TEXT).size(Theme.dp(ctx, 16)));
+        hdr.addView(iv, new LinearLayout.LayoutParams(Theme.dp(ctx, 16), Theme.dp(ctx, 16)));
+        TextView titleTv = boldText(ctx, "Waiting on Antigravity Desktop PC", 13.5f, theme.INK);
+        LinearLayout.LayoutParams tLp = new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f);
+        tLp.leftMargin = Theme.dp(ctx, 8);
+        hdr.addView(titleTv, tLp);
+        card.addView(hdr);
+
+        String sub = (detail != null && !detail.isEmpty())
+            ? (detail + " — Desktop tool approvals cannot be submitted remotely by Antigravity LS.")
+            : "This Desktop thread is waiting for approval on PC. Take over in ACP to approve tools and switch models from your phone.";
+        TextView subTv = text(ctx, sub, 12.5f, theme.MUTED, false);
+        LinearLayout.LayoutParams sLp = new LinearLayout.LayoutParams(
+            ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        sLp.topMargin = Theme.dp(ctx, 4);
+        card.addView(subTv, sLp);
+
+        LinearLayout btns = new LinearLayout(ctx);
+        btns.setOrientation(LinearLayout.HORIZONTAL);
+        LinearLayout.LayoutParams bLp = new LinearLayout.LayoutParams(
+            ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        bLp.topMargin = Theme.dp(ctx, 9);
+
+        TextView takeBtn = boldText(ctx, "Continue in ACP (Phone Controls)", 12.5f, theme.ON_BLUE);
+        takeBtn.setPadding(Theme.dp(ctx, 14), Theme.dp(ctx, 7), Theme.dp(ctx, 14), Theme.dp(ctx, 7));
+        takeBtn.setBackground(Theme.rect(theme.BLUE, Color.TRANSPARENT, 0, Theme.dp(ctx, 8)));
+        takeBtn.setClickable(true);
+        takeBtn.setOnClickListener(v -> {
+            if (haptics != null) haptics.confirm(v);
+            if (onTakeoverAcp != null) onTakeoverAcp.run();
+        });
+        Spring.attachPressSpring(takeBtn, 0.95f);
+        btns.addView(takeBtn);
+        card.addView(btns, bLp);
+
+        LinearLayout.LayoutParams cLp = new LinearLayout.LayoutParams(
+            ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        cLp.topMargin = Theme.dp(ctx, 6);
+        cLp.bottomMargin = Theme.dp(ctx, 10);
+        card.setLayoutParams(cLp);
+        return card;
+    }
+
     private static final class QuestionFormBinding {
         final List<Set<String>> selections = new ArrayList<>();
         final List<EditText> otherInputs = new ArrayList<>();

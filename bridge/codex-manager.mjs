@@ -1042,6 +1042,24 @@ export class CodexManager {
     if (method === "turn/completed") {
       const status = params.turn?.status || "completed";
       live.lastStepCount = live.liveTurn?.orderedIds?.length || live.lastStepCount || 0;
+      const meta = this.metaByRawId.get(rawId) || {};
+      const editedPaths = new Set();
+      let addedLines = 0, removedLines = 0;
+      if (live.liveTurn?.itemsById) {
+        for (const it of live.liveTurn.itemsById.values()) {
+          if (it?.type === "fileChange" && Array.isArray(it.changes)) {
+            for (const ch of it.changes) {
+              if (ch?.path) editedPaths.add(String(ch.path));
+              if (typeof ch?.diff === "string") {
+                for (const line of ch.diff.split(/\r?\n/)) {
+                  if (line.startsWith("+") && !line.startsWith("+++")) addedLines++;
+                  else if (line.startsWith("-") && !line.startsWith("---")) removedLines++;
+                }
+              }
+            }
+          }
+        }
+      }
       live.running = false;
       live.activeTurnId = "";
       live.activeStartedMs = 0;
@@ -1052,7 +1070,19 @@ export class CodexManager {
         live.stoppedMidTurn = true;
         live.stopReason = params.turn?.error?.message || (status === "interrupted" ? "Stopped by user" : "Turn failed");
       }
-      this.onEvent?.({ type: "turn_completed", convId: live.convId, status });
+      const outcomeSummary = (status === "interrupted" || status === "failed")
+        ? (live.stopReason || live.lastReplySnippet || "Turn stopped")
+        : (live.lastReplySnippet || "");
+      this.onEvent?.({
+        type: "turn_completed",
+        convId: live.convId,
+        status,
+        title: String(meta.title || meta.name || meta.preview || "Codex Thread").slice(0, 72),
+        filesCount: editedPaths.size,
+        addedLines,
+        removedLines,
+        summary: String(outcomeSummary || "").slice(0, 220),
+      });
       this.#emitProgressEvents(live, true);
       if (this.onTurnCompleted) {
         try { this.onTurnCompleted(live.convId, status); } catch {}

@@ -54,6 +54,7 @@ public final class BridgeMonitorService extends Service {
     private Thread workerThread;
     private final ExecutorService actionExec = Executors.newCachedThreadPool();
     private final Map<String, String> lastStates = new HashMap<>();
+    private final Map<String, String> lastTitles = new HashMap<>();
     private final Map<String, String> activePermSignatures = new HashMap<>();
     private final Set<String> alertedLowQuotaWindows = new HashSet<>();
     private long lastQuotaResetCheckMs = 0L;
@@ -455,14 +456,44 @@ public final class BridgeMonitorService extends Service {
         });
     }
 
+    static String formatTurnOutcomeBody(int filesCount, int addedLines, int removedLines, String summary) {
+        StringBuilder sb = new StringBuilder();
+        if (filesCount > 0) {
+            sb.append("Edited ").append(filesCount).append(filesCount == 1 ? " file" : " files");
+            if (addedLines > 0 || removedLines > 0) {
+                sb.append(" (+").append(addedLines).append(" / -").append(removedLines).append(")");
+            }
+        }
+        String cleanSum = summary != null ? summary.replaceAll("\\s+", " ").trim() : "";
+        if (!cleanSum.isEmpty()) {
+            if (sb.length() > 0) sb.append(" \u00b7 ");
+            sb.append(clipLabel(cleanSum, 150));
+        }
+        return sb.length() > 0 ? sb.toString() : "Conversation finished \u2014 tap to inspect results";
+    }
+
     private void handleSseEvent(String eventType, JSONObject data) {
         if (stopped || data == null) return;
         String convId = data.optString("convId", "");
         if ("turn_completed".equals(eventType)) {
             cancelPermAlert(convId);
             String status = data.optString("status", "completed");
-            String title = "stopped".equals(status) ? "Agent Stopped" : "Turn Completed";
-            postAlert(title, "Conversation finished — tap to inspect results", convId);
+            boolean isStopped = "stopped".equals(status) || "interrupted".equals(status) || "failed".equals(status);
+            String evTitle = data.optString("title", "").trim();
+            if (evTitle.isEmpty()) {
+                synchronized (lastTitles) {
+                    evTitle = lastTitles.getOrDefault(convId, "");
+                }
+            }
+            String title = evTitle.isEmpty()
+                ? (isStopped ? "Agent Stopped" : "Turn Completed")
+                : ((isStopped ? "Stopped: " : "Finished: ") + clipLabel(evTitle, 44));
+            String body = formatTurnOutcomeBody(
+                data.optInt("filesCount", 0),
+                data.optInt("addedLines", 0),
+                data.optInt("removedLines", 0),
+                data.optString("summary", ""));
+            postAlert(title, body, convId);
         } else if ("permission_request".equals(eventType)) {
             String kind = data.optString("kind", "approval");
             String pTitle = data.optString("title", "Approval Needed");
@@ -475,6 +506,12 @@ public final class BridgeMonitorService extends Service {
             List<Models.ConversationItem> list = api.listConversations(false);
             for (Models.ConversationItem c : list) {
                 if (c.id == null || c.id.isEmpty()) continue;
+                String dTitle = c.displayTitle();
+                if (!dTitle.isEmpty()) {
+                    synchronized (lastTitles) {
+                        lastTitles.put(c.id, dTitle);
+                    }
+                }
                 String prev = lastStates.get(c.id);
                 lastStates.put(c.id, c.derivedState);
                 if (!c.isWaiting()) {
@@ -483,12 +520,16 @@ public final class BridgeMonitorService extends Service {
                 if (prev != null && !prev.equals(c.derivedState)) {
                     boolean nowIdle = !c.isRunning() && !c.isWaiting() && !c.isStopped();
                     if ("running".equals(prev) && nowIdle) {
-                        postAlert("Finished: " + c.displayTitle(),
-                            c.displayPreview().isEmpty() ? "Agent finished running." : c.displayPreview(), c.id);
+                        String sum = !c.displayPreview().isEmpty() ? c.displayPreview()
+                            : (c.stepCount > 0 ? (c.stepCount + " steps completed") : "");
+                        postAlert("Finished: " + dTitle, formatTurnOutcomeBody(0, 0, 0, sum), c.id);
+                    } else if ("running".equals(prev) && c.isStopped()) {
+                        postAlert("Stopped: " + dTitle,
+                            !c.statusDetail.isEmpty() ? c.statusDetail : "Stopped before completing", c.id);
                     } else if (!"waiting_input".equals(prev) && c.isWaiting()) {
                         String fk = "waiting_question".equals(c.derivedState) ? "question" : "approval";
                         fetchAndPostActionablePermAlert(
-                            c.id, fk, !c.currentFocus.isEmpty() ? c.currentFocus : c.displayTitle(), false);
+                            c.id, fk, !c.currentFocus.isEmpty() ? c.currentFocus : dTitle, false);
                     }
                 }
             }

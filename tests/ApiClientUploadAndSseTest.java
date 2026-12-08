@@ -127,6 +127,7 @@ final class ApiClientUploadAndSseTest {
             Models.TranscriptPayload tp = Models.parseTranscript(txJson);
             Models.QuestionSpec qs = tp.pendingPermissions.get(0).questions.get(0);
             check("k1".equals(qs.id) && qs.isMultiSelect && !qs.isOther && "Do it".equals(qs.optionDescriptions.get(0)), "parsed rich QuestionSpec options & flags");
+            check(api.getCachedConversations().isEmpty() && api.getCachedTranscript("missing") == null, "disk cache fallbacks handle stub Context cleanly");
 
             System.out.println("ApiClientUploadAndSseTest PASS: streaming upload failover, progress, files dir parsing, question resolution & SSE failover");
         } finally {

@@ -161,6 +161,7 @@ function handleBridgeEvent(ev) {
   if (ev?.convId) invalidateIdleGemCache(ev.convId);
   if (ev?.type === "turn_completed") {
     usageMemo.dirty = true;
+    if (ev.convId) scheduleQueueDrain(ev.convId, 120);
   }
   feedCoordinator.handleBridgeEvent(ev);
 }
@@ -379,7 +380,12 @@ async function isConversationReadyForQueue(id) {
   }
   if (kind === "acp") {
     const s = acpManager.sessions.get(id);
-    return Boolean(s && !s.running);
+    return Boolean(
+      s
+      && s.runState !== "RUN_STATE_RUNNING"
+      && s.runState !== "RUN_STATE_CANCELLING"
+      && (s.pendingPermissions?.size || 0) === 0
+    );
   }
   const convData = await callConversationService("GetConversation", { conversationId: id }).catch(() => null);
   const runState = (convData?.conversation || convData)?.state?.runState || "";
@@ -390,8 +396,7 @@ async function isConversationReadyForQueue(id) {
 
 async function drainConversationQueue(id) {
   if (!id || messageQueue.isDispatching(id)) return false;
-  const cur = messageQueue.getQueue(id);
-  if (cur.paused || !cur.items.length) return false;
+  if (!messageQueue.canAttempt(id)) return false;
   if (!(await isConversationReadyForQueue(id))) return false;
 
   const item = messageQueue.popItem(id);
@@ -406,9 +411,16 @@ async function drainConversationQueue(id) {
     feedCoordinator.notifyListChanged(id, { extraEvents: ["transcript_dirty"] });
     return true;
   } catch (err) {
-    if (![400, 404, 405].includes(err?.statusCode)) {
-      messageQueue.requeueFront(id, item);
-      messageQueue.setPaused(id, true);
+    const code = Number(err?.statusCode || 0);
+    if (![400, 404, 405].includes(code)) {
+      const msg = String(err?.message || "Queue dispatch failed");
+      const hardAuthOrQuota = code === 401 || code === 403 || /unauth|forbidden|quota|billing/i.test(msg);
+      messageQueue.recordRetryOrPause(id, item, {
+        error: msg,
+        maxAttempts: 3,
+        baseDelayMs: 4000,
+        pauseImmediately: hardAuthOrQuota,
+      });
     }
     feedCoordinator.notifyListChanged(id, { extraEvents: ["transcript_dirty"] });
     return false;
@@ -1261,7 +1273,9 @@ async function handleGetTranscript(req, res, url, id) {
   const kind = getProviderKind(id);
 
   if (kind === "acp") {
-    return sendTranscriptResp(res, req, id, { ...acpManager.getTranscriptPayload(id), queue: messageQueue.getQueue(id) }, { compact });
+    const payload = acpManager.getTranscriptPayload(id);
+    delete payload.referencedPaths;
+    return sendTranscriptResp(res, req, id, { ...payload, queue: messageQueue.getQueue(id) }, { compact });
   }
   if (kind === "codex" || kind === "claude") {
     const mgr = kind === "codex" ? codexManager : claudeManager;
@@ -1484,8 +1498,8 @@ async function handleHandoff(req, res, id) {
       sourceTitle = conv?.annotations?.title || conv?.state?.summary || id;
       sourceProjectId = conv?.metadata?.projectId || "";
       const full = parseTranscriptFull(id, -1, conv?.state?.runState || "RUN_STATE_IDLE");
-      sourceTranscript = { timeline: full?.timeline || [], conversation: conv };
-      sourceModel = full?.telemetry?.lastModel || "";
+      sourceTranscript = { items: full?.items || [], timeline: full?.timeline || full?.items || [], conversation: conv };
+      sourceModel = full?.context?.activeModel || full?.telemetry?.lastModel || "";
     }
   } catch {}
 
@@ -1494,7 +1508,10 @@ async function handleHandoff(req, res, id) {
     cwd = wsInfo.roots?.[0] || HOME_DIR;
   }
   const handoffText = buildHandoffPrompt({ sourceTitle, sourceProvider: providerNames[kind], sourceModel, cwd, transcript: sourceTranscript, userPrompt });
-  const newTitle = `${cleanTitle(sourceTitle, "Session")} · ${targetProvider === "codex" ? "Codex" : targetProvider === "claude" ? "Claude" : "Gemini"}`.slice(0, 72);
+  const targetSuffix = targetProvider === "codex"
+    ? "Codex"
+    : (targetProvider === "claude" ? "Claude" : (targetProvider === "acp" || targetEngine === "acp" ? "ACP" : "Gemini"));
+  const newTitle = `${cleanTitle(sourceTitle, "Session")} · ${targetSuffix}`.slice(0, 72);
 
   if (targetProvider === "codex" || targetProvider === "claude") {
     ensureConfiguredManager(targetProvider);
@@ -1506,7 +1523,8 @@ async function handleHandoff(req, res, id) {
   }
   if (targetProvider === "acp" || (targetProvider === "gemini" && targetEngine === "acp")) {
     if (!acpManager.isInstalled()) return sendJson(res, 405, { error: "Official agy CLI not installed." });
-    const created = await acpManager.createSession({ cwd, model: targetModel || "pro", prompt: handoffText, title: newTitle });
+    const acpModel = targetModel || sourceModel || "gemini-4-neon-high";
+    const created = await acpManager.createSession({ cwd, model: acpModel, prompt: handoffText, title: newTitle });
     sseHub.emit("conversations_dirty", { convId: created.conversationId });
     return sendJson(res, 200, { ok: true, targetProvider: "acp", ...created });
   }
@@ -1620,9 +1638,10 @@ const server = http.createServer(async (req, res) => {
       if (!desktopRes && !rows.length && !errors.length && !codexHits.length && !claudeHits.length) throw new Error("Search backends unavailable");
       const results = searchConversationsFullText(Array.isArray(desktopRes?.conversations) ? desktopRes.conversations : [], q)
         .map((r) => ({ ...r, provider: "gemini", providerLabel: "Gemini" }));
+      const acpHits = acpManager.search(q, 20);
       const term = q.toLowerCase().trim();
       const staticHits = term ? rows.filter((c) => [c.providerLabel, c.annotations.title, c.state.summary].some((x) => x.toLowerCase().includes(term))) : [];
-      return sendJson(res, 200, { results: [...results, ...codexHits, ...claudeHits, ...staticHits] });
+      return sendJson(res, 200, { results: [...results, ...acpHits, ...codexHits, ...claudeHits, ...staticHits] });
     }
 
     if (req.method === "GET" && pathname === "/api/events") return sseHub.addClient(req, res, url.searchParams.get("convId") || "");

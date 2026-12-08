@@ -134,6 +134,8 @@ export class AcpManager {
           hasCompletedTurn: Boolean(raw.hasCompletedTurn || items.some((i) => i.kind === "assistant" && !i.wasStopped)),
           activeSteps: [],
           pendingPermissions: new Map(),
+          referencedPaths: Array.isArray(raw.referencedPaths) ? raw.referencedPaths.filter((p) => typeof p === "string").slice(0, 120) : [],
+          filesChanged: Array.isArray(raw.filesChanged) ? raw.filesChanged.filter((f) => f && f.path).slice(0, 120) : [],
           items,
           loadedInChild: false,
           _suppressReplayUpdates: false,
@@ -193,6 +195,8 @@ export class AcpManager {
           stoppedMidTurn: Boolean(s.stoppedMidTurn),
           stopReason: s.stopReason,
           hasCompletedTurn: Boolean(s.hasCompletedTurn),
+          referencedPaths: Array.isArray(s.referencedPaths) ? s.referencedPaths.slice(0, 120) : [],
+          filesChanged: Array.isArray(s.filesChanged) ? s.filesChanged.slice(0, 120) : [],
           items: this.#sanitizePersistedItems(s.items),
           context: { ...s.context },
         }));
@@ -238,6 +242,103 @@ export class AcpManager {
     } finally {
       sess._suppressReplayUpdates = false;
     }
+  }
+
+  #trackReferencedPath(sess, rawPath) {
+    const p = String(rawPath || "").trim();
+    if (!p) return "";
+    if (!Array.isArray(sess.referencedPaths)) sess.referencedPaths = [];
+    if (!sess.referencedPaths.includes(p)) {
+      if (sess.referencedPaths.length >= 120) sess.referencedPaths.shift();
+      sess.referencedPaths.push(p);
+    }
+    return p;
+  }
+
+  #recordStepFilesAndDiffs(sess, turn, st, upd) {
+    const candPaths = [];
+    if (Array.isArray(upd.locations)) {
+      for (const loc of upd.locations) {
+        if (loc?.path) candPaths.push(String(loc.path));
+      }
+    }
+    if (upd.rawInput && typeof upd.rawInput === "object") {
+      for (const k of ["path", "file_path", "target_file", "TargetFile", "AbsolutePath", "TargetDir", "SearchPath"]) {
+        if (typeof upd.rawInput[k] === "string" && upd.rawInput[k].trim()) {
+          candPaths.push(upd.rawInput[k].trim());
+        }
+      }
+    }
+    for (const cp of candPaths) {
+      this.#trackReferencedPath(sess, cp);
+      if (!st.filePath) {
+        st.filePath = cp;
+        st.fileName = path.basename(cp);
+      }
+    }
+
+    if (Array.isArray(upd.content)) {
+      const textParts = [];
+      for (const c of upd.content) {
+        if (c && c.type === "content" && c.content && typeof c.content.text === "string") {
+          textParts.push(c.content.text);
+        } else if (c && c.type === "diff" && c.path) {
+          const dp = this.#trackReferencedPath(sess, String(c.path));
+          st.filePath = dp;
+          st.fileName = path.basename(dp);
+          st.kind = "edit";
+          const oldLines = typeof c.oldText === "string" && c.oldText.length ? c.oldText.split(/\r?\n/) : [];
+          const newLines = typeof c.newText === "string" && c.newText.length ? c.newText.split(/\r?\n/) : [];
+          const added = newLines.length;
+          const removed = oldLines.length;
+          st.addedLines = added;
+          st.removedLines = removed;
+          if (typeof c.newText === "string" || typeof c.oldText === "string") {
+            const snippetLines = [];
+            for (const l of oldLines.slice(0, 6)) snippetLines.push(`- ${l}`);
+            for (const l of newLines.slice(0, 12)) snippetLines.push(`+ ${l}`);
+            st.diffSnippet = snippetLines.join("\n").slice(0, 1600);
+          }
+          if (!Array.isArray(sess.filesChanged)) sess.filesChanged = [];
+          const existing = sess.filesChanged.find((f) => f.path === dp);
+          if (existing) {
+            existing.addedLines = Math.max(Number(existing.addedLines || 0), added);
+            existing.removedLines = Math.max(Number(existing.removedLines || 0), removed);
+          } else {
+            sess.filesChanged.push({ path: dp, name: path.basename(dp), addedLines: added, removedLines: removed });
+          }
+          if (!Array.isArray(turn.filesChanged)) turn.filesChanged = [];
+          if (!turn.filesChanged.some((f) => f.path === dp)) {
+            turn.filesChanged.push({ path: dp, name: path.basename(dp), addedLines: added, removedLines: removed });
+          }
+        }
+      }
+      if (textParts.length) {
+        st.output = textParts.join("\n").slice(0, 3500);
+      }
+    }
+  }
+
+  #buildTurnOutcome(sess, status) {
+    const files = Array.isArray(sess.filesChanged) ? sess.filesChanged : [];
+    let addedLines = 0, removedLines = 0;
+    for (const f of files) {
+      addedLines += Number(f.addedLines || 0);
+      removedLines += Number(f.removedLines || 0);
+    }
+    const summary = status === "stopped"
+      ? (sess.stopReason || sess.lastReplySnippet || "Stopped before finishing")
+      : (sess.lastReplySnippet || "");
+    return {
+      type: "turn_completed",
+      convId: sess.id,
+      status,
+      title: sess.title || "ACP Session",
+      filesCount: files.length,
+      addedLines,
+      removedLines,
+      summary: String(summary || "").slice(0, 220),
+    };
   }
 
   #emitProgress(sess, immediateList = false, throttleMs = 850) {
@@ -686,21 +787,7 @@ export class AcpManager {
         if (upd.rawOutput !== undefined) st.output = stringifyCompact(upd.rawOutput);
       }
 
-      if (Array.isArray(upd.content)) {
-        const textParts = [];
-        for (const c of upd.content) {
-          if (c && c.type === "content" && c.content && typeof c.content.text === "string") {
-            textParts.push(c.content.text);
-          } else if (c && c.type === "diff" && c.path) {
-            st.filePath = String(c.path);
-            st.fileName = path.basename(st.filePath);
-            st.kind = "edit";
-          }
-        }
-        if (textParts.length) {
-          st.output = textParts.join("\n").slice(0, 3500);
-        }
-      }
+      this.#recordStepFilesAndDiffs(sess, turn, st, upd);
       sess.currentFocus = `${st.label}${st.summary && st.summary !== st.label ? " · " + st.summary : ""}`;
     }
     this.#emitProgress(sess, kind === "session_info_update");
@@ -755,6 +842,8 @@ export class AcpManager {
       hasCompletedTurn: false,
       activeSteps: [],
       pendingPermissions: new Map(),
+      referencedPaths: [],
+      filesChanged: [],
       items: [],
       loadedInChild: true,
       _suppressReplayUpdates: false,
@@ -896,7 +985,7 @@ export class AcpManager {
         } else {
           sess.hasCompletedTurn = true;
         }
-        this.onEvent?.({ type: "turn_completed", convId: sess.id, status: stopReason === "cancelled" ? "stopped" : "completed" });
+        this.onEvent?.(this.#buildTurnOutcome(sess, stopReason === "cancelled" ? "stopped" : "completed"));
         this.#emitProgress(sess, true);
         this.saveNow();
       })
@@ -908,7 +997,7 @@ export class AcpManager {
         sess.stoppedMidTurn = true;
         sess.stopReason = err && err.message ? err.message : "ACP turn failed";
         sess.updateTime = new Date().toISOString();
-        this.onEvent?.({ type: "turn_completed", convId: sess.id, status: "stopped" });
+        this.onEvent?.(this.#buildTurnOutcome(sess, "stopped"));
         this.#emitProgress(sess, true);
         this.saveNow();
       });
@@ -1074,6 +1163,31 @@ export class AcpManager {
     return out;
   }
 
+  search(query = "", limit = 20) {
+    const term = String(query || "").toLowerCase().trim();
+    if (!term) return [];
+    const hits = [];
+    const sorted = Array.from(this.sessions.values())
+      .sort((a, b) => String(b.updateTime || "").localeCompare(String(a.updateTime || "")));
+    for (const sess of sorted) {
+      const textHit = [
+        sess.title,
+        sess.summary,
+        sess.lastReplySnippet,
+        sess.activeModel,
+        ...(Array.isArray(sess.items) ? sess.items.map((it) => it.text || "") : []),
+      ].some((s) => String(s || "").toLowerCase().includes(term));
+      if (!textHit) continue;
+      hits.push({
+        ...this.serializeConversationItem(sess),
+        provider: "gemini",
+        providerLabel: "Gemini (ACP)",
+      });
+      if (hits.length >= limit) break;
+    }
+    return hits;
+  }
+
   getTranscriptPayload(convId) {
     const sess = this.sessions.get(convId);
     if (!sess) throw new Error("ACP session not found");
@@ -1113,7 +1227,8 @@ export class AcpManager {
       artifacts: [],
       media: [],
       links: [],
-      filesChanged: [],
+      filesChanged: Array.isArray(sess.filesChanged) ? sess.filesChanged.map((f) => ({ ...f })) : [],
+      referencedPaths: Array.isArray(sess.referencedPaths) ? [...sess.referencedPaths] : [],
       backgroundTasks: [],
       subagents: [],
       pendingPermissions,

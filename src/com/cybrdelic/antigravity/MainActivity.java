@@ -155,6 +155,7 @@ public class MainActivity extends Activity implements SheetsController.Host {
     private String lastPermSig = "";
     private View cachedPermView = null;
     private View stoppedBannerView = null;
+    private View takeoverBannerView = null;
     private View loadEarlierView = null;
     private final List<Models.TimelineItem> olderPrefixItems = new ArrayList<>();
     private String olderNextCursor = "";
@@ -419,6 +420,7 @@ public class MainActivity extends Activity implements SheetsController.Host {
         applyKeepAwakeFlag();
         buildUi();
         setupEdgeToEdge();
+        preloadDiskConversations();
         fetchConversations(true);
         buildPendingIntentCheck(getIntent());
         registerConnectivityMonitor();
@@ -3735,6 +3737,9 @@ public class MainActivity extends Activity implements SheetsController.Host {
         if (stoppedBannerView != null && stoppedBannerView.getParent() == chatStreamCol) {
             chatStreamCol.removeView(stoppedBannerView);
         }
+        if (takeoverBannerView != null && takeoverBannerView.getParent() == chatStreamCol) {
+            chatStreamCol.removeView(takeoverBannerView);
+        }
         if (liveWorkingStreamRow != null && liveWorkingStreamRow.getParent() == chatStreamCol) {
             chatStreamCol.removeView(liveWorkingStreamRow);
         }
@@ -3929,6 +3934,20 @@ public class MainActivity extends Activity implements SheetsController.Host {
             chatStreamCol.addView(stoppedBannerView);
         } else {
             stoppedBannerView = null;
+        }
+
+        // Desktop Gemini stuck waiting on PC approval: 1-tap promote into ACP
+        boolean isDesktopWait = conv != null && !conv.isCodex() && !conv.isClaude() && !"acp".equalsIgnoreCase(conv.source)
+            && "waiting_input".equals(payload.derivedState) && !hasPermCards
+            && (pendingQs == null || pendingQs.isEmpty()) && !convId.isEmpty();
+        if (isDesktopWait) {
+            final Models.ConversationItem convRef = conv;
+            takeoverBannerView = UiWidgets.buildDesktopTakeoverBanner(
+                this, theme, payload.latestFocus,
+                () -> onTakeoverInAcp(convRef), haptics);
+            chatStreamCol.addView(takeoverBannerView);
+        } else {
+            takeoverBannerView = null;
         }
 
         if (scrollOnInitial || wasNearBottom || overlayNewlyCreated) {
@@ -5447,7 +5466,7 @@ public class MainActivity extends Activity implements SheetsController.Host {
             homeConnLabel.setText(runCt > 0 ? (ep + " \u00b7 " + runCt + " running") : ep);
             homeConnLabel.setTextColor(runCt > 0 ? theme.GREEN : theme.FAINT);
         } else if (connecting) {
-            homeConnLabel.setText("Connecting\u2026");
+            homeConnLabel.setText(conversations.isEmpty() ? "Connecting\u2026" : "Cached \u00b7 Connecting\u2026");
             homeConnLabel.setTextColor(theme.FAINT);
         } else {
             homeConnLabel.setText("Offline");
@@ -6289,6 +6308,21 @@ public class MainActivity extends Activity implements SheetsController.Host {
         return null;
     }
 
+    private void preloadDiskConversations() {
+        transcriptExec.execute(() -> {
+            final List<Models.ConversationItem> disk = api.getCachedConversations();
+            if (disk == null || disk.isEmpty()) return;
+            main.post(() -> {
+                if (destroyed || hasCompletedAnyFetch || !conversations.isEmpty()) return;
+                conversations.addAll(disk);
+                sortConversationsList(conversations);
+                updateHomeConnState();
+                updateFilterStrip();
+                renderHomeList();
+            });
+        });
+    }
+
     @Override
     public void onHandoffConversation(final String convId, final String targetProvider,
                                       final String targetModel, final String prompt) {
@@ -6300,6 +6334,20 @@ public class MainActivity extends Activity implements SheetsController.Host {
                 if (created != null && !created.id.isEmpty()) openConversation(created);
                 else toast("Handoff created");
             }, "Handoff failed: ");
+    }
+
+    @Override
+    public void onTakeoverInAcp(final Models.ConversationItem conv) {
+        if (conv == null || conv.id == null || conv.id.isEmpty()) return;
+        toast("Moving conversation into ACP\u2026");
+        String mdl = (conv.activeModel != null && !conv.activeModel.isEmpty() && !conv.activeModel.contains("-tiered-"))
+            ? conv.activeModel : selectedModelId;
+        runBridgeCall(() -> api.handoffConversation(conv.id, "gemini", mdl, "acp", selectedWorkspace, ""),
+            created -> {
+                fetchConversations(false);
+                if (created != null && !created.id.isEmpty()) openConversation(created);
+                else toast("Continued in ACP");
+            }, "ACP takeover failed: ");
     }
 
     @Override

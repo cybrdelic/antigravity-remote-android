@@ -13,6 +13,7 @@ import java.io.BufferedReader;
 import java.io.ByteArrayInputStream;
 import java.io.ByteArrayOutputStream;
 import java.io.File;
+import java.io.FileInputStream;
 import java.io.FileOutputStream;
 import java.io.InputStream;
 import java.io.InputStreamReader;
@@ -24,12 +25,16 @@ import java.net.URI;
 import java.net.URLEncoder;
 import java.net.UnknownHostException;
 import java.nio.charset.StandardCharsets;
+import java.security.MessageDigest;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.Collections;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
 import java.util.zip.GZIPInputStream;
 
 /**
@@ -71,6 +76,12 @@ final class ApiClient {
     private final ConcurrentHashMap<String, String> listEtags = new ConcurrentHashMap<>();
     private final ConcurrentHashMap<String, Integer> bitmapEpochs = new ConcurrentHashMap<>();
     private final ConcurrentHashMap<String, List<Models.ConversationItem>> listCache = new ConcurrentHashMap<>();
+    private final File diskCacheDir;
+    private final ExecutorService diskCacheExec = Executors.newSingleThreadExecutor(r -> {
+        Thread t = new Thread(r, "cybr-disk-cache");
+        t.setDaemon(true);
+        return t;
+    });
     private volatile List<Models.ProviderModelCatalog> cachedProviderCatalogs = null;
     private volatile List<ProviderLimits.BankedReset> lastGeminiBankedResets = Collections.emptyList();
     private volatile String lanUrl;
@@ -89,6 +100,12 @@ final class ApiClient {
 
     ApiClient(Context ctx) {
         this.prefs = ctx.getSharedPreferences("antigravity-native", Context.MODE_PRIVATE);
+        File tmpCacheDir = null;
+        try {
+            File base = ctx.getCacheDir();
+            if (base != null) tmpCacheDir = new File(base, "cybr_snap_v1");
+        } catch (Throwable ignored) {}
+        this.diskCacheDir = tmpCacheDir;
         ConnectivityManager cm = null;
         try { cm = ctx.getSystemService(ConnectivityManager.class); } catch (Throwable ignored) {}
         this.connectivity = cm;
@@ -182,11 +199,106 @@ final class ApiClient {
         bitmapEpochs.put(urlPrefix, (prev != null ? prev : 0) + 1);
     }
 
+    private static String sha256Short(String raw) {
+        try {
+            byte[] dig = MessageDigest.getInstance("SHA-256")
+                .digest((raw != null ? raw : "").getBytes(StandardCharsets.UTF_8));
+            StringBuilder sb = new StringBuilder(32);
+            for (int i = 0; i < 16 && i < dig.length; i++) {
+                int v = dig[i] & 0xFF;
+                if (v < 16) sb.append('0');
+                sb.append(Integer.toHexString(v));
+            }
+            return sb.toString();
+        } catch (Exception e) {
+            return String.valueOf(Math.abs((raw != null ? raw : "").hashCode()));
+        }
+    }
+
+    private File transcriptDiskFile(String convId) {
+        if (diskCacheDir == null || convId == null || convId.isEmpty()) return null;
+        return new File(diskCacheDir, "tr_" + sha256Short(convId) + ".json");
+    }
+
+    private File feedDiskFile() {
+        return diskCacheDir != null ? new File(diskCacheDir, "feed_home.json") : null;
+    }
+
+    private static String readDiskText(File file) {
+        if (file == null || !file.isFile() || file.length() <= 0 || file.length() > 900_000L) return "";
+        try (FileInputStream fis = new FileInputStream(file)) {
+            ByteArrayOutputStream baos = new ByteArrayOutputStream((int) Math.min(file.length(), 65536));
+            byte[] buf = new byte[8192];
+            int n;
+            while ((n = fis.read(buf)) != -1) baos.write(buf, 0, n);
+            return new String(baos.toByteArray(), StandardCharsets.UTF_8);
+        } catch (Throwable ignored) {
+            return "";
+        }
+    }
+
+    private void writeDiskJsonAsync(final File file, final String jsonBody, final boolean pruneTranscripts) {
+        if (file == null || diskCacheDir == null || jsonBody == null || jsonBody.isEmpty() || jsonBody.length() > 768_000) return;
+        diskCacheExec.execute(() -> {
+            try {
+                if (!diskCacheDir.exists()) diskCacheDir.mkdirs();
+                File tmp = new File(diskCacheDir, file.getName() + ".tmp");
+                try (FileOutputStream fos = new FileOutputStream(tmp)) {
+                    fos.write(jsonBody.getBytes(StandardCharsets.UTF_8));
+                }
+                if (file.exists()) file.delete();
+                if (!tmp.renameTo(file)) {
+                    tmp.delete();
+                }
+                if (pruneTranscripts) {
+                    File[] trs = diskCacheDir.listFiles((d, name) -> name.startsWith("tr_") && name.endsWith(".json"));
+                    if (trs != null && trs.length > 30) {
+                        Arrays.sort(trs, (a, b) -> Long.compare(a.lastModified(), b.lastModified()));
+                        for (int i = 0; i < trs.length - 30; i++) {
+                            trs[i].delete();
+                        }
+                    }
+                }
+            } catch (Throwable ignored) {}
+        });
+    }
+
+    List<Models.ConversationItem> getCachedConversations() {
+        List<Models.ConversationItem> mem = listCache.get("list:false");
+        if (mem != null && !mem.isEmpty()) return new ArrayList<>(mem);
+        String raw = readDiskText(feedDiskFile());
+        if (!raw.isEmpty()) {
+            try {
+                JSONObject obj = new JSONObject(raw);
+                List<Models.ConversationItem> parsed = parseConversationArray(obj.optJSONArray("conversations"));
+                if (!parsed.isEmpty()) {
+                    listCache.put("list:false", new ArrayList<>(parsed));
+                    return parsed;
+                }
+            } catch (Throwable ignored) {}
+        }
+        return Collections.emptyList();
+    }
+
     Models.TranscriptPayload getCachedTranscript(String convId) {
         if (convId == null || convId.isEmpty()) return null;
         synchronized (transcriptCache) {
-            return transcriptCache.get(convId);
+            Models.TranscriptPayload hit = transcriptCache.get(convId);
+            if (hit != null) return hit;
         }
+        String raw = readDiskText(transcriptDiskFile(convId));
+        if (!raw.isEmpty()) {
+            try {
+                Models.TranscriptPayload parsed = Models.parseTranscript(new JSONObject(raw));
+                if (parsed != null) {
+                    synchronized (transcriptCache) {
+                        transcriptCache.put(convId, parsed);
+                    }
+                    return parsed;
+                }
+            } catch (Throwable ignored) {}
+        }
+        return null;
     }
 
     String resolveUrl(String urlPath) {
@@ -339,6 +451,9 @@ final class ApiClient {
         JSONObject obj = resp.json();
         List<Models.ConversationItem> items = parseConversationArray(obj.optJSONArray("conversations"));
         listCache.put(key, new ArrayList<>(items));
+        if (!includeArchived && resp.body != null && !resp.body.isEmpty()) {
+            writeDiskJsonAsync(feedDiskFile(), resp.body, false);
+        }
         if (resp.etag != null && !resp.etag.isEmpty()) {
             listEtags.put(key, resp.etag);
         }
@@ -432,6 +547,9 @@ final class ApiClient {
         if (afterStep == -1 && payload != null) {
             synchronized (transcriptCache) {
                 transcriptCache.put(id, payload);
+            }
+            if (resp.body != null && !resp.body.isEmpty()) {
+                writeDiskJsonAsync(transcriptDiskFile(id), resp.body, true);
             }
             if (resp.etag != null && !resp.etag.isEmpty()) {
                 transcriptEtags.put(id, resp.etag);
@@ -1191,6 +1309,12 @@ final class ApiClient {
     void deleteConversation(String convId) throws Exception {
         String path = "/api/conversations/" + URLEncoder.encode(convId, "UTF-8");
         requestApi(path, "DELETE", null);
+        synchronized (transcriptCache) {
+            transcriptCache.evictAll();
+        }
+        transcriptEtags.remove(convId);
+        File df = transcriptDiskFile(convId);
+        if (df != null && df.exists()) df.delete();
     }
 
     static Bitmap decodeSampledBitmap(byte[] bytes, int maxDimPx) throws Exception {

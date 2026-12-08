@@ -258,7 +258,15 @@ export function createWorkspaceFileTools({
     if (convId.startsWith("acp:")) {
       const sess = acpManager.sessions.get(convId);
       const roots = sess?.cwd && fs.existsSync(sess.cwd) ? [path.resolve(sess.cwd)] : [];
-      return { roots: appendVerifiedCwdRoot(roots, explicitCwd), referencedPaths: [], artifacts: [] };
+      const refs = [
+        ...(Array.isArray(sess?.referencedPaths) ? sess.referencedPaths : []),
+        ...(Array.isArray(sess?.filesChanged) ? sess.filesChanged.map((f) => f.path).filter(Boolean) : []),
+      ];
+      for (const r of inferWorkspaceRoots(convId, refs)) {
+        const rr = path.resolve(r);
+        if (!roots.includes(rr)) roots.push(rr);
+      }
+      return { roots: appendVerifiedCwdRoot(roots, explicitCwd), referencedPaths: refs, artifacts: [] };
     }
     const parsed = parseDesktopTranscriptFull(convId, -1, "RUN_STATE_IDLE", { recentFullOnly: true });
     const roots = inferWorkspaceRoots(convId, parsed.referencedPaths);

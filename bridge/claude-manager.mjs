@@ -966,6 +966,9 @@ export class ClaudeManager {
 
         if (msg.type === "result") {
           live.lastStepCount = live.liveAssistant?.steps?.length || live.lastStepCount || 0;
+          const editCount = Array.isArray(live.liveAssistant?.steps)
+            ? live.liveAssistant.steps.filter((s) => s.kind === "edit").length : 0;
+          live.lastTurnOutcome = { filesCount: editCount };
           live.running = false;
           live.activeStartedMs = 0;
           live.liveAssistant = null;
@@ -1003,7 +1006,21 @@ export class ClaudeManager {
   #emitTurnCompleted(live, status = "completed") {
     if (!live || live._turnCompletedEmitted) return;
     live._turnCompletedEmitted = true;
-    this.onEvent?.({ type: "turn_completed", convId: live.convId, status });
+    const meta = this.metaByRawId.get(live.rawId) || {};
+    const outcome = live.lastTurnOutcome || {};
+    const summary = status === "stopped"
+      ? (live.stopReason || live.lastReplySnippet || "Stopped before finishing")
+      : (live.lastReplySnippet || "");
+    this.onEvent?.({
+      type: "turn_completed",
+      convId: live.convId,
+      status,
+      title: String(meta.customTitle || meta.summary || meta.firstPrompt || "Claude Code").slice(0, 72),
+      filesCount: Number(outcome.filesCount || 0),
+      addedLines: 0,
+      removedLines: 0,
+      summary: String(summary || "").slice(0, 220),
+    });
     this.onEvent?.({ type: "transcript_dirty", convId: live.convId });
     this.onEvent?.({ type: "conversations_dirty", convId: live.convId });
     if (this.onTurnCompleted) {

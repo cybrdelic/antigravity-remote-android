@@ -128,6 +128,7 @@ final class SheetsController {
         void setGlassMode(String mode);
         default Models.ConversationItem getOpenConversationItem() { return null; }
         default void onHandoffConversation(String convId, String targetProvider, String targetModel, String prompt) {}
+        default void onTakeoverInAcp(Models.ConversationItem conv) {}
         default void runExtendedGitAction(String convId, String workspace, String action, String filePath, String message, boolean stageAll, String branch, boolean confirm, GitDiffCallback cb) {
             runGitAction(convId, workspace, action, filePath, message, stageAll, cb);
         }
@@ -2383,6 +2384,14 @@ final class SheetsController {
                 host.haptics().tick(v);
                 closeModal();
                 host.onEnterHomeSelectMode(conv.id);
+            }));
+        }
+        boolean isDesktopGemini = !conv.isCodex() && !conv.isClaude() && !"acp".equalsIgnoreCase(conv.source);
+        if (isDesktopGemini) {
+            sheet.addView(overviewRow("fork", "Take over in ACP (Phone Controls)", "Approvals, questions & mid-chat model switch", th.BLUE_TEXT, v -> {
+                host.haptics().confirm(v);
+                closeModal();
+                host.onTakeoverInAcp(conv);
             }));
         }
         sheet.addView(overviewRow("fork", "Continue in another agent", "Codex / Claude / Gemini", th.BLUE_TEXT, v -> {

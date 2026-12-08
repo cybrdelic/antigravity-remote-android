@@ -6,6 +6,8 @@ import path from "node:path";
 import { AcpManager } from "../acp-manager.mjs";
 import { CodexManager, codexConvId } from "../codex-manager.mjs";
 import { ClaudeManager, claudeConvId } from "../claude-manager.mjs";
+import { MessageQueueManager } from "../message-queue.mjs";
+import { buildHandoffPrompt } from "../conversation-tools.mjs";
 
 test("AcpManager handles permission/question requests, emits SSE events, and resolves cleanly", async () => {
   const events = [];
@@ -233,6 +235,55 @@ test("AcpManager persists sessions across restarts and lazily runs session/load 
     assert.equal(calls[1].params.modelId, "gemini-4-neon-high");
     assert.equal(restored.items.length, 1);
     assert.equal(restored.items[0].text, "Hello from disk");
+
+    // Verify ACP search + diff tracking + referencedPaths
+    acp2.handleSessionUpdate({
+      sessionId: "raw_persist",
+      update: {
+        sessionUpdate: "tool_call",
+        toolCallId: "tc_diff_1",
+        kind: "edit",
+        title: "Edit MainActivity.java",
+        locations: [{ path: "src/MainActivity.java" }],
+        content: [{ type: "diff", path: "src/MainActivity.java", oldText: "oldA\noldB", newText: "newA\nnewB\nnewC" }],
+      },
+    });
+    const trAcp = acp2.getTranscriptPayload("acp:raw_persist");
+    assert.equal(trAcp.filesChanged.length, 1);
+    assert.equal(trAcp.filesChanged[0].addedLines, 3);
+    assert.equal(trAcp.filesChanged[0].removedLines, 2);
+    assert.ok(trAcp.referencedPaths.includes("src/MainActivity.java"));
+    const searchHits = acp2.search("Hello from disk");
+    assert.equal(searchHits.length, 1);
+    assert.equal(searchHits[0].providerLabel, "Gemini (ACP)");
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("MessageQueueManager supports transient retry backoff and buildHandoffPrompt reads .items", () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "cybr-q-retry-"));
+  try {
+    const mq = new MessageQueueManager(path.join(dir, "queues.json"));
+    const enq = mq.enqueue("conv_1", { prompt: "Run tests" });
+    const popped1 = mq.popItem("conv_1");
+    const r1 = mq.recordRetryOrPause("conv_1", popped1, { error: "ETIMEDOUT", maxAttempts: 3, baseDelayMs: 4000 });
+    assert.equal(r1.paused, false);
+    assert.equal(r1.attempts, 1);
+    assert.equal(mq.canAttempt("conv_1"), false); // Waiting for backoff window
+
+    const popped2 = mq.popItem("conv_1", popped1.id);
+    const r2 = mq.recordRetryOrPause("conv_1", { ...popped2, attempts: 2 }, { error: "Still failing", maxAttempts: 3, baseDelayMs: 4000 });
+    assert.equal(r2.paused, true);
+    assert.equal(r2.attempts, 3);
+
+    const handoff = buildHandoffPrompt({
+      sourceTitle: "Hydrogen Thread",
+      sourceProvider: "Antigravity Gemini",
+      transcript: { items: [{ kind: "user", text: "[MOBILE_USER] Check auth" }, { kind: "assistant", text: "Verified token flow." }] },
+    });
+    assert.match(handoff, /- User: Check auth/);
+    assert.match(handoff, /- Assistant: Verified token flow\./);
   } finally {
     fs.rmSync(dir, { recursive: true, force: true });
   }
