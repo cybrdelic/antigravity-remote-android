@@ -54,7 +54,7 @@ function Sync-LsEnvFromEnvironment {
             csrfToken = $tok
             updatedAt = (Get-Date).ToUniversalTime().ToString("o")
         } | ConvertTo-Json
-        Set-Content -Path $lsEnvPath -Value $payload -Encoding UTF8
+        [System.IO.File]::WriteAllText($lsEnvPath, $payload, (New-Object System.Text.UTF8Encoding $false))
         return $true
     } catch {
         return $false

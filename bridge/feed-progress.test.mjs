@@ -578,7 +578,7 @@ test("gemini-helpers resolve direct exe, reload updated ls-env, map placeholders
     assert.equal(seeded.lsAddress, "127.0.0.1:3001");
     assert.equal(seeded.csrfToken, "tokA");
     const laterTime = new Date(Date.now() + 3000);
-    await fsp.writeFile(seededEnvPath, JSON.stringify({ lsAddress: "127.0.0.1:3002", csrfToken: "tokB" }), "utf8");
+    await fsp.writeFile(seededEnvPath, "\uFEFF" + JSON.stringify({ lsAddress: "127.0.0.1:3002", csrfToken: "tokB" }), "utf8");
     await fsp.utimes(seededEnvPath, laterTime, laterTime);
     const hotReloaded = readLiveLsEnv(seededEnvPath, { env: staleProcessEnv, prevState: seeded, force: true });
     assert.equal(hotReloaded.lsAddress, "127.0.0.1:3002");

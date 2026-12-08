@@ -80,7 +80,7 @@ export function readLiveLsEnv(
     try {
       let existing = null;
       if (existsSync(lsEnvPath)) {
-        existing = JSON.parse(readFileSync(lsEnvPath, "utf8"));
+        existing = JSON.parse(String(readFileSync(lsEnvPath, "utf8") || "").replace(/^\uFEFF/, ""));
       }
       if (!existing || existing.lsAddress !== envAddr || existing.csrfToken !== envToken) {
         writeFileSync(
@@ -102,7 +102,7 @@ export function readLiveLsEnv(
   let csrfToken = "";
   try {
     if (existsSync(lsEnvPath)) {
-      const saved = JSON.parse(readFileSync(lsEnvPath, "utf8"));
+      const saved = JSON.parse(String(readFileSync(lsEnvPath, "utf8") || "").replace(/^\uFEFF/, ""));
       lsAddress = saved?.lsAddress || "";
       csrfToken = saved?.csrfToken || "";
     }
