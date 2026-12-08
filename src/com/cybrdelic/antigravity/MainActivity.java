@@ -2634,10 +2634,15 @@ public class MainActivity extends Activity implements SheetsController.Host {
             boolean busyNow = existingChat && "reply".equals(composerTarget) && !waitingNow
                 && activeTranscript != null && activeTranscript.conversation != null
                 && activeTranscript.conversation.isRunning();
+            boolean isDesktopCtx = activeTranscript != null && activeTranscript.conversation != null
+                && !activeTranscript.conversation.isCodex() && !activeTranscript.conversation.isClaude()
+                && !"acp".equalsIgnoreCase(activeTranscript.conversation.source);
             if (!existingChat || "new".equals(composerTarget)) {
                 chatInput.setHint("Start a new chat (@ files, / actions)\u2026");
             } else if (waitingNow) {
-                chatInput.setHint("Waiting for answer \u00b7 reply below or continue in ACP\u2026");
+                chatInput.setHint(isDesktopCtx
+                    ? "Waiting for answer \u00b7 reply below or continue in ACP\u2026"
+                    : "Approval or answer needed above\u2026");
             } else if (busyNow) {
                 chatInput.setHint("Agent working \u00b7 message will queue automatically\u2026");
             } else if ("reply".equals(composerTarget)) {

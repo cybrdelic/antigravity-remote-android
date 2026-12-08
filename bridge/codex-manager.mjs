@@ -611,6 +611,7 @@ export class CodexManager {
     exe = "",
     timeoutMs = 18000,
     annotations = null,
+    providerSettings = null,
     onRateLimits = null,
     onTurnCompleted = null,
     onEvent = null,
@@ -619,6 +620,7 @@ export class CodexManager {
     this.exe = String(exe || "").trim();
     this.timeoutMs = timeoutMs;
     this.annotations = annotations;
+    this.providerSettings = providerSettings;
     this.onRateLimits = onRateLimits;
     this.onTurnCompleted = onTurnCompleted;
     this.onEvent = onEvent;
@@ -840,18 +842,69 @@ export class CodexManager {
     }
   }
 
+  #resolveEffectiveApprovalMode(live, explicitMode = "") {
+    const convId = live?.convId || "";
+    const annAppr = convId ? this.annotations?.get(convId)?.approvalMode : "";
+    const provAppr = this.providerSettings?.resolveApprovalMode?.("codex") || "";
+    return normalizeApprovalMode(explicitMode, "")
+      || normalizeApprovalMode(annAppr, "")
+      || normalizeApprovalMode(live?.approvalMode, "")
+      || normalizeApprovalMode(provAppr, "");
+  }
+
+  #autoApprovePendingApprovals(live) {
+    if (!live?.pendingPermissions?.size) return 0;
+    let count = 0;
+    for (const [reqId, rec] of Array.from(live.pendingPermissions.entries())) {
+      if (rec.kind === "question") continue;
+      live.pendingPermissions.delete(reqId);
+      count++;
+      try {
+        this.sendRaw({
+          jsonrpc: "2.0",
+          id: rec.rawRpcId,
+          result: { decision: "acceptForSession" },
+        });
+      } catch {}
+    }
+    if (count > 0) {
+      this.invalidateTranscript(live.rawId);
+      live.currentFocus = "Resuming after approval…";
+      this.#emitProgressEvents(live, true);
+    }
+    return count;
+  }
+
+  async syncProviderDefaults() {
+    for (const live of this.liveByRawId.values()) {
+      const effective = this.#resolveEffectiveApprovalMode(live);
+      if (!effective) continue;
+      live.approvalMode = effective;
+      const mapped = approvalToCodex(effective);
+      live.approvalPolicy = mapped.approvalPolicy;
+      live.sandbox = mapped.sandbox;
+      if (effective === "yolo") {
+        this.#autoApprovePendingApprovals(live);
+      }
+    }
+  }
+
   ensureLiveSession(rawId) {
     let live = this.liveByRawId.get(rawId);
     if (!live) {
       const meta = this.metaByRawId.get(rawId) || {};
+      const convId = codexConvId(rawId);
+      const annAppr = normalizeApprovalMode(this.annotations?.get(convId)?.approvalMode, "");
+      const mapped = annAppr ? approvalToCodex(annAppr) : null;
       live = {
         rawId,
-        convId: codexConvId(rawId),
+        convId,
         cwd: meta.cwd || "",
         model: meta.model || "",
         reasoningEffort: meta.reasoningEffort || "",
-        approvalPolicy: meta.approvalPolicy || "on-request",
-        sandbox: meta.sandbox || "workspace-write",
+        approvalMode: annAppr,
+        approvalPolicy: mapped?.approvalPolicy || meta.approvalPolicy || "on-request",
+        sandbox: mapped?.sandbox || meta.sandbox || "workspace-write",
         activeTurnId: "",
         running: false,
         activeStartedMs: 0,
@@ -905,6 +958,16 @@ export class CodexManager {
     const live = rawId ? this.ensureLiveSession(rawId) : null;
 
     if ((method === "item/commandExecution/requestApproval" || method === "item/fileChange/requestApproval") && live) {
+      if (this.#resolveEffectiveApprovalMode(live) === "yolo") {
+        try {
+          this.sendRaw({
+            jsonrpc: "2.0",
+            id: msg.id,
+            result: { decision: "acceptForSession" },
+          });
+        } catch {}
+        return;
+      }
       const requestId = String(msg.id);
       const isCmd = method === "item/commandExecution/requestApproval";
       const title = isCmd
@@ -1198,7 +1261,10 @@ export class CodexManager {
     const inferredApproval = live?.approvalPolicy === "never"
       ? (live?.sandbox === "danger-full-access" ? "yolo" : "auto")
       : (live?.sandbox === "read-only" ? "plan" : "ask");
-    const approvalMode = normalizeApprovalMode(ann.approvalMode) || inferredApproval;
+    const approvalMode = normalizeApprovalMode(ann.approvalMode)
+      || normalizeApprovalMode(live?.approvalMode)
+      || normalizeApprovalMode(this.providerSettings?.resolveApprovalMode?.("codex"), "")
+      || inferredApproval;
     const isArchived = archivedOverride !== null
       ? Boolean(archivedOverride)
       : (ann.archived !== undefined ? Boolean(ann.archived) : false);
@@ -1681,12 +1747,12 @@ export class CodexManager {
     const meta = this.metaByRawId.get(rawId) || {};
     const safeModel = sanitizeCodexModel(model);
     const effectiveModel = safeModel || sanitizeCodexModel(live.model);
-    const normApproval = normalizeApprovalMode(approvalMode);
+    const normApproval = this.#resolveEffectiveApprovalMode(live, approvalMode);
     const { approvalPolicy, sandbox } = normApproval
       ? approvalToCodex(normApproval)
       : { approvalPolicy: live.approvalPolicy || "on-request", sandbox: live.sandbox || "workspace-write" };
 
-    if (!live.loadedOnServer || (normApproval && sandbox !== live.sandbox)) {
+    if (!live.loadedOnServer || (normApproval && (sandbox !== live.sandbox || approvalPolicy !== live.approvalPolicy))) {
       await this.sendRequest("thread/resume", {
         threadId: rawId,
         excludeTurns: true,
@@ -1700,7 +1766,8 @@ export class CodexManager {
 
     if (safeModel) live.model = safeModel;
     if (reasoningEffort) live.reasoningEffort = reasoningEffort;
-    if (approvalMode) {
+    if (normApproval) {
+      live.approvalMode = normApproval;
       live.approvalPolicy = approvalPolicy;
       live.sandbox = sandbox;
     }
@@ -1870,6 +1937,9 @@ export class CodexManager {
         const mapped = approvalToCodex(norm);
         live.approvalPolicy = mapped.approvalPolicy;
         live.sandbox = mapped.sandbox;
+        if (norm === "yolo") {
+          this.#autoApprovePendingApprovals(live);
+        }
       }
     }
     const saved = this.annotations?.update(convId, patch) || patch;

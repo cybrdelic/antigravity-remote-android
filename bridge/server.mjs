@@ -199,12 +199,14 @@ feedCoordinator.watchDirectory({
 const codexManager = new CodexManager({
   exe: nativeHistoryConfig.codexExecutable || "",
   annotations: providerAnnotations,
+  providerSettings,
   onTurnCompleted: (convId) => scheduleQueueDrain(convId, 200),
   onEvent: handleBridgeEvent,
 });
 const claudeManager = new ClaudeManager({
   executable: nativeHistoryConfig.claudeEnabled === true ? (nativeHistoryConfig.claudeExecutable || "") : "",
   annotations: providerAnnotations,
+  providerSettings,
   onTurnCompleted: (convId) => scheduleQueueDrain(convId, 200),
   onEvent: handleBridgeEvent,
 });
@@ -1377,6 +1379,10 @@ async function handleUsageAndModelRoute(req, res, url, pathname) {
     if (req.method === "PATCH" || req.method === "PUT" || req.method === "POST") {
       const body = await readJsonBody(req);
       providerSettings.update(body);
+      await Promise.allSettled([
+        claudeManager.syncProviderDefaults?.(),
+        codexManager.syncProviderDefaults?.(),
+      ]);
       const snap = providerSettings.getSnapshot(runtimeInfo);
       sseHub.emit("settings_dirty", snap);
       sendJson(res, 200, { ok: true, ...snap });

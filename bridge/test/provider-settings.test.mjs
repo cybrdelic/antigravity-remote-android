@@ -192,3 +192,134 @@ test("ClaudeManager #handleCanUseTool handles AskUserQuestion without qs Referen
   assert.equal(decision.updatedInput.answers["Delete old folders?"], "Yes");
   stopStream?.();
 });
+
+test("ClaudeManager inherits annotations/providerSettings YOLO on omitted sendMessage, resolves pending approvals, tracks live steps DONE, and deduplicates disk vs live turn", async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "cybr-claude-yolo-live-"));
+  const store = new ProviderSettingsStore(path.join(dir, "provider-settings.json"));
+  const { ProviderAnnotations } = await import("../provider-annotations.mjs");
+  const { claudeConvId } = await import("../claude-manager.mjs");
+  const annotations = new ProviderAnnotations(path.join(dir, "annotations.json"));
+
+  try {
+    store.update({ provider: "claude", settings: { approvalMode: "yolo" } });
+    let sdkOpts = null;
+    let pushMsg = null;
+    let finishStream = null;
+    const diskMessages = [];
+
+    const rawId = "de".repeat(16);
+    const convId = claudeConvId(rawId);
+    annotations.update(convId, { approvalMode: "yolo" });
+
+    const claude = new ClaudeManager({
+      executable: process.execPath,
+      annotations,
+      providerSettings: store,
+    });
+    claude.registerSessionMeta({
+      sessionId: rawId,
+      cwd: dir,
+      summary: "Branch work",
+      lastModified: Date.now(),
+    });
+    claude.loadSdk = async () => ({
+      listSessions: async () => [],
+      getSessionInfo: async () => ({ sessionId: rawId, cwd: dir, summary: "Branch work", lastModified: Date.now() }),
+      getSessionMessages: async () => diskMessages,
+      query({ options }) {
+        sdkOpts = options;
+        const q = [];
+        let wake = null;
+        pushMsg = (m) => { q.push(m); wake?.(); };
+        async function* gen() {
+          while (true) {
+            if (q.length) {
+              const next = q.shift();
+              if (next === "__END__") return;
+              yield next;
+              continue;
+            }
+            await new Promise((r) => { wake = r; });
+            wake = null;
+          }
+        }
+        finishStream = () => pushMsg("__END__");
+        const it = gen();
+        it.setModel = async () => {};
+        it.setPermissionMode = async (m) => { sdkOpts._switchedMode = m; };
+        it.applyFlagSettings = async () => {};
+        it.interrupt = async () => { finishStream?.(); };
+        return it;
+      },
+    });
+
+    // Send "Continue" without explicit approvalMode: must inherit YOLO & pass bypassPermissions
+    await claude.sendMessage(convId, { text: "Continue from where you stopped" });
+    assert.equal(sdkOpts.permissionMode, "bypassPermissions");
+
+    const allowDecision = await sdkOpts.canUseTool("Bash", { command: "python x.py > out.txt" }, {
+      toolUseID: "tool_bash_redir",
+      decisionReason: "A file redirect in this command can't be checked before it runs",
+    });
+    assert.equal(allowDecision.behavior, "allow");
+
+    // Multi-block streaming text inserts paragraph separation; tool_use -> tool_result marks step DONE
+    pushMsg({ type: "stream_event", event: { type: "content_block_start", content_block: { type: "text" } } });
+    pushMsg({ type: "stream_event", event: { type: "content_block_delta", delta: { type: "text_delta", text: "First step done." } } });
+    pushMsg({ type: "stream_event", event: { type: "content_block_start", content_block: { type: "tool_use", id: "tu_live_1", name: "Bash" } } });
+    pushMsg({ type: "assistant", message: { role: "assistant", content: [{ type: "tool_use", id: "tu_live_1", name: "Bash", input: { command: "echo ok", description: "Run check" } }] } });
+    await new Promise((r) => setTimeout(r, 20));
+
+    let tr = await claude.getTranscriptPayload(convId, { limit: 16 });
+    assert.equal(tr.items.filter((i) => i.kind === "assistant").length, 1);
+    assert.equal(tr.items.at(-1).activity.steps[0].status, "RUNNING");
+    assert.equal(tr.items.at(-1).activity.steps[0].summary, "Run check");
+
+    // tool_result arrives AND disk already flushed the assistant item: must NOT duplicate assistant item and must mark step DONE
+    pushMsg({ type: "user", message: { role: "user", content: [{ type: "tool_result", tool_use_id: "tu_live_1", content: "ok" }] } });
+    pushMsg({ type: "stream_event", event: { type: "content_block_start", content_block: { type: "text" } } });
+    pushMsg({ type: "stream_event", event: { type: "content_block_delta", delta: { type: "text_delta", text: "Second paragraph." } } });
+    await new Promise((r) => setTimeout(r, 20));
+
+    const liveObj = claude.liveByRawId.get(rawId);
+    assert.equal(liveObj.liveAssistant.text, "First step done.\n\nSecond paragraph.");
+    assert.equal(liveObj.liveAssistant.steps[0].status, "DONE");
+
+    diskMessages.push(
+      { type: "user", uuid: "u_disk", timestamp: new Date().toISOString(), message: { role: "user", content: "Continue from where you stopped" } },
+      {
+        type: "assistant",
+        uuid: "a_disk",
+        timestamp: new Date().toISOString(),
+        message: {
+          role: "assistant",
+          model: "claude-opus-4-6",
+          content: [
+            { type: "text", text: "First step done." },
+            { type: "tool_use", id: "tu_live_1", name: "Bash", input: { command: "echo ok", description: "Run check" } },
+          ],
+        },
+      },
+      { type: "user", uuid: "u_tr", timestamp: new Date().toISOString(), message: { role: "user", content: [{ type: "tool_result", tool_use_id: "tu_live_1", content: "ok" }] } },
+    );
+
+    tr = await claude.getTranscriptPayload(convId, { limit: 16 });
+    assert.equal(tr.items.length, 2); // 1 user + 1 merged live assistant (no duplicate second assistant!)
+    assert.equal(tr.items[1].isLive, true);
+    assert.equal(tr.items[1].activity.steps.length, 1);
+    assert.equal(tr.items[1].activity.steps[0].status, "DONE");
+
+    // If a chat was switched from ask -> yolo while a non-question Bash approval was pending, setSessionConfig auto-approves it
+    await claude.setSessionConfig(convId, { approvalMode: "ask" });
+    const pendingBash = sdkOpts.canUseTool("Bash", { command: "ls" }, { toolUseID: "tu_wait" });
+    assert.equal(liveObj.pendingPermissions.size, 1);
+    await claude.setSessionConfig(convId, { approvalMode: "yolo" });
+    const autoResolved = await pendingBash;
+    assert.equal(autoResolved.behavior, "allow");
+    assert.equal(liveObj.pendingPermissions.size, 0);
+
+    finishStream?.();
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});

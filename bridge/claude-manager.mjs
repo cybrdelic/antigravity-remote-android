@@ -8,6 +8,7 @@ import {
   claudeRichItems,
   detectClaudeExternalActivity,
   extractClaudeMainChainFromJsonl,
+  mapClaudeToolUse,
   resolveClaudeSessionJsonlPath,
   safeMarkdown,
 } from "./claude-rich-history.mjs";
@@ -135,6 +136,7 @@ export class ClaudeManager {
     executable = "",
     timeoutMs = 15000,
     annotations = null,
+    providerSettings = null,
     onRateLimits = null,
     onTurnCompleted = null,
     onEvent = null,
@@ -143,6 +145,7 @@ export class ClaudeManager {
     this.executable = String(executable || "").trim();
     this.timeoutMs = timeoutMs;
     this.annotations = annotations;
+    this.providerSettings = providerSettings;
     this.onRateLimits = onRateLimits;
     this.onTurnCompleted = onTurnCompleted;
     this.onEvent = onEvent;
@@ -290,17 +293,73 @@ export class ClaudeManager {
     return this.#resolveCompleteMessages(rawId, sdkMsgs, cwd);
   }
 
+  #newLiveAssistantState(nowMs = Date.now()) {
+    return { startedMs: nowMs, text: "", thinking: "", steps: [], stepsById: new Map() };
+  }
+
+  #resolveEffectiveApprovalMode(live, explicitMode = "") {
+    const convId = live?.convId || "";
+    const annAppr = convId ? this.annotations?.get(convId)?.approvalMode : "";
+    const provAppr = this.providerSettings?.resolveApprovalMode?.("claude") || "";
+    return normalizeApprovalMode(explicitMode, "")
+      || normalizeApprovalMode(annAppr, "")
+      || normalizeApprovalMode(live?.approvalMode, "")
+      || normalizeApprovalMode(provAppr, "")
+      || "ask";
+  }
+
+  #autoApprovePendingApprovals(live) {
+    if (!live?.pendingPermissions?.size) return 0;
+    let count = 0;
+    for (const [reqId, perm] of Array.from(live.pendingPermissions.entries())) {
+      if (perm.kind === "question") continue;
+      live.pendingPermissions.delete(reqId);
+      count++;
+      try {
+        perm.resolve?.({
+          behavior: "allow",
+          updatedInput: perm.input || {},
+          toolUseID: perm.toolUseID,
+        });
+      } catch {}
+    }
+    if (count > 0) {
+      live.currentFocus = "Working…";
+      this.#emitProgressEvents(live, true);
+    }
+    return count;
+  }
+
+  async syncProviderDefaults() {
+    const tasks = [];
+    for (const live of this.liveByRawId.values()) {
+      const effective = this.#resolveEffectiveApprovalMode(live);
+      if (effective !== live.approvalMode) {
+        live.approvalMode = effective;
+        if (live.query) {
+          tasks.push(live.query.setPermissionMode(approvalToClaude(effective)).catch(() => {}));
+        }
+      }
+      if (effective === "yolo") {
+        this.#autoApprovePendingApprovals(live);
+      }
+    }
+    if (tasks.length) await Promise.allSettled(tasks);
+  }
+
   ensureLiveSession(rawId) {
     let live = this.liveByRawId.get(rawId);
     if (!live) {
       const meta = this.metaByRawId.get(rawId) || {};
+      const convId = claudeConvId(rawId);
+      const annAppr = normalizeApprovalMode(this.annotations?.get(convId)?.approvalMode, "");
       live = {
         rawId,
-        convId: claudeConvId(rawId),
+        convId,
         cwd: meta.cwd || os.homedir(),
         model: "",
         effort: "",
-        approvalMode: "ask",
+        approvalMode: annAppr,
         running: false,
         activeStartedMs: 0,
         lastListDirtyEmitMs: 0,
@@ -358,7 +417,7 @@ export class ClaudeManager {
       || sanitizeClaudeCodeModel(live?.model, usage?.activeModel || safeDef)
       || "opus";
     const effort = ann.effort || live?.effort || "";
-    const approvalMode = ann.approvalMode || live?.approvalMode || "ask";
+    const approvalMode = this.#resolveEffectiveApprovalMode(live || { convId });
     const isArchived = archivedOverride !== null
       ? Boolean(archivedOverride)
       : (ann.archived !== undefined ? Boolean(ann.archived) : Boolean(info.archived));
@@ -614,23 +673,53 @@ export class ClaudeManager {
       }
       if (live.liveAssistant) {
         const la = live.liveAssistant;
-        items.push({
-          kind: "assistant",
-          timestamp: live.updateTime,
-          model: live.model || rich.usageSummary.activeModel || "claude",
-          text: la.text,
-          isLive: true,
-          wasStopped: false,
-          activity: {
-            durationSec: Math.max(1, Math.round((Date.now() - la.startedMs) / 1000)),
-            exploredCount: la.steps.filter((s) => s.isReadOnly).length,
-            thoughts: la.thinking ? [la.thinking] : [],
-            steps: [...la.steps],
-          },
-          filesChanged: [],
-          artifacts: [],
-          media: [],
-        });
+        const cleanLiveSteps = la.steps.map(({ id: _id, ...rest }) => ({ ...rest }));
+        const lastItem = items.at(-1);
+        if (lastItem?.kind === "assistant") {
+          lastItem.isLive = true;
+          lastItem.wasStopped = false;
+          if (!lastItem.activity) {
+            lastItem.activity = { durationSec: 1, exploredCount: 0, thoughts: [], steps: [] };
+          }
+          const diskSteps = Array.isArray(lastItem.activity.steps) ? lastItem.activity.steps : [];
+          const diskStepIds = new Set(diskSteps.map((s) => s.name).filter(Boolean));
+          for (const ls of cleanLiveSteps) {
+            if (ls.name && diskStepIds.has(ls.name)) continue;
+            if (!ls.name && cleanLiveSteps.length <= diskSteps.length) continue;
+            diskSteps.push(ls);
+            if (ls.name) diskStepIds.add(ls.name);
+          }
+          lastItem.activity.steps = diskSteps;
+          lastItem.activity.exploredCount = diskSteps.filter((s) => s.isReadOnly).length;
+          lastItem.activity.durationSec = Math.max(
+            Number(lastItem.activity.durationSec || 0),
+            Math.max(1, Math.round((Date.now() - la.startedMs) / 1000)),
+          );
+          if ((!lastItem.activity.thoughts || !lastItem.activity.thoughts.length) && la.thinking) {
+            lastItem.activity.thoughts = [la.thinking];
+          }
+          if ((!lastItem.text || la.text.length > lastItem.text.length + 12) && la.text) {
+            lastItem.text = la.text;
+          }
+        } else {
+          items.push({
+            kind: "assistant",
+            timestamp: live.updateTime,
+            model: live.model || rich.usageSummary.activeModel || "claude",
+            text: la.text,
+            isLive: true,
+            wasStopped: false,
+            activity: {
+              durationSec: Math.max(1, Math.round((Date.now() - la.startedMs) / 1000)),
+              exploredCount: cleanLiveSteps.filter((s) => s.isReadOnly).length,
+              thoughts: la.thinking ? [la.thinking] : [],
+              steps: cleanLiveSteps,
+            },
+            filesChanged: [],
+            artifacts: [],
+            media: [],
+          });
+        }
       }
     }
 
@@ -772,6 +861,7 @@ export class ClaudeManager {
 
   async #ensureLiveQuery(live, { model, reasoningEffort, approvalMode, isNewSession = false }) {
     const safeRequestedModel = sanitizeClaudeCodeModel(model);
+    const effectiveApproval = this.#resolveEffectiveApprovalMode(live, approvalMode);
     if (live.query) {
       if (safeRequestedModel && safeRequestedModel !== live.model) {
         live.model = safeRequestedModel;
@@ -781,9 +871,9 @@ export class ClaudeManager {
         live.effort = reasoningEffort;
         await live.query.applyFlagSettings({ effortLevel: reasoningEffort }).catch(() => {});
       }
-      if (approvalMode && approvalMode !== live.approvalMode) {
-        live.approvalMode = approvalMode;
-        await live.query.setPermissionMode(approvalToClaude(approvalMode)).catch(() => {});
+      if (effectiveApproval && effectiveApproval !== live.approvalMode) {
+        live.approvalMode = effectiveApproval;
+        await live.query.setPermissionMode(approvalToClaude(effectiveApproval)).catch(() => {});
       }
       return;
     }
@@ -796,11 +886,11 @@ export class ClaudeManager {
       sanitizeClaudeCodeModel(live.model, this.#safeDefaultModel(defaults))
     ) || "opus";
     const chosenEffort = reasoningEffort || live.effort || defaults.effort || "";
-    const mode = approvalToClaude(approvalMode || live.approvalMode || "ask");
+    const mode = approvalToClaude(effectiveApproval);
 
     live.model = chosenModel;
     live.effort = chosenEffort;
-    if (approvalMode) live.approvalMode = approvalMode;
+    live.approvalMode = effectiveApproval;
 
     const queue = createPromptQueue();
     const abortController = new AbortController();
@@ -844,7 +934,7 @@ export class ClaudeManager {
     const signal = opts?.signal;
     const isQuestion = toolName === "AskUserQuestion";
     const qs = isQuestion && Array.isArray(input?.questions) ? input.questions : [];
-    if (!isQuestion && normalizeApprovalMode(live.approvalMode) === "yolo") {
+    if (!isQuestion && this.#resolveEffectiveApprovalMode(live) === "yolo") {
       return Promise.resolve({ behavior: "allow", updatedInput: input || {}, toolUseID: opts?.toolUseID });
     }
 
@@ -978,10 +1068,15 @@ export class ClaudeManager {
         if (msg.type === "stream_event" && msg.event) {
           const ev = msg.event;
           if (!live.liveAssistant) {
-            live.liveAssistant = { startedMs: Date.now(), text: "", thinking: "", steps: [] };
+            live.liveAssistant = this.#newLiveAssistantState();
           }
+          if (!live.liveAssistant.stepsById) live.liveAssistant.stepsById = new Map();
           let isStepStart = false;
-          if (ev.type === "content_block_delta" && ev.delta) {
+          if (ev.type === "content_block_start" && ev.content_block?.type === "text") {
+            if (live.liveAssistant.text.length > 0 && !/\s$/.test(live.liveAssistant.text)) {
+              live.liveAssistant.text += "\n\n";
+            }
+          } else if (ev.type === "content_block_delta" && ev.delta) {
             if (ev.delta.type === "text_delta" && ev.delta.text) {
               live.liveAssistant.text += ev.delta.text;
               live.lastReplySnippet = clip(live.liveAssistant.text.replace(/\s+/g, " "), 140);
@@ -991,21 +1086,82 @@ export class ClaudeManager {
               live.currentFocus = "Thinking…";
             }
           } else if (ev.type === "content_block_start" && ev.content_block?.type === "tool_use") {
+            const blockId = String(ev.content_block.id || "");
             const name = String(ev.content_block.name || "tool");
             live.lastTool = name;
             live.currentFocus = `Running ${name}…`;
-            live.liveAssistant.steps.push({
+            const step = mapClaudeToolUse({
+              id: blockId,
               name,
-              kind: name === "Bash" ? "command" : (name === "Read" ? "read" : (name === "Edit" || name === "Write" ? "edit" : "tool")),
-              label: name,
-              summary: `Using ${name}…`,
-              status: "RUNNING",
-              startedMs: Date.now(),
-              isReadOnly: name === "Read" || name === "Grep" || name === "Glob",
+              input: ev.content_block.input || {},
             });
+            step.id = blockId;
+            step.status = "RUNNING";
+            step.startedMs = Date.now();
+            if (!step.summary || step.summary === "Tool call" || step.summary === "Shell command") {
+              step.summary = `Running ${name}…`;
+            }
+            live.liveAssistant.steps.push(step);
+            if (blockId) live.liveAssistant.stepsById.set(blockId, step);
             isStepStart = true;
           }
           this.#emitProgressEvents(live, isStepStart);
+          continue;
+        }
+
+        if (msg.type === "assistant" && Array.isArray(msg.message?.content)) {
+          if (!live.liveAssistant) {
+            live.liveAssistant = this.#newLiveAssistantState();
+          }
+          if (!live.liveAssistant.stepsById) live.liveAssistant.stepsById = new Map();
+          let changed = false;
+          for (const b of msg.message.content) {
+            if (b?.type !== "tool_use") continue;
+            const blockId = String(b.id || "");
+            const mapped = mapClaudeToolUse(b);
+            const existing = blockId ? live.liveAssistant.stepsById.get(blockId) : null;
+            if (existing) {
+              Object.assign(existing, {
+                kind: mapped.kind,
+                label: mapped.label,
+                summary: mapped.summary,
+                filePath: mapped.filePath,
+                fileName: mapped.fileName,
+                isReadOnly: mapped.isReadOnly,
+                addedLines: mapped.addedLines,
+                removedLines: mapped.removedLines,
+                diffSnippet: mapped.diffSnippet,
+                args: mapped.args,
+                questions: mapped.questions,
+              });
+              changed = true;
+            } else {
+              mapped.id = blockId;
+              mapped.status = "RUNNING";
+              mapped.startedMs = Date.now();
+              live.liveAssistant.steps.push(mapped);
+              if (blockId) live.liveAssistant.stepsById.set(blockId, mapped);
+              changed = true;
+            }
+          }
+          if (changed) this.#emitProgressEvents(live, false);
+          continue;
+        }
+
+        if (msg.type === "user" && Array.isArray(msg.message?.content)) {
+          if (live.liveAssistant?.stepsById) {
+            let resolvedStep = false;
+            for (const b of msg.message.content) {
+              if (b?.type !== "tool_result" || !b.tool_use_id) continue;
+              const target = live.liveAssistant.stepsById.get(String(b.tool_use_id));
+              if (target) {
+                target.status = b.is_error ? "ERROR" : "DONE";
+                target.durationSec = Math.max(1, Math.round((Date.now() - (target.startedMs || Date.now())) / 1000));
+                resolvedStep = true;
+              }
+            }
+            if (resolvedStep) this.#emitProgressEvents(live, true);
+          }
           continue;
         }
 
@@ -1186,7 +1342,7 @@ export class ClaudeManager {
     live.stoppedMidTurn = false;
     live.stopReason = "";
     live.liveUserPrompt = String(text || "");
-    live.liveAssistant = { startedMs: Date.now(), text: "", thinking: "", steps: [] };
+    live.liveAssistant = this.#newLiveAssistantState();
     live.currentFocus = "Thinking…";
     live.updateTime = new Date().toISOString();
     this.externalStateByRawId.delete(rawId);
@@ -1325,6 +1481,7 @@ export class ClaudeManager {
       if (live) {
         live.approvalMode = norm;
         if (live.query) await live.query.setPermissionMode(approvalToClaude(norm)).catch(() => {});
+        if (norm === "yolo") this.#autoApprovePendingApprovals(live);
       }
     }
     const saved = this.annotations?.update(convId, patch) || patch;

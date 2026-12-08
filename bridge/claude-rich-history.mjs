@@ -123,7 +123,7 @@ function buildEditDiff(oldStr, newStr) {
   };
 }
 
-function mapClaudeToolUse(block, ctx) {
+export function mapClaudeToolUse(block, ctx = null) {
   const rawName = plain(block.name, 96) || "Claude tool";
   const input = block.input && typeof block.input === "object" ? block.input : {};
   const name = rawName.replace(/[^a-z0-9_.:/-]/ig, "").slice(0, 64) || "tool";
@@ -160,7 +160,7 @@ function mapClaudeToolUse(block, ctx) {
   if (lower === "read" || lower === "view") {
     const fp = String(input.file_path || input.path || "");
     const fn = fp ? path.basename(fp) : "file";
-    if (fp) ctx.referencedPaths.add(path.normalize(fp));
+    if (fp) ctx?.referencedPaths?.add(path.normalize(fp));
     base.kind = "read";
     base.isReadOnly = true;
     base.label = "Read";
@@ -185,7 +185,7 @@ function mapClaudeToolUse(block, ctx) {
   if (lower === "edit" || lower === "multiedit" || lower === "write" || lower === "notebookedit") {
     const fp = String(input.file_path || input.notebook_path || input.path || "");
     const fn = fp ? path.basename(fp) : "file";
-    if (fp) ctx.referencedPaths.add(path.normalize(fp));
+    if (fp) ctx?.referencedPaths?.add(path.normalize(fp));
     base.kind = "edit";
     base.filePath = fp;
     base.fileName = fn;
@@ -224,7 +224,7 @@ function mapClaudeToolUse(block, ctx) {
     base.diffSnippet = diffSnippet;
     base.args = fp;
 
-    if (fp) {
+    if (fp && ctx?.filesChangedMap) {
       const existing = ctx.filesChangedMap.get(fp) || {
         path: fp,
         name: fn,
@@ -244,14 +244,18 @@ function mapClaudeToolUse(block, ctx) {
     base.isReadOnly = true;
     base.label = "Updated tasks";
     if (Array.isArray(input.todos)) {
-      ctx.activeSteps.length = 0;
-      for (const t of input.todos.slice(0, 20)) {
-        ctx.activeSteps.push({
-          title: String(t?.content || t?.activeForm || ""),
-          status: t?.status === "completed" ? "completed" : (t?.status === "in_progress" ? "running" : "pending"),
-        });
+      if (Array.isArray(ctx?.activeSteps)) {
+        ctx.activeSteps.length = 0;
+        for (const t of input.todos.slice(0, 20)) {
+          ctx.activeSteps.push({
+            title: String(t?.content || t?.activeForm || ""),
+            status: t?.status === "completed" ? "completed" : (t?.status === "in_progress" ? "running" : "pending"),
+          });
+        }
+        base.summary = `${ctx.activeSteps.length} task(s)`;
+      } else {
+        base.summary = `${Math.min(input.todos.length, 20)} task(s)`;
       }
-      base.summary = `${ctx.activeSteps.length} task(s)`;
     } else {
       base.summary = clip(String(input.subject || input.status || rawName), 100);
     }
@@ -266,7 +270,7 @@ function mapClaudeToolUse(block, ctx) {
     const planText = typeof input.plan === "string" ? input.plan : "";
     base.summary = planText ? clip(planText.split(/\r?\n/)[0] || "Plan", 100) : base.label;
     base.output = clip(planText, 4000);
-    if (planText) {
+    if (planText && Array.isArray(ctx?.artifacts)) {
       const art = {
         name: "Claude Implementation Plan",
         title: "Claude Implementation Plan",
