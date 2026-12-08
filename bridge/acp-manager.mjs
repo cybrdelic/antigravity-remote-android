@@ -2,7 +2,7 @@ import { spawn, execFile } from "node:child_process";
 import fs from "node:fs";
 import path from "node:path";
 import os from "node:os";
-import { stringifyCompact as sharedStringifyCompact } from "./shared-utils.mjs";
+import { buildTurnOutcomeEvent, stringifyCompact as sharedStringifyCompact } from "./shared-utils.mjs";
 
 const HOME = os.homedir();
 const DEFAULT_ACP_STORE_FILE = path.join(HOME, ".cybr-remote", "acp-sessions.json");
@@ -329,16 +329,15 @@ export class AcpManager {
     const summary = status === "stopped"
       ? (sess.stopReason || sess.lastReplySnippet || "Stopped before finishing")
       : (sess.lastReplySnippet || "");
-    return {
-      type: "turn_completed",
+    return buildTurnOutcomeEvent({
       convId: sess.id,
       status,
       title: sess.title || "ACP Session",
       filesCount: files.length,
       addedLines,
       removedLines,
-      summary: String(summary || "").slice(0, 220),
-    };
+      summary,
+    });
   }
 
   #emitProgress(sess, immediateList = false, throttleMs = 850) {

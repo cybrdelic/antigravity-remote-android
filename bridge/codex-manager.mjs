@@ -4,7 +4,7 @@ import fsp from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { codexUsage } from "./provider-usage.mjs";
-import { cleanTitle as stripTitle, clip, inferContextLimit, sha32, stringifyCompact, toIsoFromMs, toIsoFromSeconds } from "./shared-utils.mjs";
+import { buildTurnOutcomeEvent, cleanTitle as stripTitle, clip, inferContextLimit, sha32, stringifyCompact, toIsoFromMs, toIsoFromSeconds } from "./shared-utils.mjs";
 
 const CLIENT_INFO = {
   name: "cybrremote",
@@ -1073,16 +1073,15 @@ export class CodexManager {
       const outcomeSummary = (status === "interrupted" || status === "failed")
         ? (live.stopReason || live.lastReplySnippet || "Turn stopped")
         : (live.lastReplySnippet || "");
-      this.onEvent?.({
-        type: "turn_completed",
+      this.onEvent?.(buildTurnOutcomeEvent({
         convId: live.convId,
         status,
-        title: String(meta.title || meta.name || meta.preview || "Codex Thread").slice(0, 72),
+        title: meta.title || meta.name || meta.preview || "Codex Thread",
         filesCount: editedPaths.size,
         addedLines,
         removedLines,
-        summary: String(outcomeSummary || "").slice(0, 220),
-      });
+        summary: outcomeSummary,
+      }));
       this.#emitProgressEvents(live, true);
       if (this.onTurnCompleted) {
         try { this.onTurnCompleted(live.convId, status); } catch {}

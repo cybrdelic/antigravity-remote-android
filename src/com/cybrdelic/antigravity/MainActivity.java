@@ -24,6 +24,7 @@ import android.os.Handler;
 import android.os.Looper;
 import android.speech.RecognizerIntent;
 import android.text.TextUtils;
+import android.util.Log;
 import android.util.TypedValue;
 import android.view.GestureDetector;
 import android.view.Gravity;
@@ -221,7 +222,9 @@ public class MainActivity extends Activity implements SheetsController.Host {
                 main.post(() -> {
                     if (!destroyed) openConversation(openMe);
                 });
-            } catch (Exception ignored) {}
+            } catch (Exception e) {
+                Log.w("CybrRemote", "Pending intent openConversation lookup failed for " + targetConv + ": " + e.getMessage());
+            }
         });
     }
     private GiBackdropView giBackdrop;
@@ -339,7 +342,9 @@ public class MainActivity extends Activity implements SheetsController.Host {
                         remoteSearchResults.addAll(hits);
                         renderHomeList();
                     });
-                } catch (Exception ignored) {}
+                } catch (Exception e) {
+                    Log.w("CybrRemote", "Remote conversation search failed for query \"" + q + "\": " + e.getMessage());
+                }
             });
         }
     };
@@ -1525,26 +1530,7 @@ public class MainActivity extends Activity implements SheetsController.Host {
     }
 
     private void sortConversationsList(List<Models.ConversationItem> list) {
-        Collections.sort(list, new Comparator<Models.ConversationItem>() {
-            @Override
-            public int compare(Models.ConversationItem a, Models.ConversationItem b) {
-                if (a.pinned != b.pinned) return a.pinned ? -1 : 1;
-                if (!homeSortByRecent) {
-                    long ca = Models.parseIsoMs(a.createTime);
-                    long cb = Models.parseIsoMs(b.createTime);
-                    if (ca <= 0L) ca = Models.parseIsoMs(a.updateTime);
-                    if (cb <= 0L) cb = Models.parseIsoMs(b.updateTime);
-                    int cmp = Long.compare(cb, ca);
-                    if (cmp != 0) return cmp;
-                } else {
-                    long ua = Models.parseIsoMs(a.updateTime);
-                    long ub = Models.parseIsoMs(b.updateTime);
-                    int cmp = Long.compare(ub, ua);
-                    if (cmp != 0) return cmp;
-                }
-                return a.id.compareTo(b.id);
-            }
-        });
+        MainIoAndExport.sortConversationsList(list, homeSortByRecent);
     }
 
     private void refreshHomeBlurs() {
@@ -1576,18 +1562,7 @@ public class MainActivity extends Activity implements SheetsController.Host {
     }
 
     private boolean matchesListFilter(Models.ConversationItem c, long todayStartMs) {
-        if ("today".equals(listFilter) && !Models.isConversationToday(c, todayStartMs)) return false;
-        if ("running".equals(listFilter) && !c.isRunning()) return false;
-        if ("attention".equals(listFilter) && !c.isNeedsAttention()) return false;
-        if ("stopped".equals(listFilter) && !c.isStopped()) return false;
-        if ("codex".equals(listFilter) && !c.isCodex()) return false;
-        if ("claude".equals(listFilter) && !c.isClaude()) return false;
-        if ("gemini".equals(listFilter) && (c.isCodex() || c.isClaude())) return false;
-        if ("pinned".equals(listFilter) && !c.pinned) return false;
-        if ("starred".equals(listFilter) && !c.starred) return false;
-        if ("archived".equals(listFilter) && !c.archived) return false;
-        if (!"archived".equals(listFilter) && c.archived) return false;
-        return true;
+        return MainIoAndExport.matchesListFilter(c, listFilter, todayStartMs);
     }
 
     private void renderHomeListInternal() {
@@ -2727,7 +2702,9 @@ public class MainActivity extends Activity implements SheetsController.Host {
                             cachedWorkspaceFiles.addAll(listing.files);
                             if (chatInput != null) updateAutocompleteMenu(chatInput.getText().toString());
                         });
-                    } catch (Exception ignored) {}
+                    } catch (Exception e) {
+                        Log.w("CybrRemote", "Autocomplete file list failed for " + targetId + ": " + e.getMessage());
+                    }
                 });
             }
 
@@ -5139,10 +5116,10 @@ public class MainActivity extends Activity implements SheetsController.Host {
         transcriptExec.execute(() -> {
             try {
                 if (!api.isLastAgyInstalled()) {
-                    try { api.checkHealth(); } catch (Exception ignored) {}
+                    try { api.checkHealth(); } catch (Exception e) { Log.w("CybrRemote", "checkHealth precheck failed: " + e.getMessage()); }
                 }
                 if (api.getCachedProviderModels() == null) {
-                    try { api.getProviderModels(false); } catch (Exception ignored) {}
+                    try { api.getProviderModels(false); } catch (Exception e) { Log.w("CybrRemote", "getProviderModels precheck failed: " + e.getMessage()); }
                 }
                 final List<Models.ConversationItem> active = api.listConversations(false);
                 final List<Models.ConversationItem> arch = "archived".equals(listFilter)
@@ -5244,7 +5221,9 @@ public class MainActivity extends Activity implements SheetsController.Host {
                 if (destroyed || inChatScreen) return;
                 try {
                     api.getTranscript(id, -1);
-                } catch (Exception ignored) {}
+                } catch (Exception e) {
+                    Log.w("CybrRemote", "Prewarm transcript failed for " + id + ": " + e.getMessage());
+                }
             }
         });
     }
@@ -5922,7 +5901,9 @@ public class MainActivity extends Activity implements SheetsController.Host {
                 if (eff != null) body.put("effort", eff);
                 if (appr != null && !appr.isEmpty()) body.put("approvalMode", appr);
                 api.updateConversation(targetConvId, body);
-            } catch (Exception ignored) {}
+            } catch (Exception e) {
+                Log.w("CybrRemote", "syncActiveChatModelToHeaderAndBridge failed for " + targetConvId + ": " + e.getMessage());
+            }
         });
     }
 
@@ -6238,7 +6219,9 @@ public class MainActivity extends Activity implements SheetsController.Host {
                             }
                         });
                     }
-                } catch (Exception ignored) {}
+                } catch (Exception e) {
+                    Log.w("CybrRemote", "Attachment thumbnail fetch failed for " + draftId + ": " + e.getMessage());
+                }
             });
         }
     }
@@ -6552,7 +6535,9 @@ public class MainActivity extends Activity implements SheetsController.Host {
                         updateAutocompleteMenu(chatInput.getText().toString());
                     }
                 });
-            } catch (Exception ignored) {}
+            } catch (Exception e) {
+                Log.w("CybrRemote", "fetchConversationCommands failed for " + convId + ": " + e.getMessage());
+            }
         });
     }
 
@@ -6592,28 +6577,41 @@ public class MainActivity extends Activity implements SheetsController.Host {
         }
     }
 
-    private void performBatchHomeArchive() {
-        if (selectedHomeIds.isEmpty()) return;
-        final List<String> ids = new ArrayList<>(selectedHomeIds);
-        final boolean targetArchive = !"archived".equals(listFilter);
+    private interface BatchHomeOp {
+        void apply(String id) throws Exception;
+    }
+
+    private void runBatchHomeConversationOp(final List<String> ids, final String actionLabel,
+                                            final BatchHomeOp op, final String verbPast) {
         toggleHomeSelectMode(false);
         netExec.execute(() -> {
             int ok = 0;
             for (String id : ids) {
                 try {
-                    JSONObject body = new JSONObject();
-                    body.put("archived", targetArchive);
-                    api.updateConversation(id, body);
+                    op.apply(id);
                     ok++;
-                } catch (Exception ignored) {}
+                } catch (Exception e) {
+                    Log.w("CybrRemote", "Batch " + actionLabel + " failed for " + id + ": " + e.getMessage());
+                }
             }
             final int doneCount = ok;
             main.post(() -> {
                 if (destroyed) return;
-                toast((targetArchive ? "Archived " : "Unarchived ") + doneCount + " chats");
+                toast(verbPast + " " + doneCount + " conversations");
                 fetchConversations(false);
             });
         });
+    }
+
+    private void performBatchHomeArchive() {
+        if (selectedHomeIds.isEmpty()) return;
+        final List<String> ids = new ArrayList<>(selectedHomeIds);
+        final boolean targetArchive = !"archived".equals(listFilter);
+        runBatchHomeConversationOp(ids, targetArchive ? "archive" : "unarchive", id -> {
+            JSONObject body = new JSONObject();
+            body.put("archived", targetArchive);
+            api.updateConversation(id, body);
+        }, targetArchive ? "Archived" : "Unarchived");
     }
 
     private void performBatchHomeDelete() {
@@ -6621,24 +6619,7 @@ public class MainActivity extends Activity implements SheetsController.Host {
         final List<String> ids = new ArrayList<>(selectedHomeIds);
         sheets.showConfirmSheet("Delete " + ids.size() + " conversations?",
             "This permanently removes the selected conversations from disk.",
-            "Delete", true, () -> {
-                toggleHomeSelectMode(false);
-                netExec.execute(() -> {
-                    int ok = 0;
-                    for (String id : ids) {
-                        try {
-                            api.deleteConversation(id);
-                            ok++;
-                        } catch (Exception ignored) {}
-                    }
-                    final int doneCount = ok;
-                    main.post(() -> {
-                        if (destroyed) return;
-                        toast("Deleted " + doneCount + " conversations");
-                        fetchConversations(false);
-                    });
-                });
-            });
+            "Delete", true, () -> runBatchHomeConversationOp(ids, "delete", id -> api.deleteConversation(id), "Deleted"));
     }
 
     private void showThreadSwitcherDialog() {
@@ -6759,7 +6740,8 @@ public class MainActivity extends Activity implements SheetsController.Host {
                     if (head[0].equals(openConvId)) fetchTranscript(head[0], true);
                     flushPendingOfflineDrafts();
                 });
-            } catch (Exception ignored) {
+            } catch (Exception e) {
+                Log.w("CybrRemote", "Offline draft replay failed for " + head[0] + ": " + e.getMessage());
                 main.post(() -> replayingOffline = false);
             }
         });

@@ -85,6 +85,35 @@ export function cleanTitle(raw, fallback = "", { maxLen = 0, stripXml = false } 
   return maxLen > 0 && s.length > maxLen ? `${s.slice(0, maxLen)}…` : s;
 }
 
+/** Logs concise scoped diagnostics outside test runner unless BRIDGE_DEBUG=1. */
+export function warnOnError(scope, err) {
+  if (process.env.NODE_TEST_CONTEXT && process.env.BRIDGE_DEBUG !== "1") return;
+  const msg = err && err.message ? err.message : String(err || "unknown error");
+  console.warn(`[bridge:${scope}] ${msg}`);
+}
+
+/** Builds a normalized turn_completed SSE event payload across providers. */
+export function buildTurnOutcomeEvent({
+  convId = "",
+  status = "completed",
+  title = "",
+  filesCount = 0,
+  addedLines = 0,
+  removedLines = 0,
+  summary = "",
+} = {}) {
+  return {
+    type: "turn_completed",
+    convId: String(convId || ""),
+    status: String(status || "completed"),
+    title: String(title || "").slice(0, 72),
+    filesCount: Number(filesCount || 0),
+    addedLines: Number(addedLines || 0),
+    removedLines: Number(removedLines || 0),
+    summary: String(summary || "").slice(0, 220),
+  };
+}
+
 /** Infers nominal model context window size consistently across all providers. */
 export function inferContextLimit(model, defaultLimit = 524288) {
   const m = String(model || "").toLowerCase();

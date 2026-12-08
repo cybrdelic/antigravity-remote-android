@@ -488,30 +488,49 @@ final class UiWidgets {
         return theme.FAINT;
     }
 
-    static View buildStoppedBanner(Context ctx, Theme theme, String detail,
-                                   Runnable onContinue, Runnable onRetry, Haptics haptics) {
+    private static TextView buildBannerActionButton(Context ctx, Theme theme, String label,
+                                                    boolean primary, Haptics haptics, boolean confirmHaptic,
+                                                    Runnable action) {
+        TextView btn = boldText(ctx, label, 12.5f, primary ? theme.ON_BLUE : theme.INK);
+        btn.setPadding(Theme.dp(ctx, 14), Theme.dp(ctx, 7), Theme.dp(ctx, 14), Theme.dp(ctx, 7));
+        btn.setBackground(primary
+            ? Theme.rect(theme.BLUE, Color.TRANSPARENT, 0, Theme.dp(ctx, 8))
+            : Theme.hoverBorderedBg(theme.SURFACE, theme.SURFACE_HOVER, theme.BORDER,
+                Math.max(1, Theme.dp(ctx, 1f)), Theme.dp(ctx, 8)));
+        btn.setClickable(true);
+        btn.setOnClickListener(v -> {
+            if (haptics != null) {
+                if (confirmHaptic) haptics.confirm(v);
+                else haptics.tick(v);
+            }
+            if (action != null) action.run();
+        });
+        Spring.attachPressSpring(btn, 0.95f);
+        return btn;
+    }
+
+    private static View buildStatusActionCard(Context ctx, Theme theme, String iconName, int iconColor,
+                                              int bgColor, int borderColor, String title, String subtitle,
+                                              boolean btnsMatchParent, View... buttons) {
         LinearLayout card = new LinearLayout(ctx);
         card.setOrientation(LinearLayout.VERTICAL);
         card.setPadding(Theme.dp(ctx, 13), Theme.dp(ctx, 11), Theme.dp(ctx, 13), Theme.dp(ctx, 11));
-        card.setBackground(Theme.rect(theme.STOPPED_BG, theme.STOPPED_BORDER,
+        card.setBackground(Theme.rect(bgColor, borderColor,
             Math.max(1, Theme.dp(ctx, 1f)), Theme.dp(ctx, 12)));
 
         LinearLayout hdr = new LinearLayout(ctx);
         hdr.setOrientation(LinearLayout.HORIZONTAL);
         hdr.setGravity(Gravity.CENTER_VERTICAL);
         ImageView iv = new ImageView(ctx);
-        iv.setImageDrawable(new AgIcons("stop_circle", theme.STOPPED).size(Theme.dp(ctx, 16)));
+        iv.setImageDrawable(new AgIcons(iconName, iconColor).size(Theme.dp(ctx, 16)));
         hdr.addView(iv, new LinearLayout.LayoutParams(Theme.dp(ctx, 16), Theme.dp(ctx, 16)));
-        TextView titleTv = boldText(ctx, "Stopped before finishing", 13.5f, theme.INK);
+        TextView titleTv = boldText(ctx, title, 13.5f, theme.INK);
         LinearLayout.LayoutParams tLp = new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f);
         tLp.leftMargin = Theme.dp(ctx, 8);
         hdr.addView(titleTv, tLp);
         card.addView(hdr);
 
-        String sub = (detail != null && !detail.isEmpty())
-            ? detail
-            : "Agent execution stopped without completing a final response.";
-        TextView subTv = text(ctx, sub, 12.5f, theme.MUTED, false);
+        TextView subTv = text(ctx, subtitle, 12.5f, theme.MUTED, false);
         LinearLayout.LayoutParams sLp = new LinearLayout.LayoutParams(
             ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
         sLp.topMargin = Theme.dp(ctx, 4);
@@ -520,35 +539,19 @@ final class UiWidgets {
         LinearLayout btns = new LinearLayout(ctx);
         btns.setOrientation(LinearLayout.HORIZONTAL);
         LinearLayout.LayoutParams bLp = new LinearLayout.LayoutParams(
-            ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+            btnsMatchParent ? ViewGroup.LayoutParams.MATCH_PARENT : ViewGroup.LayoutParams.WRAP_CONTENT,
+            ViewGroup.LayoutParams.WRAP_CONTENT);
         bLp.topMargin = Theme.dp(ctx, 9);
-
-        TextView contBtn = boldText(ctx, "Continue", 12.5f, theme.ON_BLUE);
-        contBtn.setPadding(Theme.dp(ctx, 14), Theme.dp(ctx, 7), Theme.dp(ctx, 14), Theme.dp(ctx, 7));
-        contBtn.setBackground(Theme.rect(theme.BLUE, Color.TRANSPARENT, 0, Theme.dp(ctx, 8)));
-        contBtn.setClickable(true);
-        contBtn.setOnClickListener(v -> {
-            if (haptics != null) haptics.confirm(v);
-            if (onContinue != null) onContinue.run();
-        });
-        Spring.attachPressSpring(contBtn, 0.95f);
-        btns.addView(contBtn);
-
-        TextView retryBtn = boldText(ctx, "Retry prompt", 12.5f, theme.INK);
-        retryBtn.setPadding(Theme.dp(ctx, 14), Theme.dp(ctx, 7), Theme.dp(ctx, 14), Theme.dp(ctx, 7));
-        retryBtn.setBackground(Theme.hoverBorderedBg(theme.SURFACE, theme.SURFACE_HOVER,
-            theme.BORDER, Math.max(1, Theme.dp(ctx, 1f)), Theme.dp(ctx, 8)));
-        retryBtn.setClickable(true);
-        retryBtn.setOnClickListener(v -> {
-            if (haptics != null) haptics.tick(v);
-            if (onRetry != null) onRetry.run();
-        });
-        Spring.attachPressSpring(retryBtn, 0.95f);
-        LinearLayout.LayoutParams rLp = new LinearLayout.LayoutParams(
-            ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
-        rLp.leftMargin = Theme.dp(ctx, 8);
-        btns.addView(retryBtn, rLp);
-
+        for (int i = 0; i < buttons.length; i++) {
+            if (i == 0) {
+                btns.addView(buttons[i]);
+            } else {
+                LinearLayout.LayoutParams rLp = new LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+                rLp.leftMargin = Theme.dp(ctx, 8);
+                btns.addView(buttons[i], rLp);
+            }
+        }
         card.addView(btns, bLp);
 
         LinearLayout.LayoutParams cLp = new LinearLayout.LayoutParams(
@@ -559,59 +562,25 @@ final class UiWidgets {
         return card;
     }
 
+    static View buildStoppedBanner(Context ctx, Theme theme, String detail,
+                                   Runnable onContinue, Runnable onRetry, Haptics haptics) {
+        String sub = (detail != null && !detail.isEmpty())
+            ? detail
+            : "Agent execution stopped without completing a final response.";
+        return buildStatusActionCard(ctx, theme, "stop_circle", theme.STOPPED,
+            theme.STOPPED_BG, theme.STOPPED_BORDER, "Stopped before finishing", sub, true,
+            buildBannerActionButton(ctx, theme, "Continue", true, haptics, true, onContinue),
+            buildBannerActionButton(ctx, theme, "Retry prompt", false, haptics, false, onRetry));
+    }
+
     static View buildDesktopTakeoverBanner(Context ctx, Theme theme, String detail,
                                            Runnable onTakeoverAcp, Haptics haptics) {
-        LinearLayout card = new LinearLayout(ctx);
-        card.setOrientation(LinearLayout.VERTICAL);
-        card.setPadding(Theme.dp(ctx, 13), Theme.dp(ctx, 11), Theme.dp(ctx, 13), Theme.dp(ctx, 11));
-        card.setBackground(Theme.rect(theme.BLUE_SUBTLE, theme.BLUE,
-            Math.max(1, Theme.dp(ctx, 1f)), Theme.dp(ctx, 12)));
-
-        LinearLayout hdr = new LinearLayout(ctx);
-        hdr.setOrientation(LinearLayout.HORIZONTAL);
-        hdr.setGravity(Gravity.CENTER_VERTICAL);
-        ImageView iv = new ImageView(ctx);
-        iv.setImageDrawable(new AgIcons("fork", theme.BLUE_TEXT).size(Theme.dp(ctx, 16)));
-        hdr.addView(iv, new LinearLayout.LayoutParams(Theme.dp(ctx, 16), Theme.dp(ctx, 16)));
-        TextView titleTv = boldText(ctx, "Waiting on Antigravity Desktop PC", 13.5f, theme.INK);
-        LinearLayout.LayoutParams tLp = new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f);
-        tLp.leftMargin = Theme.dp(ctx, 8);
-        hdr.addView(titleTv, tLp);
-        card.addView(hdr);
-
         String sub = (detail != null && !detail.isEmpty())
             ? (detail + " — Desktop tool approvals cannot be submitted remotely by Antigravity LS.")
             : "This Desktop thread is waiting for approval on PC. Take over in ACP to approve tools and switch models from your phone.";
-        TextView subTv = text(ctx, sub, 12.5f, theme.MUTED, false);
-        LinearLayout.LayoutParams sLp = new LinearLayout.LayoutParams(
-            ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
-        sLp.topMargin = Theme.dp(ctx, 4);
-        card.addView(subTv, sLp);
-
-        LinearLayout btns = new LinearLayout(ctx);
-        btns.setOrientation(LinearLayout.HORIZONTAL);
-        LinearLayout.LayoutParams bLp = new LinearLayout.LayoutParams(
-            ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
-        bLp.topMargin = Theme.dp(ctx, 9);
-
-        TextView takeBtn = boldText(ctx, "Continue in ACP (Phone Controls)", 12.5f, theme.ON_BLUE);
-        takeBtn.setPadding(Theme.dp(ctx, 14), Theme.dp(ctx, 7), Theme.dp(ctx, 14), Theme.dp(ctx, 7));
-        takeBtn.setBackground(Theme.rect(theme.BLUE, Color.TRANSPARENT, 0, Theme.dp(ctx, 8)));
-        takeBtn.setClickable(true);
-        takeBtn.setOnClickListener(v -> {
-            if (haptics != null) haptics.confirm(v);
-            if (onTakeoverAcp != null) onTakeoverAcp.run();
-        });
-        Spring.attachPressSpring(takeBtn, 0.95f);
-        btns.addView(takeBtn);
-        card.addView(btns, bLp);
-
-        LinearLayout.LayoutParams cLp = new LinearLayout.LayoutParams(
-            ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
-        cLp.topMargin = Theme.dp(ctx, 6);
-        cLp.bottomMargin = Theme.dp(ctx, 10);
-        card.setLayoutParams(cLp);
-        return card;
+        return buildStatusActionCard(ctx, theme, "fork", theme.BLUE_TEXT,
+            theme.BLUE_SUBTLE, theme.BLUE, "Waiting on Antigravity Desktop PC", sub, false,
+            buildBannerActionButton(ctx, theme, "Continue in ACP (Phone Controls)", true, haptics, true, onTakeoverAcp));
     }
 
     private static final class QuestionFormBinding {

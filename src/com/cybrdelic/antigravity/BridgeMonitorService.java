@@ -13,6 +13,7 @@ import android.graphics.drawable.Icon;
 import android.os.Build;
 import android.os.Bundle;
 import android.os.IBinder;
+import android.util.Log;
 import org.json.JSONObject;
 import java.util.Collections;
 import java.util.HashMap;
@@ -70,7 +71,9 @@ public final class BridgeMonitorService extends Service {
             } else {
                 ctx.stopService(i);
             }
-        } catch (Exception ignored) {}
+        } catch (Exception e) {
+            Log.w("CybrMonitor", "syncServiceState failed: " + e.getMessage());
+        }
     }
 
     static boolean isEnabled(Context ctx) {
@@ -206,7 +209,9 @@ public final class BridgeMonitorService extends Service {
                     }
                 } catch (InterruptedException ie) {
                     break;
-                } catch (Exception ignored) {}
+                } catch (Exception e) {
+                    Log.w("CybrMonitor", "Monitor loop iteration failed: " + e.getMessage());
+                }
                 if (!stopped) {
                     try { Thread.sleep(6000L); } catch (InterruptedException ie) { break; }
                 }
@@ -397,7 +402,9 @@ public final class BridgeMonitorService extends Service {
                         break;
                     }
                 }
-            } catch (Exception ignored) {}
+            } catch (Exception e) {
+                Log.w("CybrMonitor", "Permission/question lookup failed for " + convId + ": " + e.getMessage());
+            }
 
             if (recheckOnly || fetchedPayload) return;
             // Generic fallback notification only if transcript lookup failed on initial event
@@ -550,6 +557,8 @@ public final class BridgeMonitorService extends Service {
                     }
                 }
             }
-        } catch (Exception ignored) {}
+        } catch (Exception e) {
+            Log.w("CybrMonitor", "Low-quota poll check failed: " + e.getMessage());
+        }
     }
 }

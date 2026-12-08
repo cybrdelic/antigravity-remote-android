@@ -6,7 +6,7 @@ import path from "node:path";
 import { ClaudeImagePool, claudeRichItems, detectClaudeExternalActivity, safeMarkdown } from "./claude-rich-history.mjs";
 import { readLocalClaudeModelCatalogue } from "./provider-models.mjs";
 import { claudeUsage, writeUsageCapture } from "./provider-usage.mjs";
-import { clip, sha32, toIsoFromMs } from "./shared-utils.mjs";
+import { buildTurnOutcomeEvent, clip, sha32, toIsoFromMs } from "./shared-utils.mjs";
 
 export function claudeConvId(rawSessionId) {
   return `provider:native:claude:${sha32(rawSessionId)}`;
@@ -1011,16 +1011,13 @@ export class ClaudeManager {
     const summary = status === "stopped"
       ? (live.stopReason || live.lastReplySnippet || "Stopped before finishing")
       : (live.lastReplySnippet || "");
-    this.onEvent?.({
-      type: "turn_completed",
+    this.onEvent?.(buildTurnOutcomeEvent({
       convId: live.convId,
       status,
-      title: String(meta.customTitle || meta.summary || meta.firstPrompt || "Claude Code").slice(0, 72),
-      filesCount: Number(outcome.filesCount || 0),
-      addedLines: 0,
-      removedLines: 0,
-      summary: String(summary || "").slice(0, 220),
-    });
+      title: meta.customTitle || meta.summary || meta.firstPrompt || "Claude Code",
+      filesCount: outcome.filesCount || 0,
+      summary,
+    }));
     this.onEvent?.({ type: "transcript_dirty", convId: live.convId });
     this.onEvent?.({ type: "conversations_dirty", convId: live.convId });
     if (this.onTurnCompleted) {

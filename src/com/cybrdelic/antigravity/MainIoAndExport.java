@@ -14,6 +14,8 @@ import android.text.Editable;
 import android.text.TextWatcher;
 
 import java.io.InputStream;
+import java.util.Collections;
+import java.util.Comparator;
 import java.util.List;
 import java.util.concurrent.Callable;
 import java.util.concurrent.ExecutorService;
@@ -160,5 +162,43 @@ final class MainIoAndExport {
         sendIntent.putExtra(Intent.EXTRA_SUBJECT, title);
         sendIntent.putExtra(Intent.EXTRA_TEXT, md);
         ctx.startActivity(Intent.createChooser(sendIntent, "Export Markdown"));
+    }
+
+    static boolean matchesListFilter(Models.ConversationItem c, String listFilter, long todayStartMs) {
+        if ("today".equals(listFilter) && !Models.isConversationToday(c, todayStartMs)) return false;
+        if ("running".equals(listFilter) && !c.isRunning()) return false;
+        if ("attention".equals(listFilter) && !c.isNeedsAttention()) return false;
+        if ("stopped".equals(listFilter) && !c.isStopped()) return false;
+        if ("codex".equals(listFilter) && !c.isCodex()) return false;
+        if ("claude".equals(listFilter) && !c.isClaude()) return false;
+        if ("gemini".equals(listFilter) && (c.isCodex() || c.isClaude())) return false;
+        if ("pinned".equals(listFilter) && !c.pinned) return false;
+        if ("starred".equals(listFilter) && !c.starred) return false;
+        if ("archived".equals(listFilter) && !c.archived) return false;
+        if (!"archived".equals(listFilter) && c.archived) return false;
+        return true;
+    }
+
+    static void sortConversationsList(List<Models.ConversationItem> list, final boolean sortByRecent) {
+        Collections.sort(list, new Comparator<Models.ConversationItem>() {
+            @Override
+            public int compare(Models.ConversationItem a, Models.ConversationItem b) {
+                if (a.pinned != b.pinned) return a.pinned ? -1 : 1;
+                if (!sortByRecent) {
+                    long ca = Models.parseIsoMs(a.createTime);
+                    long cb = Models.parseIsoMs(b.createTime);
+                    if (ca <= 0L) ca = Models.parseIsoMs(a.updateTime);
+                    if (cb <= 0L) cb = Models.parseIsoMs(b.updateTime);
+                    int cmp = Long.compare(cb, ca);
+                    if (cmp != 0) return cmp;
+                } else {
+                    long ua = Models.parseIsoMs(a.updateTime);
+                    long ub = Models.parseIsoMs(b.updateTime);
+                    int cmp = Long.compare(ub, ua);
+                    if (cmp != 0) return cmp;
+                }
+                return a.id.compareTo(b.id);
+            }
+        });
     }
 }

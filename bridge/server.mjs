@@ -18,7 +18,9 @@ import { ClaudeManager } from "./claude-manager.mjs";
 import { AcpManager } from "./acp-manager.mjs";
 import { MessageQueueManager } from "./message-queue.mjs";
 import { executeGitAction, inspectGitRepos } from "./git-workspace.mjs";
-import { buildHandoffPrompt, buildSseHub, cleanTitle, listProviderCommands, parseTaskLogTail } from "./conversation-tools.mjs";
+import { buildHandoffPrompt, buildSseHub, cleanTitle, parseTaskLogTail } from "./conversation-tools.mjs";
+import { createProviderRegistry } from "./provider-adapters.mjs";
+import { warnOnError } from "./shared-utils.mjs";
 import { createChatFeedCache } from "./chat-feed-cache.mjs";
 import { createLocalGeminiFeed } from "./local-antigravity-feed.mjs";
 import { createFeedCoordinator, enrichDesktopConversations } from "./feed-progress.mjs";
@@ -43,9 +45,7 @@ import {
   MAX_JSON_BODY_BYTES,
   createWorkspaceFileTools,
   formatAttachmentsPrompt,
-  getProviderKind,
   isNativeClaudeId,
-  isNativeCodexId,
   isStaticSnapshotProviderId,
   safeConvDirName,
   splitAttachmentInputs,
@@ -99,7 +99,9 @@ function loadOrCreateConfig() {
     if (fs.existsSync(CONFIG_PATH)) {
       cfg = JSON.parse(fs.readFileSync(CONFIG_PATH, "utf8"));
     }
-  } catch {}
+  } catch (e) {
+    warnOnError("config:load", e);
+  }
   if (!cfg || !cfg.token) {
     cfg = {
       token: crypto.randomBytes(16).toString("hex"),
@@ -228,33 +230,15 @@ async function dispatchMessageToConversation(id, {
   if (!promptText && !split.allPaths.length) {
     throw Object.assign(new Error("prompt is required"), { statusCode: 400 });
   }
-  const resolvedEffort = effort || reasoningEffort || "";
-  const kind = getProviderKind(id);
-
-  if (kind === "codex") {
-    ensureConfiguredManager("codex");
-    return codexManager.sendMessage(id, {
-      text: promptText + formatAttachmentsPrompt(split.codexPromptFiles),
-      model, reasoningEffort: resolvedEffort, approvalMode, images: split.codexImages, mode: mode || "send",
-    });
-  }
-  if (kind === "claude") {
-    ensureConfiguredManager("claude");
-    return claudeManager.sendMessage(id, {
-      text: promptText + formatAttachmentsPrompt(split.claudePromptFiles),
-      model, reasoningEffort: resolvedEffort, approvalMode, images: split.claudeImages,
-    });
-  }
-  if (kind === "acp") {
-    return acpManager.sendPrompt(id, promptText + formatAttachmentsPrompt(attachments), { model });
-  }
-  const fullPrompt = "[MOBILE_USER] " + promptText + formatAttachmentsPrompt(attachments);
-  const result = await runAgentApi(["send-message", id, fullPrompt]);
-  invalidateIdleGemCache(id);
-  transcriptCache.delete(id);
-  quickCache.delete(id);
-  desktopFeedPreviews.delete(id);
-  return { ok: true, conversationId: id, result };
+  return providerRegistry.forConversation(id).sendMessage(id, {
+    prompt: promptText,
+    attachments,
+    model,
+    effort,
+    reasoningEffort,
+    approvalMode,
+    mode,
+  });
 }
 
 function formatQuestionReplyText(answers, formattedAnswer = "") {
@@ -310,7 +294,9 @@ async function resolveGeminiPermission(id, body = {}) {
     if (waitingStep && stepIndex === null && steps.includes(waitingStep)) {
       stepIndex = steps.indexOf(waitingStep);
     }
-  } catch {}
+  } catch (e) {
+    warnOnError("gemini:lsPermissionLookup", e);
+  }
 
   if (waitingStep && Number.isFinite(stepIndex)) {
     const reqBody = buildCascadeAskQuestionPayload({
@@ -364,34 +350,7 @@ async function resolveGeminiPermission(id, body = {}) {
 async function isConversationReadyForQueue(id) {
   if (!id || isStaticSnapshotProviderId(id)) return false;
   if (Date.now() < (queueDrainCooldown.get(id) || 0)) return false;
-  const kind = getProviderKind(id);
-
-  if (kind === "codex" || kind === "claude") {
-    const mgr = kind === "codex" ? codexManager : claudeManager;
-    if (!mgr.isConfigured()) return false;
-    const rawId = mgr.rawByConvId.get(id);
-    const live = rawId ? mgr.liveByRawId.get(rawId) : null;
-    if (live?.running || (live?.pendingPermissions?.size || 0) > 0) return false;
-    const tr = await mgr.getTranscriptPayload(id, { limit: kind === "codex" ? 6 : 12 }).catch(() => null);
-    if (!tr) return false;
-    return !tr.isWorking
-      && !(tr.pendingPermissions?.length)
-      && !["running", "waiting_permission", "waiting_question"].includes(tr.derivedState);
-  }
-  if (kind === "acp") {
-    const s = acpManager.sessions.get(id);
-    return Boolean(
-      s
-      && s.runState !== "RUN_STATE_RUNNING"
-      && s.runState !== "RUN_STATE_CANCELLING"
-      && (s.pendingPermissions?.size || 0) === 0
-    );
-  }
-  const convData = await callConversationService("GetConversation", { conversationId: id }).catch(() => null);
-  const runState = (convData?.conversation || convData)?.state?.runState || "";
-  if (runState !== "RUN_STATE_IDLE") return false;
-  const quick = parseTranscriptQuick(id, runState);
-  return !quick.isWorking && !["running", "stopping", "waiting_input"].includes(quick.derivedState);
+  return providerRegistry.forConversation(id).isReadyForQueue(id);
 }
 
 async function drainConversationQueue(id) {
@@ -446,7 +405,8 @@ const providerUsage = (codexManager.isConfigured() || claudeManager.isConfigured
       loaders: {
         codex: async () => {
           if (codexManager.isConfigured()) {
-            try { return await codexManager.readRateLimits(); } catch {}
+            try { return await codexManager.readRateLimits(); }
+            catch (e) { warnOnError("codex:readRateLimits", e); }
           }
           return await codexRead({ exe: nativeHistoryConfig.codexExecutable || resolveCodexExecutable() });
         },
@@ -1111,6 +1071,44 @@ function sendTranscriptResp(res, req, id, payload, { cacheKey = "", allowEtag = 
   return sendEncodedJson(res, 200, encoded, req, etag ? { ETag: etag } : {});
 }
 
+const providerRegistry = createProviderRegistry({
+  codexManager,
+  claudeManager,
+  acpManager,
+  nativeProviderHistory,
+  providerAnnotations,
+  messageQueue,
+  ensureConfiguredManager,
+  workspaceTools,
+  desktopConvCache,
+  desktopFeedPreviews,
+  localGeminiHistory,
+  idleGemHttpCache,
+  quickCache,
+  transcriptCache,
+  logParseCache,
+  readChatFeed,
+  feedCoordinator,
+  sseHub,
+  brainRoot: BRAIN_ROOT,
+  scratchRoot: SCRATCH_ROOT,
+  homeDir: HOME_DIR,
+  callConversationService,
+  runAgentApi,
+  resolveGeminiPermission,
+  parseTranscriptQuick,
+  parseTranscriptFull,
+  normalizeDesktopConversation,
+  createNormalizedGeminiConversation,
+  invalidateIdleGemCache,
+  sendTranscriptResp,
+  sendNotModified,
+  sendEncodedJson,
+  sendJson,
+  lruSet,
+  safeStatSig,
+});
+
 // --- Route Handlers ---
 
 async function handleListConversations(req, res, url) {
@@ -1267,206 +1265,16 @@ async function handleCreateConversation(req, res) {
 }
 
 async function handleGetTranscript(req, res, url, id) {
+  const afterStep = Number(url.searchParams.get("afterStep") ?? -1);
   const cursor = url.searchParams.get("cursor") || "";
   const limit = Number(url.searchParams.get("limit") || 0) || undefined;
   const compact = url.searchParams.get("compact") === "1";
-  const kind = getProviderKind(id);
-
-  if (kind === "acp") {
-    const payload = acpManager.getTranscriptPayload(id);
-    delete payload.referencedPaths;
-    return sendTranscriptResp(res, req, id, { ...payload, queue: messageQueue.getQueue(id) }, { compact });
-  }
-  if (kind === "codex" || kind === "claude") {
-    const mgr = kind === "codex" ? codexManager : claudeManager;
-    if (mgr.isConfigured()) {
-      const payload = await mgr.getTranscriptPayload(id, { cursor, limit });
-      delete payload.referencedPaths;
-      payload.queue = messageQueue.getQueue(id);
-      return sendTranscriptResp(res, req, id, payload, {
-        allowEtag: !cursor,
-        cacheKey: `${kind}:${limit || (kind === "codex" ? 10 : 80)}:${compact ? 1 : 0}`,
-        compact,
-      });
-    }
-    res.setHeader("Cache-Control", "no-store");
-    const ro = await nativeProviderHistory.read(id, { cursor });
-    return ro
-      ? sendJson(res, 200, { ...ro, queue: messageQueue.getQueue(id) })
-      : sendJson(res, 404, { error: `${kind === "codex" ? "Codex" : "Claude"} transcript unavailable.` });
-  }
-
-  const afterStep = Number(url.searchParams.get("afterStep") ?? -1);
-  const gemCacheKey = `${id}:${limit || "all"}:${compact ? 1 : 0}`;
-  const qVer = messageQueue.getVersion(id);
-  const desktopAnn = providerAnnotations.get(id) || {};
-  const annSig = `${desktopAnn.title || ""}|${desktopAnn.model || ""}|${desktopAnn.archived ? 1 : 0}`;
-  const logStatSig = afterStep === -1 && !cursor
-    ? safeStatSig(path.join(BRAIN_ROOT, safeConvDirName(id), ".system_generated", "logs", "transcript.jsonl"))
-    : "";
-  if (afterStep === -1 && !cursor) {
-    const hit = idleGemHttpCache.get(gemCacheKey);
-    if (hit && hit.runState !== "RUN_STATE_RUNNING" && !feedCoordinator.recentlyTouchedIds.has(id)
-        && hit.qVer === qVer && hit.annSig === annSig && hit.statSig === logStatSig
-        && (Date.now() - hit.at < 3000 || req.headers["if-none-match"] === hit.etag)) {
-      if (req.headers["if-none-match"] === hit.etag) return sendNotModified(res, hit.etag);
-      return sendEncodedJson(res, 200, hit.encoded, req, { ETag: hit.etag });
-    }
-  }
-
-  let lsOk = false;
-  const convData = await callConversationService("GetConversation", { conversationId: id }, AbortSignal.timeout(4500))
-    .then((resp) => { lsOk = true; return resp; })
-    .catch(() => ({}));
-  const rawLsConv = convData.conversation || (convData.id ? convData : null);
-  const cachedConv = desktopConvCache.get(id) || localGeminiHistory.find(id) || null;
-  let conv = normalizeDesktopConversation(rawLsConv || cachedConv || {}, { id });
-  if (lsOk && rawLsConv) lruSet(desktopConvCache, id, conv, 250);
-
-  let runState = conv?.state?.runState || "RUN_STATE_IDLE";
-  if (!lsOk && runState !== "RUN_STATE_RUNNING") {
-    const quick = parseTranscriptQuick(id, cachedConv?.state?.runState || "RUN_STATE_IDLE");
-    const freshMs = quick.logMtimeMs ? (Date.now() - quick.logMtimeMs) : Infinity;
-    if (quick.isPendingTurnActivity && freshMs < 30_000) {
-      runState = "RUN_STATE_RUNNING";
-      conv = normalizeDesktopConversation(conv, { runState });
-    }
-  }
-  const afterStepVal = Number.isFinite(afterStep) ? afterStep : -1;
-  const parsed = parseTranscriptFull(id, afterStepVal, runState, { recentFullOnly: afterStepVal === -1 && Boolean(limit) && !cursor });
-
-  if (parsed.subagents?.length) {
-    parsed.subagents = parsed.subagents.map((s) => {
-      if (!s?.id) return s;
-      const quick = parseTranscriptQuick(s.id, "RUN_STATE_IDLE");
-      return {
-        ...s,
-        status: quick.stepCount ? quick.statusLabel : s.status,
-        derivedState: quick.stepCount ? quick.derivedState : s.derivedState,
-        focus: quick.currentFocus || quick.lastReplySnippet || s.focus,
-        stepCount: quick.stepCount || s.stepCount || 0,
-      };
-    });
-  }
-  if (desktopAnn.model && parsed.context && !parsed.context.activeModel) parsed.context.activeModel = desktopAnn.model;
-  conv = normalizeDesktopConversation(conv, {
-    id, runState,
-    telemetry: {
-      activeModel: parsed.context?.activeModel || conv?.annotations?.model || "",
-      currentFocus: parsed.latestFocus || "",
-      derivedState: parsed.derivedState || "idle",
-      statusLabel: parsed.statusLabel || "Idle",
-      statusDetail: parsed.statusDetail || "",
-      isWorking: parsed.derivedState === "running",
-      activeSinceMs: parsed.activeSinceMs || 0,
-      stepCount: parsed.totalSteps || 0,
-    },
-  });
-
-  let pagedItems = parsed.items, nextCursor = "", hasMoreOlder = false;
-  if (afterStep === -1 && (limit || cursor)) {
-    const allItems = Array.isArray(parsed.items) ? parsed.items : [];
-    const pageLimit = Math.max(8, Math.min(Number(limit) || 24, 150));
-    const endIdx = cursor && /^\d+$/.test(cursor) ? Math.min(allItems.length, Number(cursor)) : allItems.length;
-    const startIdx = Math.max(0, endIdx - pageLimit);
-    pagedItems = allItems.slice(startIdx, endIdx);
-    nextCursor = startIdx > 0 ? String(startIdx) : "";
-    hasMoreOlder = startIdx > 0;
-  }
-
-  const payloadOut = {
-    conversation: conv, pendingPermissions: [], queue: messageQueue.getQueue(id),
-    isWorking: parsed.derivedState === "running", ...parsed, items: pagedItems, nextCursor, hasMoreOlder,
-  };
-  delete payloadOut.referencedPaths;
-  return sendTranscriptResp(res, req, id, payloadOut, {
-    allowEtag: afterStep === -1 && !cursor,
-    cacheKey: `gem:${limit || "all"}:${compact ? 1 : 0}`,
-    compact,
-    onCache: (afterStep === -1 && !cursor && !payloadOut.isWorking && runState !== "RUN_STATE_RUNNING" && !parsed.subagents?.length)
-      ? (etag, encoded) => {
-          lruSet(idleGemHttpCache, gemCacheKey, {
-            at: Date.now(), statSig: logStatSig, qVer, annSig, runState, etag, encoded,
-          }, 32);
-        }
-      : null,
-  });
+  return providerRegistry.forConversation(id).sendTranscript(req, res, id, { afterStep, cursor, limit, compact });
 }
 
 async function handleForkFollowup(req, res, id) {
   const body = await readJsonBody(req);
-  const promptText = String(body.prompt || "").trim();
-  const split = splitAttachmentInputs(body.attachments);
-  const kind = getProviderKind(id);
-
-  if (kind === "codex" || kind === "claude") {
-    ensureConfiguredManager(kind);
-    const mgr = kind === "codex" ? codexManager : claudeManager;
-    const isCodex = kind === "codex";
-    const forked = isCodex
-      ? await mgr.forkThread(id, { model: body.model || "" })
-      : await mgr.forkSession(id, { title: body.title || "" });
-    if (promptText || split.allPaths.length) {
-      await mgr.sendMessage(forked.conversationId, {
-        text: promptText + formatAttachmentsPrompt(isCodex ? split.codexPromptFiles : split.claudePromptFiles),
-        model: body.model || "",
-        reasoningEffort: body.effort || body.reasoningEffort || "",
-        approvalMode: body.approvalMode || "",
-        images: isCodex ? split.codexImages : split.claudeImages,
-      });
-    }
-    readChatFeed.invalidate();
-    sseHub.emit("conversations_dirty", { convId: forked.conversationId });
-    return sendJson(res, 200, forked);
-  }
-
-  if (kind === "acp") {
-    if (!promptText) return sendJson(res, 400, { error: "prompt is required" });
-    const srcTr = acpManager.getTranscriptPayload(id);
-    const srcConv = srcTr?.conversation || {};
-    const title = srcConv.annotations?.title || srcConv.state?.summary || id;
-    const snippet = srcConv.telemetry?.lastReplySnippet || "";
-    const handoff = [
-      `Continuing from ACP conversation "${title}" (${id}).`,
-      snippet ? `Previous context: ${snippet}` : "",
-      "",
-      `User follow-up: ${promptText}${formatAttachmentsPrompt(body.attachments)}`,
-    ].filter(Boolean).join("\n");
-    const cwd = body.cwd || acpManager.sessions.get(id)?.cwd || SCRATCH_ROOT;
-    const acpRes = await acpManager.createSession({
-      cwd,
-      title: `${cleanTitle(title, "ACP")} · Follow-up`.slice(0, 72),
-      prompt: handoff,
-      model: body.model || srcConv.telemetry?.activeModel || "orchestrator",
-    });
-    readChatFeed.invalidate();
-    sseHub.emit("conversations_dirty", { convId: acpRes?.conversationId || "" });
-    return sendJson(res, 200, acpRes);
-  }
-
-  if (!promptText) return sendJson(res, 400, { error: "prompt is required" });
-  const convResp = await callConversationService("GetConversation", { conversationId: id });
-  const conv = convResp.conversation || convResp;
-  const quick = parseTranscriptQuick(id, conv.state?.runState);
-  const title = conv.annotations?.title || conv.state?.summary || id;
-  const projectId = conv.metadata?.projectId || "";
-  const handoff = [
-    `Continuing from conversation "${title}" (${id}).`,
-    quick.lastReplySnippet ? `Previous context: ${quick.lastReplySnippet}` : "",
-    `Transcript path: ${path.join(BRAIN_ROOT, id, ".system_generated", "logs", "transcript.jsonl")}`,
-    "",
-    `User follow-up: ${promptText}${formatAttachmentsPrompt(body.attachments)}`,
-  ].filter(Boolean).join("\n");
-
-  const createPayload = {
-    title: `${title} · Follow-up`.slice(0, 72),
-    model: body.model || "gemini-4-neon-high",
-    tags: ["mobile-followup"],
-    prompt: [{ text: handoff }],
-  };
-  if (projectId && projectId !== "outside-of-project") createPayload.projectId = projectId;
-  const { data, newConvId, normConv } = await createNormalizedGeminiConversation(createPayload, promptText);
-  return sendJson(res, 200, { ...data, ...(newConvId ? { conversationId: newConvId, conversation: normConv } : {}) });
+  return sendJson(res, 200, await providerRegistry.forConversation(id).forkFollowup(id, body));
 }
 
 async function handleHandoff(req, res, id) {
@@ -1477,37 +1285,25 @@ async function handleHandoff(req, res, id) {
   const userPrompt = String(body.prompt || "").trim();
   if (!targetProvider) return sendJson(res, 400, { error: "targetProvider is required" });
 
-  const kind = getProviderKind(id);
-  const providerNames = { codex: "Codex", claude: "Claude Code", acp: "Antigravity ACP", gemini: "Antigravity Gemini" };
-  let sourceTitle = id, sourceModel = "", sourceTranscript = null, sourceProjectId = "";
-  let cwd = String(body.cwd || "").trim();
+  const sourceAdapter = providerRegistry.forConversation(id);
+  const src = await sourceAdapter.getHandoffSource(id).catch((e) => {
+    warnOnError("handoff:source", e);
+    return null;
+  });
+  const sourceTitle = src?.title || id;
+  const sourceModel = src?.model || "";
+  const sourceTranscript = src?.transcript || null;
+  const sourceProjectId = src?.projectId || "";
+  const cwd = await providerRegistry.resolveHandoffCwd(id, body.cwd);
 
-  try {
-    if ((kind === "codex" && codexManager.isConfigured()) || (kind === "claude" && claudeManager.isConfigured())) {
-      const mgr = kind === "codex" ? codexManager : claudeManager;
-      sourceTranscript = await mgr.getTranscriptPayload(id);
-      sourceTitle = sourceTranscript?.conversation?.annotations?.title || sourceTitle;
-      sourceModel = sourceTranscript?.conversation?.metadata?.model || "";
-    } else if (kind === "acp") {
-      sourceTranscript = acpManager.getTranscriptPayload(id);
-      sourceTitle = sourceTranscript?.conversation?.annotations?.title || sourceTitle;
-      sourceModel = sourceTranscript?.conversation?.metadata?.model || "";
-    } else {
-      const convResp = await callConversationService("GetConversation", { conversationId: id }).catch(() => null);
-      const conv = convResp?.conversation || convResp;
-      sourceTitle = conv?.annotations?.title || conv?.state?.summary || id;
-      sourceProjectId = conv?.metadata?.projectId || "";
-      const full = parseTranscriptFull(id, -1, conv?.state?.runState || "RUN_STATE_IDLE");
-      sourceTranscript = { items: full?.items || [], timeline: full?.timeline || full?.items || [], conversation: conv };
-      sourceModel = full?.context?.activeModel || full?.telemetry?.lastModel || "";
-    }
-  } catch {}
-
-  if (!cwd) {
-    const wsInfo = await workspaceTools.getConvWorkspaceInfo(id).catch(() => ({ roots: [] }));
-    cwd = wsInfo.roots?.[0] || HOME_DIR;
-  }
-  const handoffText = buildHandoffPrompt({ sourceTitle, sourceProvider: providerNames[kind], sourceModel, cwd, transcript: sourceTranscript, userPrompt });
+  const handoffText = buildHandoffPrompt({
+    sourceTitle,
+    sourceProvider: sourceAdapter.label,
+    sourceModel,
+    cwd,
+    transcript: sourceTranscript,
+    userPrompt,
+  });
   const targetSuffix = targetProvider === "codex"
     ? "Codex"
     : (targetProvider === "claude" ? "Claude" : (targetProvider === "acp" || targetEngine === "acp" ? "ACP" : "Gemini"));
@@ -1539,6 +1335,377 @@ async function handleHandoff(req, res, id) {
   });
 }
 
+async function handleUsageAndModelRoute(req, res, url, pathname) {
+  if (pathname === "/api/models/providers") {
+    res.setHeader("Cache-Control", "no-store");
+    if (req.method !== "GET") return sendJson(res, 405, { error: "Model catalogue is read-only." }), true;
+    if (url.searchParams.get("refresh") === "1") {
+      acpManager.modelsFetchedAt = 0;
+      if (typeof providerModels.invalidate === "function") providerModels.invalidate();
+    }
+    sendJson(res, 200, await providerModels());
+    return true;
+  }
+  if (req.method === "GET" && pathname === "/api/usage/providers") {
+    res.setHeader("Cache-Control", "no-store");
+    sendJson(res, 200, await buildEnrichedProviderUsage());
+    return true;
+  }
+  if (req.method === "POST" && pathname === "/api/usage/providers/probe") {
+    res.setHeader("Cache-Control", "no-store");
+    if (claudeManager.isConfigured()) {
+      await claudeManager.probeRateLimits({ force: true }).catch((e) => warnOnError("claude:probeRateLimits", e));
+    }
+    sendJson(res, 200, await buildEnrichedProviderUsage());
+    return true;
+  }
+  if (req.method === "POST" && pathname === "/api/usage/antigravity/claim-reset") {
+    const body = await readJsonBody(req);
+    try {
+      const claim = await claimAntigravityBankedReset({ resolveEnv: () => getLiveLsEnv(), resetId: body.resetId || "", project: body.project || "" });
+      sendJson(res, 200, { ok: true, claim, ...(await buildEnrichedProviderUsage()) });
+    } catch (err) {
+      sendJson(res, err?.statusCode || 400, { error: err?.message || "Failed to claim quota reset" });
+    }
+    return true;
+  }
+  if (req.method === "GET" && pathname === "/api/usage") {
+    if (usageMemo.encoded && !usageMemo.dirty && Date.now() - usageMemo.ts < 30_000) {
+      sendEncodedJson(res, 200, usageMemo.encoded, req);
+      return true;
+    }
+    if (usageMemo.encoded) {
+      scheduleUsageRefresh();
+      sendEncodedJson(res, 200, usageMemo.encoded, req);
+      return true;
+    }
+    await refreshUsageMemoAsync();
+    sendEncodedJson(res, 200, usageMemo.encoded, req);
+    return true;
+  }
+  return false;
+}
+
+async function handleWorkspaceAndArtifactRoute(req, res, url, pathname) {
+  if (req.method === "GET" && pathname === "/api/workspaces") {
+    await Promise.allSettled([
+      codexManager.isConfigured() && codexManager.metaByRawId.size === 0 ? codexManager.listThreads({ limit: 35, archived: false }) : Promise.resolve(),
+      claudeManager.isConfigured() && claudeManager.metaByRawId.size === 0 ? claudeManager.listSessions({ limit: 45, archived: false }) : Promise.resolve(),
+    ]);
+    sendJson(res, 200, workspaceTools.buildWorkspacesDirectory());
+    return true;
+  }
+  if (req.method === "POST" && (pathname === "/api/uploads" || pathname === "/api/files/upload")) {
+    try { sendJson(res, 200, await workspaceTools.processUploadHttp(req, url, "")); }
+    catch (err) { sendJson(res, err?.statusCode || 400, { error: err?.message || "Upload failed" }); }
+    return true;
+  }
+  if (req.method === "GET" && pathname === "/api/files") {
+    sendJson(res, 200, await workspaceTools.listWorkspaceFiles("_workspace", url.searchParams.get("q") || "", {
+      cwd: url.searchParams.get("cwd") || "", dir: url.searchParams.get("dir") || "", scope: url.searchParams.get("scope") || "all",
+    }));
+    return true;
+  }
+
+  const uploadMatch = pathname.match(/^\/api\/conversations\/([^/]+)\/upload$/);
+  if (req.method === "POST" && uploadMatch) {
+    try { sendJson(res, 200, await workspaceTools.processUploadHttp(req, url, decodeURIComponent(uploadMatch[1]))); }
+    catch (err) { sendJson(res, err?.statusCode || 400, { error: err?.message || "Upload failed" }); }
+    return true;
+  }
+
+  const fileMatch = pathname.match(/^\/api\/conversations\/([^/]+)\/file$/);
+  if ((req.method === "GET" || req.method === "HEAD" || req.method === "DELETE") && fileMatch) {
+    await workspaceTools.serveConversationFile(req, res, url, decodeURIComponent(fileMatch[1]));
+    return true;
+  }
+
+  const filesListMatch = pathname.match(/^\/api\/conversations\/([^/]+)\/files$/);
+  if (req.method === "GET" && filesListMatch) {
+    sendJson(res, 200, await workspaceTools.listWorkspaceFiles(decodeURIComponent(filesListMatch[1]), url.searchParams.get("q") || "", {
+      cwd: url.searchParams.get("cwd") || "", dir: url.searchParams.get("dir") || "", scope: url.searchParams.get("scope") || "all",
+    }));
+    return true;
+  }
+
+  const gitMatch = pathname.match(/^\/api\/conversations\/([^/]+)\/git$/);
+  if (req.method === "GET" && gitMatch) {
+    sendJson(res, 200, { repos: await workspaceTools.inspectGitWorkspace(decodeURIComponent(gitMatch[1])) });
+    return true;
+  }
+
+  const gitActionMatch = pathname.match(/^\/api\/conversations\/([^/]+)\/git\/action$/);
+  if (req.method === "POST" && gitActionMatch) {
+    const id = decodeURIComponent(gitActionMatch[1]);
+    const body = await readJsonBody(req);
+    const { roots } = await workspaceTools.getConvWorkspaceInfo(id);
+    try {
+      const result = await executeGitAction({
+        roots, workspace: body.workspace || "", action: body.action || "", filePath: body.filePath || "",
+        message: body.message || "", stageAll: Boolean(body.stageAll), branch: body.branch || "", confirm: body.confirm === true,
+      });
+      const repos = await inspectGitRepos(roots);
+      sseHub.emit("transcript_dirty", { convId: id });
+      sendJson(res, 200, { ...result, repos });
+    } catch (err) {
+      sendJson(res, err?.statusCode || 400, { error: err?.message || "Git action failed" });
+    }
+    return true;
+  }
+
+  const taskLogMatch = pathname.match(/^\/api\/conversations\/([^/]+)\/tasks\/([^/]+)\/log$/);
+  if (req.method === "GET" && taskLogMatch) {
+    const id = decodeURIComponent(taskLogMatch[1]);
+    const taskId = decodeURIComponent(taskLogMatch[2]);
+    const offsetParam = url.searchParams.get("offset");
+    sendJson(res, 200, parseTaskLogTail(path.join(BRAIN_ROOT, safeConvDirName(id)), taskId, {
+      offset: offsetParam !== null ? Number(offsetParam) : -1, maxBytes: 65536,
+    }));
+    return true;
+  }
+
+  const artifactMatch = pathname.match(/^\/api\/conversations\/([^/]+)\/artifacts\/([^/]+)$/);
+  if (req.method === "GET" && artifactMatch) {
+    const id = decodeURIComponent(artifactMatch[1]);
+    const rawRel = decodeURIComponent(artifactMatch[2]).replace(/\\/g, "/");
+    if (!rawRel || rawRel.includes("..")) { sendJson(res, 400, { error: "Invalid artifact filename" }); return true; }
+    const convRoot = path.resolve(path.join(BRAIN_ROOT, id));
+    const fullPath = path.resolve(path.join(convRoot, rawRel));
+    if (!fullPath.startsWith(convRoot + path.sep) || !fs.existsSync(fullPath)) { sendJson(res, 404, { error: "Artifact not found" }); return true; }
+    const st = fs.statSync(fullPath);
+    const ext = path.extname(fullPath).toLowerCase();
+    const imageExts = [".png", ".jpg", ".jpeg", ".webp", ".gif", ".bmp", ".svg"];
+    const videoExts = [".mp4", ".webm", ".mov", ".m4v", ".mkv", ".avi", ".3gp"];
+    const mediaExts = [...imageExts, ...videoExts, ".pdf", ".mp3", ".wav", ".m4a", ".ogg", ".oga", ".aac", ".flac", ".opus"];
+    if (mediaExts.includes(ext)) {
+      const isImage = imageExts.includes(ext);
+      const isVideo = videoExts.includes(ext);
+      const isPdf = ext === ".pdf";
+      const isAudio = !isImage && !isVideo && !isPdf;
+      const urlPath = `/api/conversations/${encodeURIComponent(id)}/file?path=${encodeURIComponent(fullPath)}&raw=1`;
+      const thumbUrlPath = isVideo ? `/api/conversations/${encodeURIComponent(id)}/file?path=${encodeURIComponent(fullPath)}&thumb=1` : (isImage ? urlPath : "");
+      sendJson(res, 200, { name: path.basename(fullPath), path: fullPath, sizeBytes: st.size, isImage, isPdf, isVideo, isAudio, urlPath, thumbUrlPath, content: "" });
+    } else {
+      sendJson(res, 200, { name: rawRel, path: fullPath, content: fs.readFileSync(fullPath, "utf8") });
+    }
+    return true;
+  }
+  return false;
+}
+
+async function handleQueueRoute(req, res, pathname) {
+  const queueItemMatch = pathname.match(/^\/api\/conversations\/([^/]+)\/queue\/([^/]+)$/);
+  if (queueItemMatch) {
+    const id = decodeURIComponent(queueItemMatch[1]);
+    const qid = decodeURIComponent(queueItemMatch[2]);
+    if (req.method === "PATCH") {
+      const body = await readJsonBody(req);
+      try {
+        if (body.action === "send_now" || body.action === "steer") {
+          const removed = messageQueue.removeItem(id, qid);
+          if (!removed.removed) { sendJson(res, 404, { error: "Queued message not found" }); return true; }
+          const item = removed.removed;
+          const textToSend = typeof body.text === "string" && body.text.trim() ? body.text : item.text;
+          try {
+            const dispatched = await dispatchMessageToConversation(id, {
+              prompt: textToSend, attachments: item.attachments, model: item.model,
+              effort: item.effort, approvalMode: item.approvalMode, mode: body.action === "steer" ? "steer" : (item.mode || "send"),
+            });
+            feedCoordinator.notifyListChanged(id, { extraEvents: ["transcript_dirty"] });
+            sendJson(res, 200, { ok: true, dispatched, queue: removed.queue });
+          } catch (err) {
+            messageQueue.requeueFront(id, item);
+            sendJson(res, err?.statusCode || 500, { error: err?.message || "Dispatch failed", queue: messageQueue.getQueue(id) });
+          }
+          return true;
+        }
+        const result = messageQueue.updateItem(id, qid, {
+          ...(typeof body.text === "string" || typeof body.prompt === "string" ? { text: body.text ?? body.prompt } : {}),
+          ...(body.direction ? { direction: body.direction } : {}),
+          ...(typeof body.index === "number" ? { index: body.index } : {}),
+          ...(typeof body.mode === "string" ? { mode: body.mode } : {}),
+        });
+        feedCoordinator.notifyListChanged(id, { extraEvents: ["transcript_dirty"] });
+        sendJson(res, 200, { ok: true, ...result });
+      } catch (err) {
+        sendJson(res, err?.statusCode || 400, { error: err?.message || "Queue update failed" });
+      }
+      return true;
+    }
+    if (req.method === "DELETE") {
+      try {
+        const result = messageQueue.removeItem(id, qid);
+        feedCoordinator.notifyListChanged(id, { extraEvents: ["transcript_dirty"] });
+        sendJson(res, 200, { ok: true, ...result });
+      } catch (err) {
+        sendJson(res, err?.statusCode || 404, { error: err?.message || "Queue item not found" });
+      }
+      return true;
+    }
+  }
+
+  const queueMatch = pathname.match(/^\/api\/conversations\/([^/]+)\/queue$/);
+  if (queueMatch) {
+    const id = decodeURIComponent(queueMatch[1]);
+    if (req.method === "GET") { sendJson(res, 200, { convId: id, ...messageQueue.getQueue(id) }); return true; }
+    if (req.method === "POST") {
+      const body = await readJsonBody(req);
+      try {
+        if (body.pauseQueue === true) messageQueue.setPaused(id, true);
+        const result = messageQueue.enqueue(id, {
+          text: body.prompt ?? body.text ?? "", attachments: Array.isArray(body.attachments) ? body.attachments : [],
+          mode: body.mode || "send", model: body.model || "", effort: body.effort || body.reasoningEffort || "", approvalMode: body.approvalMode || "",
+        });
+        if (!result.queue.paused) scheduleQueueDrain(id, 120);
+        feedCoordinator.notifyListChanged(id, { extraEvents: ["transcript_dirty"] });
+        sendJson(res, 200, { ok: true, ...result });
+      } catch (err) {
+        sendJson(res, err?.statusCode || 400, { error: err?.message || "Failed to enqueue message" });
+      }
+      return true;
+    }
+    if (req.method === "PATCH") {
+      const body = await readJsonBody(req);
+      const queue = messageQueue.setPaused(id, Boolean(body.paused));
+      if (!body.paused) scheduleQueueDrain(id, 100);
+      feedCoordinator.notifyListChanged(id, { extraEvents: ["transcript_dirty"] });
+      sendJson(res, 200, { ok: true, queue });
+      return true;
+    }
+    if (req.method === "DELETE") {
+      const queue = messageQueue.clearQueue(id);
+      feedCoordinator.notifyListChanged(id, { extraEvents: ["transcript_dirty"] });
+      sendJson(res, 200, { ok: true, queue });
+      return true;
+    }
+  }
+  return false;
+}
+
+async function handleConversationActionRoute(req, res, url, pathname) {
+  const transcriptMatch = pathname.match(/^\/api\/conversations\/([^/]+)\/transcript$/);
+  if (req.method === "GET" && transcriptMatch) {
+    await handleGetTranscript(req, res, url, decodeURIComponent(transcriptMatch[1]));
+    return true;
+  }
+
+  const commandsListMatch = pathname.match(/^\/api\/conversations\/([^/]+)\/commands$/);
+  if (req.method === "GET" && commandsListMatch) {
+    const id = decodeURIComponent(commandsListMatch[1]);
+    sendJson(res, 200, await providerRegistry.forConversation(id).getCommands(id));
+    return true;
+  }
+
+  const subagentTranscriptMatch = pathname.match(/^\/api\/conversations\/([^/]+)\/subagents\/([^/]+)\/transcript$/);
+  if (req.method === "GET" && subagentTranscriptMatch) {
+    const id = decodeURIComponent(subagentTranscriptMatch[1]);
+    const subId = decodeURIComponent(subagentTranscriptMatch[2]);
+    try {
+      sendJson(res, 200, await providerRegistry.forConversation(id).getSubagentTranscript(id, subId));
+    } catch (err) {
+      sendJson(res, err?.statusCode || 404, { error: err?.message || "Subagent transcript unavailable" });
+    }
+    return true;
+  }
+
+  const subagentsMatch = pathname.match(/^\/api\/conversations\/([^/]+)\/subagents$/);
+  if (req.method === "GET" && subagentsMatch) {
+    const id = decodeURIComponent(subagentsMatch[1]);
+    sendJson(res, 200, { subagents: await providerRegistry.forConversation(id).getSubagents(id) });
+    return true;
+  }
+
+  const permMatch = pathname.match(/^\/api\/(?:conversations|acp\/sessions)\/([^/]+)\/permission$/);
+  if (req.method === "POST" && permMatch) {
+    const id = decodeURIComponent(permMatch[1]);
+    const body = await readJsonBody(req);
+    try {
+      const out = await providerRegistry.forConversation(id).resolvePermission(id, body);
+      invalidateIdleGemCache(id);
+      feedCoordinator.notifyListChanged(id, { extraEvents: ["transcript_dirty"] });
+      sendJson(res, 200, out);
+    } catch (err) {
+      sendJson(res, err?.statusCode || 500, { error: err?.message || "Failed to submit response" });
+    }
+    return true;
+  }
+
+  const btwMatch = pathname.match(/^\/api\/conversations\/([^/]+)\/btw$/);
+  if (req.method === "POST" && btwMatch) {
+    const id = decodeURIComponent(btwMatch[1]);
+    const body = await readJsonBody(req);
+    const { contextSummary, cwd } = await providerRegistry.forConversation(id).buildBtwContext(id);
+    sendJson(res, 200, await acpManager.runHeadlessBtw({ question: body.question || body.prompt || "", contextSummary, cwd }));
+    return true;
+  }
+
+  const commandMatch = pathname.match(/^\/api\/conversations\/([^/]+)\/command$/);
+  if (req.method === "POST" && commandMatch) {
+    const id = decodeURIComponent(commandMatch[1]);
+    const body = await readJsonBody(req);
+    const cmd = String(body.command || "").trim().toLowerCase().replace(/^\/+/, "");
+    try {
+      const out = await providerRegistry.forConversation(id).runCommand(id, cmd, body);
+      feedCoordinator.notifyListChanged(id, { extraEvents: ["transcript_dirty"] });
+      sendJson(res, 200, out);
+    } catch (err) {
+      sendJson(res, err?.statusCode || 400, { error: err?.message || "Command execution failed" });
+    }
+    return true;
+  }
+
+  const msgMatch = pathname.match(/^\/api\/conversations\/([^/]+)\/message$/);
+  if (req.method === "POST" && msgMatch) {
+    const id = decodeURIComponent(msgMatch[1]);
+    try {
+      const result = await dispatchMessageToConversation(id, await readJsonBody(req));
+      quickCache.delete(id);
+      readChatFeed.invalidate();
+      sseHub.emit("transcript_dirty", { convId: id });
+      sseHub.emit("conversations_dirty", { convId: id });
+      sendJson(res, 200, result);
+    } catch (err) {
+      sendJson(res, err?.statusCode || 500, { error: err?.message || "Send failed" });
+    }
+    return true;
+  }
+
+  const stopMatch = pathname.match(/^\/api\/conversations\/([^/]+)\/stop$/);
+  if (req.method === "POST" && stopMatch) {
+    const id = decodeURIComponent(stopMatch[1]);
+    if (messageQueue.getQueue(id).items.length > 0) messageQueue.setPaused(id, true);
+    const qState = messageQueue.getQueue(id);
+    const result = await providerRegistry.forConversation(id).stopTurn(id);
+    feedCoordinator.notifyListChanged(id, { extraEvents: ["transcript_dirty"] });
+    sendJson(res, 200, { ...result, queue: qState });
+    return true;
+  }
+
+  const followupMatch = pathname.match(/^\/api\/conversations\/([^/]+)\/followup$/);
+  if (req.method === "POST" && followupMatch) { await handleForkFollowup(req, res, decodeURIComponent(followupMatch[1])); return true; }
+
+  const handoffMatch = pathname.match(/^\/api\/conversations\/([^/]+)\/handoff$/);
+  if (req.method === "POST" && handoffMatch) { await handleHandoff(req, res, decodeURIComponent(handoffMatch[1])); return true; }
+
+  const convMatch = pathname.match(/^\/api\/conversations\/([^/]+)$/);
+  if (convMatch && req.method === "PATCH") {
+    const id = decodeURIComponent(convMatch[1]);
+    const body = await readJsonBody(req);
+    const annotations = {};
+    for (const k of ["title", "model", "effort", "approvalMode"]) if (typeof body[k] === "string") annotations[k] = body[k];
+    for (const k of ["pinned", "starred", "archived"]) if (typeof body[k] === "boolean") annotations[k] = body[k];
+    if (Array.isArray(body.tags)) annotations.tags = body.tags;
+    sendJson(res, 200, await providerRegistry.forConversation(id).updateAnnotations(id, annotations, body));
+    return true;
+  }
+  if (convMatch && req.method === "DELETE") {
+    const id = decodeURIComponent(convMatch[1]);
+    sendJson(res, 200, await providerRegistry.forConversation(id).deleteConversation(id));
+    return true;
+  }
+  return false;
+}
+
 // --- HTTP Server ---
 
 const server = http.createServer(async (req, res) => {
@@ -1561,24 +1728,6 @@ const server = http.createServer(async (req, res) => {
     }
 
     if (pathname.startsWith("/api/") && !isAuthorized(req)) return sendJson(res, 401, { error: "Unauthorized" });
-
-    if (req.method === "GET" && pathname === "/api/workspaces") {
-      await Promise.allSettled([
-        codexManager.isConfigured() && codexManager.metaByRawId.size === 0 ? codexManager.listThreads({ limit: 35, archived: false }) : Promise.resolve(),
-        claudeManager.isConfigured() && claudeManager.metaByRawId.size === 0 ? claudeManager.listSessions({ limit: 45, archived: false }) : Promise.resolve(),
-      ]);
-      return sendJson(res, 200, workspaceTools.buildWorkspacesDirectory());
-    }
-
-    if (pathname === "/api/models/providers") {
-      res.setHeader("Cache-Control", "no-store");
-      if (req.method !== "GET") return sendJson(res, 405, { error: "Model catalogue is read-only." });
-      if (url.searchParams.get("refresh") === "1") {
-        acpManager.modelsFetchedAt = 0;
-        if (typeof providerModels.invalidate === "function") providerModels.invalidate();
-      }
-      return sendJson(res, 200, await providerModels());
-    }
 
     if (pathname === "/api/provider-history/page") {
       res.setHeader("Cache-Control", "no-store");
@@ -1626,7 +1775,12 @@ const server = http.createServer(async (req, res) => {
     }
 
     if (req.method === "GET" && pathname === "/api/conversations") return await handleListConversations(req, res, url);
-
+    if (req.method === "POST" && pathname === "/api/conversations") return await handleCreateConversation(req, res);
+    if (req.method === "GET" && pathname === "/api/events") return sseHub.addClient(req, res, url.searchParams.get("convId") || "");
+    if (req.method === "POST" && pathname === "/api/btw") {
+      const body = await readJsonBody(req);
+      return sendJson(res, 200, await acpManager.runHeadlessBtw({ question: body.question || body.prompt || "", contextSummary: "", cwd: SCRATCH_ROOT }));
+    }
     if (req.method === "GET" && pathname === "/api/search") {
       const q = url.searchParams.get("q") || "";
       const { rows, errors } = await providerHistory.list();
@@ -1644,465 +1798,10 @@ const server = http.createServer(async (req, res) => {
       return sendJson(res, 200, { results: [...results, ...acpHits, ...codexHits, ...claudeHits, ...staticHits] });
     }
 
-    if (req.method === "GET" && pathname === "/api/events") return sseHub.addClient(req, res, url.searchParams.get("convId") || "");
-
-    if (req.method === "GET" && pathname === "/api/usage/providers") {
-      res.setHeader("Cache-Control", "no-store");
-      return sendJson(res, 200, await buildEnrichedProviderUsage());
-    }
-    if (req.method === "POST" && pathname === "/api/usage/providers/probe") {
-      res.setHeader("Cache-Control", "no-store");
-      if (claudeManager.isConfigured()) await claudeManager.probeRateLimits({ force: true }).catch(() => {});
-      return sendJson(res, 200, await buildEnrichedProviderUsage());
-    }
-    if (req.method === "POST" && pathname === "/api/usage/antigravity/claim-reset") {
-      const body = await readJsonBody(req);
-      try {
-        const claim = await claimAntigravityBankedReset({ resolveEnv: () => getLiveLsEnv(), resetId: body.resetId || "", project: body.project || "" });
-        return sendJson(res, 200, { ok: true, claim, ...(await buildEnrichedProviderUsage()) });
-      } catch (err) {
-        return sendJson(res, err?.statusCode || 400, { error: err?.message || "Failed to claim quota reset" });
-      }
-    }
-    if (req.method === "GET" && pathname === "/api/usage") {
-      if (usageMemo.encoded && !usageMemo.dirty && Date.now() - usageMemo.ts < 30_000) {
-        return sendEncodedJson(res, 200, usageMemo.encoded, req);
-      }
-      if (usageMemo.encoded) {
-        scheduleUsageRefresh();
-        return sendEncodedJson(res, 200, usageMemo.encoded, req);
-      }
-      await refreshUsageMemoAsync();
-      return sendEncodedJson(res, 200, usageMemo.encoded, req);
-    }
-
-    if (req.method === "POST" && (pathname === "/api/uploads" || pathname === "/api/files/upload")) {
-      try { return sendJson(res, 200, await workspaceTools.processUploadHttp(req, url, "")); }
-      catch (err) { return sendJson(res, err?.statusCode || 400, { error: err?.message || "Upload failed" }); }
-    }
-    if (req.method === "GET" && pathname === "/api/files") {
-      return sendJson(res, 200, await workspaceTools.listWorkspaceFiles("_workspace", url.searchParams.get("q") || "", {
-        cwd: url.searchParams.get("cwd") || "", dir: url.searchParams.get("dir") || "", scope: url.searchParams.get("scope") || "all",
-      }));
-    }
-    if (req.method === "POST" && pathname === "/api/conversations") return await handleCreateConversation(req, res);
-    if (req.method === "POST" && pathname === "/api/btw") {
-      const body = await readJsonBody(req);
-      return sendJson(res, 200, await acpManager.runHeadlessBtw({ question: body.question || body.prompt || "", contextSummary: "", cwd: SCRATCH_ROOT }));
-    }
-
-    const uploadMatch = pathname.match(/^\/api\/conversations\/([^/]+)\/upload$/);
-    if (req.method === "POST" && uploadMatch) {
-      try { return sendJson(res, 200, await workspaceTools.processUploadHttp(req, url, decodeURIComponent(uploadMatch[1]))); }
-      catch (err) { return sendJson(res, err?.statusCode || 400, { error: err?.message || "Upload failed" }); }
-    }
-
-    const transcriptMatch = pathname.match(/^\/api\/conversations\/([^/]+)\/transcript$/);
-    if (req.method === "GET" && transcriptMatch) return await handleGetTranscript(req, res, url, decodeURIComponent(transcriptMatch[1]));
-
-    const fileMatch = pathname.match(/^\/api\/conversations\/([^/]+)\/file$/);
-    if ((req.method === "GET" || req.method === "HEAD" || req.method === "DELETE") && fileMatch) {
-      return await workspaceTools.serveConversationFile(req, res, url, decodeURIComponent(fileMatch[1]));
-    }
-
-    const filesListMatch = pathname.match(/^\/api\/conversations\/([^/]+)\/files$/);
-    if (req.method === "GET" && filesListMatch) {
-      return sendJson(res, 200, await workspaceTools.listWorkspaceFiles(decodeURIComponent(filesListMatch[1]), url.searchParams.get("q") || "", {
-        cwd: url.searchParams.get("cwd") || "", dir: url.searchParams.get("dir") || "", scope: url.searchParams.get("scope") || "all",
-      }));
-    }
-
-    const gitMatch = pathname.match(/^\/api\/conversations\/([^/]+)\/git$/);
-    if (req.method === "GET" && gitMatch) {
-      return sendJson(res, 200, { repos: await workspaceTools.inspectGitWorkspace(decodeURIComponent(gitMatch[1])) });
-    }
-    const gitActionMatch = pathname.match(/^\/api\/conversations\/([^/]+)\/git\/action$/);
-    if (req.method === "POST" && gitActionMatch) {
-      const id = decodeURIComponent(gitActionMatch[1]);
-      const body = await readJsonBody(req);
-      const { roots } = await workspaceTools.getConvWorkspaceInfo(id);
-      try {
-        const result = await executeGitAction({
-          roots, workspace: body.workspace || "", action: body.action || "", filePath: body.filePath || "",
-          message: body.message || "", stageAll: Boolean(body.stageAll), branch: body.branch || "", confirm: body.confirm === true,
-        });
-        const repos = await inspectGitRepos(roots);
-        sseHub.emit("transcript_dirty", { convId: id });
-        return sendJson(res, 200, { ...result, repos });
-      } catch (err) {
-        return sendJson(res, err?.statusCode || 400, { error: err?.message || "Git action failed" });
-      }
-    }
-
-    const taskLogMatch = pathname.match(/^\/api\/conversations\/([^/]+)\/tasks\/([^/]+)\/log$/);
-    if (req.method === "GET" && taskLogMatch) {
-      const id = decodeURIComponent(taskLogMatch[1]);
-      const taskId = decodeURIComponent(taskLogMatch[2]);
-      const offsetParam = url.searchParams.get("offset");
-      return sendJson(res, 200, parseTaskLogTail(path.join(BRAIN_ROOT, safeConvDirName(id)), taskId, {
-        offset: offsetParam !== null ? Number(offsetParam) : -1, maxBytes: 65536,
-      }));
-    }
-
-    const commandsListMatch = pathname.match(/^\/api\/conversations\/([^/]+)\/commands$/);
-    if (req.method === "GET" && commandsListMatch) {
-      const id = decodeURIComponent(commandsListMatch[1]);
-      const kind = getProviderKind(id);
-      if (kind === "codex") {
-        const revertPoints = codexManager.isConfigured() ? await codexManager.getRevertPoints(id).catch(() => []) : [];
-        return sendJson(res, 200, listProviderCommands({ provider: "codex", revertPoints }));
-      }
-      if (kind === "claude") {
-        const claudeCommands = claudeManager.isConfigured() ? await claudeManager.getSupportedCommands(id).catch(() => []) : [];
-        return sendJson(res, 200, listProviderCommands({ provider: "claude", claudeCommands }));
-      }
-      return sendJson(res, 200, listProviderCommands({ provider: "gemini" }));
-    }
-
-    const subagentTranscriptMatch = pathname.match(/^\/api\/conversations\/([^/]+)\/subagents\/([^/]+)\/transcript$/);
-    if (req.method === "GET" && subagentTranscriptMatch) {
-      const id = decodeURIComponent(subagentTranscriptMatch[1]);
-      const subId = decodeURIComponent(subagentTranscriptMatch[2]);
-      const kind = getProviderKind(id);
-      try {
-        if (kind === "claude" && claudeManager.isConfigured()) return sendJson(res, 200, await claudeManager.getSubagentTranscript(id, subId));
-        if (kind === "codex" && codexManager.isConfigured()) {
-          const payload = await codexManager.getTranscriptPayload(isNativeCodexId(subId) ? subId : `provider:native:codex:${subId}`, { limit: 60 });
-          delete payload.referencedPaths;
-          return sendJson(res, 200, payload);
-        }
-        const subParsed = parseTranscriptFull(subId, -1, "RUN_STATE_IDLE");
-        delete subParsed.referencedPaths;
-        return sendJson(res, 200, { id: subId, ...subParsed });
-      } catch (err) {
-        return sendJson(res, err?.statusCode || 404, { error: err?.message || "Subagent transcript unavailable" });
-      }
-    }
-
-    const subagentsMatch = pathname.match(/^\/api\/conversations\/([^/]+)\/subagents$/);
-    if (req.method === "GET" && subagentsMatch) {
-      const id = decodeURIComponent(subagentsMatch[1]);
-      const kind = getProviderKind(id);
-      if (kind === "claude" && claudeManager.isConfigured()) return sendJson(res, 200, { subagents: await claudeManager.getSubagents(id) });
-      if (kind === "codex" && codexManager.isConfigured()) {
-        const tr = await codexManager.getTranscriptPayload(id, { limit: 25 }).catch(() => ({ subagents: [] }));
-        return sendJson(res, 200, { subagents: tr.subagents || [] });
-      }
-      const subResp = await callConversationService("ListConversations", { parentConversationId: id, pageSize: 40, includeArchived: true });
-      const enriched = (Array.isArray(subResp.conversations) ? subResp.conversations : []).map((c) => ({
-        ...c, telemetry: parseTranscriptQuick(c.id, c.state?.runState),
-      }));
-      return sendJson(res, 200, { subagents: enriched });
-    }
-
-    const artifactMatch = pathname.match(/^\/api\/conversations\/([^/]+)\/artifacts\/([^/]+)$/);
-    if (req.method === "GET" && artifactMatch) {
-      const id = decodeURIComponent(artifactMatch[1]);
-      const rawRel = decodeURIComponent(artifactMatch[2]).replace(/\\/g, "/");
-      if (!rawRel || rawRel.includes("..")) return sendJson(res, 400, { error: "Invalid artifact filename" });
-      const convRoot = path.resolve(path.join(BRAIN_ROOT, id));
-      const fullPath = path.resolve(path.join(convRoot, rawRel));
-      if (!fullPath.startsWith(convRoot + path.sep) || !fs.existsSync(fullPath)) return sendJson(res, 404, { error: "Artifact not found" });
-      const st = fs.statSync(fullPath);
-      const ext = path.extname(fullPath).toLowerCase();
-      if ([".png", ".jpg", ".jpeg", ".webp", ".gif", ".bmp", ".svg", ".pdf", ".mp4", ".webm", ".mov", ".m4v", ".mkv", ".avi", ".3gp", ".mp3", ".wav", ".m4a", ".ogg", ".oga", ".aac", ".flac", ".opus"].includes(ext)) {
-        const isImage = [".png", ".jpg", ".jpeg", ".webp", ".gif", ".bmp", ".svg"].includes(ext);
-        const isVideo = [".mp4", ".webm", ".mov", ".m4v", ".mkv", ".avi", ".3gp"].includes(ext);
-        const isPdf = ext === ".pdf";
-        const isAudio = !isImage && !isVideo && !isPdf;
-        const urlPath = `/api/conversations/${encodeURIComponent(id)}/file?path=${encodeURIComponent(fullPath)}&raw=1`;
-        const thumbUrlPath = isVideo ? `/api/conversations/${encodeURIComponent(id)}/file?path=${encodeURIComponent(fullPath)}&thumb=1` : (isImage ? urlPath : "");
-        return sendJson(res, 200, { name: path.basename(fullPath), path: fullPath, sizeBytes: st.size, isImage, isPdf, isVideo, isAudio, urlPath, thumbUrlPath, content: "" });
-      }
-      return sendJson(res, 200, { name: rawRel, path: fullPath, content: fs.readFileSync(fullPath, "utf8") });
-    }
-
-    const permMatch = pathname.match(/^\/api\/(?:conversations|acp\/sessions)\/([^/]+)\/permission$/);
-    if (req.method === "POST" && permMatch) {
-      const id = decodeURIComponent(permMatch[1]);
-      const body = await readJsonBody(req);
-      const kind = getProviderKind(id);
-      try {
-        let out;
-        if (kind === "gemini") {
-          out = await resolveGeminiPermission(id, body);
-        } else {
-          const mgr = kind === "codex" ? (ensureConfiguredManager("codex"), codexManager)
-            : (kind === "claude" ? (ensureConfiguredManager("claude"), claudeManager) : acpManager);
-          out = await mgr.resolvePermission(id, body.requestId, body);
-        }
-        invalidateIdleGemCache(id);
-        feedCoordinator.notifyListChanged(id, { extraEvents: ["transcript_dirty"] });
-        return sendJson(res, 200, out);
-      } catch (err) {
-        return sendJson(res, err?.statusCode || 500, { error: err?.message || "Failed to submit response" });
-      }
-    }
-
-    const btwMatch = pathname.match(/^\/api\/conversations\/([^/]+)\/btw$/);
-    if (req.method === "POST" && btwMatch) {
-      const id = decodeURIComponent(btwMatch[1]);
-      const body = await readJsonBody(req);
-      const kind = getProviderKind(id);
-      let contextSummary = "", cwd = SCRATCH_ROOT;
-      if ((kind === "codex" && codexManager.isConfigured()) || (kind === "claude" && claudeManager.isConfigured())) {
-        const mgr = kind === "codex" ? codexManager : claudeManager;
-        const ws = await mgr.getWorkspaceRoot(id).catch(() => "");
-        if (ws && fs.existsSync(ws)) cwd = ws;
-        const tr = await mgr.getTranscriptPayload(id, { limit: kind === "codex" ? 8 : 16 }).catch(() => null);
-        if (tr?.conversation) {
-          contextSummary = `Title: ${tr.conversation.annotations.title}${tr.conversation.telemetry.lastReplySnippet ? "\nLatest reply: " + tr.conversation.telemetry.lastReplySnippet : ""}`;
-        }
-      } else if (kind === "acp") {
-        try {
-          const c = acpManager.getTranscriptPayload(id).conversation;
-          contextSummary = `Title: ${c?.annotations?.title || id}${c?.telemetry?.lastReplySnippet ? "\nLatest reply: " + c.telemetry.lastReplySnippet : ""}`;
-        } catch {}
-      } else {
-        try {
-          const convResp = await callConversationService("GetConversation", { conversationId: id });
-          const conv = convResp.conversation || convResp;
-          const quick = parseTranscriptQuick(id, conv?.state?.runState);
-          const proj = conv?.metadata?.projectId || "";
-          if (proj && proj !== "outside-of-project") {
-            const cand = path.join(SCRATCH_ROOT, proj);
-            if (fs.existsSync(cand) && fs.statSync(cand).isDirectory()) cwd = cand;
-          }
-          contextSummary = `Title: ${conv?.annotations?.title || conv?.state?.summary || id}${quick.lastReplySnippet ? "\nLatest reply: " + quick.lastReplySnippet : ""}`;
-        } catch {}
-      }
-      return sendJson(res, 200, await acpManager.runHeadlessBtw({ question: body.question || body.prompt || "", contextSummary, cwd }));
-    }
-
-    const queueItemMatch = pathname.match(/^\/api\/conversations\/([^/]+)\/queue\/([^/]+)$/);
-    if (queueItemMatch) {
-      const id = decodeURIComponent(queueItemMatch[1]);
-      const qid = decodeURIComponent(queueItemMatch[2]);
-      if (req.method === "PATCH") {
-        const body = await readJsonBody(req);
-        try {
-          if (body.action === "send_now" || body.action === "steer") {
-            const removed = messageQueue.removeItem(id, qid);
-            if (!removed.removed) return sendJson(res, 404, { error: "Queued message not found" });
-            const item = removed.removed;
-            const textToSend = typeof body.text === "string" && body.text.trim() ? body.text : item.text;
-            try {
-              const dispatched = await dispatchMessageToConversation(id, {
-                prompt: textToSend, attachments: item.attachments, model: item.model,
-                effort: item.effort, approvalMode: item.approvalMode, mode: body.action === "steer" ? "steer" : (item.mode || "send"),
-              });
-              feedCoordinator.notifyListChanged(id, { extraEvents: ["transcript_dirty"] });
-              return sendJson(res, 200, { ok: true, dispatched, queue: removed.queue });
-            } catch (err) {
-              messageQueue.requeueFront(id, item);
-              return sendJson(res, err?.statusCode || 500, { error: err?.message || "Dispatch failed", queue: messageQueue.getQueue(id) });
-            }
-          }
-          const result = messageQueue.updateItem(id, qid, {
-            ...(typeof body.text === "string" || typeof body.prompt === "string" ? { text: body.text ?? body.prompt } : {}),
-            ...(body.direction ? { direction: body.direction } : {}),
-            ...(typeof body.index === "number" ? { index: body.index } : {}),
-            ...(typeof body.mode === "string" ? { mode: body.mode } : {}),
-          });
-          feedCoordinator.notifyListChanged(id, { extraEvents: ["transcript_dirty"] });
-          return sendJson(res, 200, { ok: true, ...result });
-        } catch (err) {
-          return sendJson(res, err?.statusCode || 400, { error: err?.message || "Queue update failed" });
-        }
-      }
-      if (req.method === "DELETE") {
-        try {
-          const result = messageQueue.removeItem(id, qid);
-          feedCoordinator.notifyListChanged(id, { extraEvents: ["transcript_dirty"] });
-          return sendJson(res, 200, { ok: true, ...result });
-        } catch (err) {
-          return sendJson(res, err?.statusCode || 404, { error: err?.message || "Queue item not found" });
-        }
-      }
-    }
-
-    const queueMatch = pathname.match(/^\/api\/conversations\/([^/]+)\/queue$/);
-    if (queueMatch) {
-      const id = decodeURIComponent(queueMatch[1]);
-      if (req.method === "GET") return sendJson(res, 200, { convId: id, ...messageQueue.getQueue(id) });
-      if (req.method === "POST") {
-        const body = await readJsonBody(req);
-        try {
-          if (body.pauseQueue === true) messageQueue.setPaused(id, true);
-          const result = messageQueue.enqueue(id, {
-            text: body.prompt ?? body.text ?? "", attachments: Array.isArray(body.attachments) ? body.attachments : [],
-            mode: body.mode || "send", model: body.model || "", effort: body.effort || body.reasoningEffort || "", approvalMode: body.approvalMode || "",
-          });
-          if (!result.queue.paused) scheduleQueueDrain(id, 120);
-          feedCoordinator.notifyListChanged(id, { extraEvents: ["transcript_dirty"] });
-          return sendJson(res, 200, { ok: true, ...result });
-        } catch (err) {
-          return sendJson(res, err?.statusCode || 400, { error: err?.message || "Failed to enqueue message" });
-        }
-      }
-      if (req.method === "PATCH") {
-        const body = await readJsonBody(req);
-        const queue = messageQueue.setPaused(id, Boolean(body.paused));
-        if (!body.paused) scheduleQueueDrain(id, 100);
-        feedCoordinator.notifyListChanged(id, { extraEvents: ["transcript_dirty"] });
-        return sendJson(res, 200, { ok: true, queue });
-      }
-      if (req.method === "DELETE") {
-        const queue = messageQueue.clearQueue(id);
-        feedCoordinator.notifyListChanged(id, { extraEvents: ["transcript_dirty"] });
-        return sendJson(res, 200, { ok: true, queue });
-      }
-    }
-
-    const commandMatch = pathname.match(/^\/api\/conversations\/([^/]+)\/command$/);
-    if (req.method === "POST" && commandMatch) {
-      const id = decodeURIComponent(commandMatch[1]);
-      const body = await readJsonBody(req);
-      const cmd = String(body.command || "").trim().toLowerCase().replace(/^\/+/, "");
-      const kind = getProviderKind(id);
-      try {
-        if (cmd === "compact" && (kind === "codex" || kind === "claude")) {
-          ensureConfiguredManager(kind);
-          const out = kind === "codex" ? await codexManager.compactThread(id) : await claudeManager.compactSession(id);
-          feedCoordinator.notifyListChanged(id, { extraEvents: ["transcript_dirty"] });
-          return sendJson(res, 200, out);
-        }
-        if (cmd === "review") {
-          if (kind === "codex") {
-            ensureConfiguredManager("codex");
-            const out = await codexManager.reviewThread(id, {
-              delivery: body.delivery || "inline", scope: body.scope || "uncommitted",
-              branch: body.branch || "", commitSha: body.commitSha || "", instructions: body.instructions || body.args || "",
-            });
-            feedCoordinator.notifyListChanged(id, { extraEvents: ["transcript_dirty"] });
-            return sendJson(res, 200, out);
-          }
-          const prompt = body.args
-            ? `Review these changes carefully and summarize bugs, edge cases, and fixes:\n${body.args}`
-            : "Review all uncommitted git changes in this repository and summarize issues, bugs, and suggested fixes.";
-          const dispatched = await dispatchMessageToConversation(id, { prompt });
-          feedCoordinator.notifyListChanged(id, { extraEvents: ["transcript_dirty"] });
-          return sendJson(res, 200, { ok: true, command: "review", dispatched });
-        }
-        if (cmd === "revert" && kind === "codex") {
-          ensureConfiguredManager("codex");
-          const out = await codexManager.revertThread(id, { beforeTurnId: body.beforeTurnId || body.turnId || "" });
-          feedCoordinator.notifyListChanged(id, { extraEvents: ["transcript_dirty"] });
-          return sendJson(res, 200, out);
-        }
-        if (kind === "claude") {
-          ensureConfiguredManager("claude");
-          const dispatched = await dispatchMessageToConversation(id, { prompt: `/${cmd}${String(body.args || "").trim() ? ` ${String(body.args).trim()}` : ""}` });
-          return sendJson(res, 200, { ok: true, command: cmd, dispatched });
-        }
-        return sendJson(res, 400, { error: cmd === "compact" ? "/compact is supported on Codex and Claude Code sessions." : (cmd === "revert" ? "/revert is supported on Codex threads." : `Unknown command: /${cmd}`) });
-      } catch (err) {
-        return sendJson(res, err?.statusCode || 400, { error: err?.message || "Command execution failed" });
-      }
-    }
-
-    const msgMatch = pathname.match(/^\/api\/conversations\/([^/]+)\/message$/);
-    if (req.method === "POST" && msgMatch) {
-      const id = decodeURIComponent(msgMatch[1]);
-      try {
-        const result = await dispatchMessageToConversation(id, await readJsonBody(req));
-        quickCache.delete(id);
-        readChatFeed.invalidate();
-        sseHub.emit("transcript_dirty", { convId: id });
-        sseHub.emit("conversations_dirty", { convId: id });
-        return sendJson(res, 200, result);
-      } catch (err) {
-        return sendJson(res, err?.statusCode || 500, { error: err?.message || "Send failed" });
-      }
-    }
-
-    const stopMatch = pathname.match(/^\/api\/conversations\/([^/]+)\/stop$/);
-    if (req.method === "POST" && stopMatch) {
-      const id = decodeURIComponent(stopMatch[1]);
-      if (messageQueue.getQueue(id).items.length > 0) messageQueue.setPaused(id, true);
-      const qState = messageQueue.getQueue(id);
-      const kind = getProviderKind(id);
-      if (kind === "codex" || kind === "claude" || kind === "acp") {
-        if (kind !== "acp") ensureConfiguredManager(kind);
-        const result = kind === "codex"
-          ? await codexManager.stopTurn(id)
-          : (kind === "claude" ? await claudeManager.stopTurn(id) : await acpManager.cancelSession(id));
-        feedCoordinator.notifyListChanged(id, { extraEvents: ["transcript_dirty"] });
-        return sendJson(res, 200, { ...result, queue: qState });
-      }
-      const result = await runAgentApi(["send-message", "--title=Stop request", id, "[MOBILE_STOP] STOP IMMEDIATELY: Cancel your current task, cancel any active goal, and yield back to the user now without taking further actions."]);
-      quickCache.delete(id);
-      feedCoordinator.notifyListChanged(id, { extraEvents: ["transcript_dirty"] });
-      return sendJson(res, 200, { ok: true, conversationId: id, mode: "stop_signal_sent", result, queue: qState });
-    }
-
-    const followupMatch = pathname.match(/^\/api\/conversations\/([^/]+)\/followup$/);
-    if (req.method === "POST" && followupMatch) return await handleForkFollowup(req, res, decodeURIComponent(followupMatch[1]));
-
-    const handoffMatch = pathname.match(/^\/api\/conversations\/([^/]+)\/handoff$/);
-    if (req.method === "POST" && handoffMatch) return await handleHandoff(req, res, decodeURIComponent(handoffMatch[1]));
-
-    const convMatch = pathname.match(/^\/api\/conversations\/([^/]+)$/);
-    if (convMatch && req.method === "PATCH") {
-      const id = decodeURIComponent(convMatch[1]);
-      const body = await readJsonBody(req);
-      const annotations = {};
-      for (const k of ["title", "model", "effort", "approvalMode"]) if (typeof body[k] === "string") annotations[k] = body[k];
-      for (const k of ["pinned", "starred", "archived"]) if (typeof body[k] === "boolean") annotations[k] = body[k];
-      if (Array.isArray(body.tags)) annotations.tags = body.tags;
-      const kind = getProviderKind(id);
-
-      if (kind === "codex" || kind === "claude") {
-        ensureConfiguredManager(kind);
-        const mgr = kind === "codex" ? codexManager : claudeManager;
-        if (typeof body.title === "string") await (kind === "codex" ? mgr.renameThread(id, body.title) : mgr.renameSession(id, body.title));
-        if (typeof body.archived === "boolean") await mgr.setArchived(id, body.archived);
-        const cfg = await mgr.setSessionConfig(id, annotations);
-        const saved = providerAnnotations.update(id, annotations);
-        readChatFeed.invalidate();
-        return sendJson(res, 200, { ok: true, annotations: { ...(cfg?.annotations || {}), ...saved } });
-      }
-      if (kind === "acp") {
-        readChatFeed.invalidate();
-        return sendJson(res, 200, await acpManager.updateAnnotations(id, annotations));
-      }
-      const desktopOnlyAnn = {};
-      for (const k of ["title", "pinned", "starred", "archived", "tags"]) if (annotations[k] !== undefined) desktopOnlyAnn[k] = annotations[k];
-      if (typeof annotations.model === "string" || typeof annotations.effort === "string" || typeof annotations.approvalMode === "string") {
-        providerAnnotations.update(id, {
-          ...(typeof annotations.model === "string" ? { model: annotations.model } : {}),
-          ...(typeof annotations.effort === "string" ? { effort: annotations.effort } : {}),
-          ...(typeof annotations.approvalMode === "string" ? { approvalMode: annotations.approvalMode } : {}),
-        });
-      }
-      const updated = Object.keys(desktopOnlyAnn).length
-        ? await callConversationService("UpdateConversation", { conversationId: id, annotations: desktopOnlyAnn })
-        : { ok: true, annotations };
-      readChatFeed.invalidate();
-      return sendJson(res, 200, updated);
-    }
-
-    if (convMatch && req.method === "DELETE") {
-      const id = decodeURIComponent(convMatch[1]);
-      const kind = getProviderKind(id);
-      if (kind === "codex" || kind === "claude" || kind === "acp") {
-        if (kind !== "acp") ensureConfiguredManager(kind);
-        const out = kind === "codex"
-          ? await codexManager.deleteThread(id)
-          : (kind === "claude" ? await claudeManager.deleteSession(id) : acpManager.deleteSession(id));
-        readChatFeed.invalidate();
-        return sendJson(res, 200, out);
-      }
-      const deleted = await callConversationService("DeleteConversation", { conversationId: id });
-      desktopConvCache.delete(id);
-      invalidateIdleGemCache(id);
-      quickCache.delete(id);
-      transcriptCache.delete(id);
-      logParseCache.delete(id);
-      readChatFeed.invalidate("desktop:");
-      sseHub.emit("conversations_dirty", { convId: id });
-      return sendJson(res, 200, deleted);
-    }
+    if (await handleUsageAndModelRoute(req, res, url, pathname)) return;
+    if (await handleWorkspaceAndArtifactRoute(req, res, url, pathname)) return;
+    if (await handleQueueRoute(req, res, pathname)) return;
+    if (await handleConversationActionRoute(req, res, url, pathname)) return;
 
     sendJson(res, 404, { error: "Not found" });
   } catch (err) {
