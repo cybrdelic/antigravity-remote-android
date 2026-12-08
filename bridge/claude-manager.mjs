@@ -224,16 +224,25 @@ export class ClaudeManager {
     const usableDefModel = this.#safeDefaultModel(defaults);
     const hasExactDefault = Boolean(usableDefModel && models.some((m) => m.id === usableDefModel));
     const preferredFallback = models.some((m) => m.id === "opus") ? "opus" : "default";
-    const annotated = models.map((m) => ({
-      ...m,
-      isDefault: Boolean(
-        (hasExactDefault && m.id === usableDefModel)
-        || (!hasExactDefault && (m.id === preferredFallback || m.isDefault))
-      ),
-      defaultEffort: m.efforts?.length && defaults.effort && m.efforts.some((e) => e.id === defaults.effort)
-        ? defaults.effort
-        : m.defaultEffort,
-    }));
+    const overageOk = this.#isOverageAllowed();
+    const annotated = models.map((m) => {
+      const isFableModel = m.id === "fable" || m.id.toLowerCase().includes("fable");
+      let desc = m.description || "";
+      if (isFableModel && !overageOk) {
+        desc = "Requires extra Claude usage credits · Opus 5.5 works on Pro";
+      }
+      return {
+        ...m,
+        ...(desc ? { description: desc } : {}),
+        isDefault: Boolean(
+          (hasExactDefault && m.id === usableDefModel)
+          || (!hasExactDefault && (m.id === preferredFallback || m.isDefault))
+        ),
+        defaultEffort: m.efforts?.length && defaults.effort && m.efforts.some((e) => e.id === defaults.effort)
+          ? defaults.effort
+          : m.defaultEffort,
+      };
+    });
     const rev = createHash("sha256").update(JSON.stringify(annotated)).digest("hex").slice(0, 24);
     return {
       id: "claude-code",
@@ -410,7 +419,7 @@ export class ClaudeManager {
         activeSteps: [],
         artifactCount: 0,
         mediaCount: 0,
-        lastReplySnippet: live?.lastReplySnippet || safeMarkdown(info.summary || "", 120),
+        lastReplySnippet: live?.lastReplySnippet || ((cwd ? path.basename(cwd) : "") + (info.gitBranch ? ` · ${info.gitBranch}` : "")),
         totalTokens,
         contextUsedTokens,
         contextLimitTokens,

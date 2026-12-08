@@ -549,7 +549,7 @@ test("usage-aggregator deduplicates Codex cumulative totals and Claude streaming
   assert.equal(claudeProv.plan, "Claude Pro");
 });
 
-test("antigravityUsage normalizes GetUserStatus quota pools, reset times, plan tier, and credits", () => {
+test("antigravityUsage normalizes GetUserStatus + RetrieveUserQuotaSummary (5h and weekly) quota pools", () => {
   const res = antigravityUsage({
     userStatus: {
       planStatus: {
@@ -565,15 +565,50 @@ test("antigravityUsage normalizes GetUserStatus quota pools, reset times, plan t
         ],
       },
     },
-  }, 1_796_730_000_000);
-  assert.equal(res.status, "ok");
+  }, Date.parse("2026-12-08T10:00:00Z"), {
+    response: {
+      groups: [
+        {
+          displayName: "Gemini Models",
+          buckets: [
+            {
+              bucketId: "gemini-weekly",
+              window: "weekly",
+              remainingFraction: 0.023,
+              resetTime: "2026-12-08T06:03:59Z",
+              description: "You have used some of your weekly limit, it will fully refresh in 2 days, 12 hours.",
+            },
+            {
+              bucketId: "gemini-5h",
+              window: "5h",
+              remainingFraction: 0.99,
+              description: "Will refresh in 4 hours, 59 minutes.",
+            },
+          ],
+        },
+        {
+          displayName: "Claude and GPT models",
+          buckets: [
+            { bucketId: "3p-weekly", window: "weekly", remainingFraction: 1 },
+            { bucketId: "3p-5h", window: "5h", remainingFraction: 1 },
+          ],
+        },
+      ],
+    },
+  });
+  assert.equal(res.status, "partial");
   assert.equal(res.source, "antigravity-ls");
   assert.equal(res.plan, "Antigravity Pro");
   assert.match(res.note, /500 prompt/);
-  assert.equal(res.windows.length, 2);
-  assert.equal(res.windows[0].label, "Gemini 4 Pool");
+  assert.equal(res.windows.length, 4);
+  assert.equal(res.windows[0].label, "Gemini · 5-hour limit");
   assert.equal(res.windows[0].remainingPercent, 96);
   assert.equal(res.windows[0].usedPercent, 4);
-  assert.equal(res.windows[1].label, "Antigravity Claude Pool");
-  assert.equal(res.windows[1].remainingPercent, 100);
+  assert.equal(res.windows[1].label, "Gemini · Weekly limit");
+  assert.equal(res.windows[1].remainingPercent, 2.3);
+  assert.equal(res.windows[1].usedPercent, 97.7);
+  assert.equal(res.windows[1].windowMinutes, 10080);
+  assert.ok(Date.parse(res.windows[1].resetAt) > Date.parse("2026-12-10T00:00:00Z"));
+  assert.equal(res.windows[2].label, "Antigravity Claude · 5h");
+  assert.equal(res.windows[3].label, "Antigravity Claude · Weekly");
 });

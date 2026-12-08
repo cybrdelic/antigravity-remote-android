@@ -264,19 +264,19 @@ final class GlassSurfaceDrawable extends Drawable {
                 if (b.width() <= 0 || b.height() <= 0) return;
                 if (prevH != b.height()) {
                     prevH = b.height();
-                    int cSolid = Theme.withAlpha(th.GLASS_BAR, th.lightMode ? 82 : 64);
-                    int cMid = Theme.withAlpha(th.GLASS_BAR, th.lightMode ? 36 : 26);
+                    int cSolid = Theme.withAlpha(th.GLASS_BAR, th.lightMode ? 240 : 232);
+                    int cMid = Theme.withAlpha(th.GLASS_BAR, th.lightMode ? 204 : 194);
                     int cEdge = Theme.withAlpha(th.GLASS_BAR, 0);
                     if (topFade) {
                         p.setShader(new LinearGradient(
                             0f, b.top, 0f, b.bottom,
                             new int[]{cSolid, cMid, cEdge},
-                            new float[]{0f, 0.72f, 1f}, Shader.TileMode.CLAMP));
+                            new float[]{0f, 0.78f, 1f}, Shader.TileMode.CLAMP));
                     } else {
                         p.setShader(new LinearGradient(
                             0f, b.top, 0f, b.bottom,
                             new int[]{cEdge, cMid, cSolid},
-                            new float[]{0f, 0.28f, 1f}, Shader.TileMode.CLAMP));
+                            new float[]{0f, 0.22f, 1f}, Shader.TileMode.CLAMP));
                     }
                 }
                 canvas.drawRect(b, p);

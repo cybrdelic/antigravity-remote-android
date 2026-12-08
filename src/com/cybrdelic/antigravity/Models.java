@@ -426,23 +426,39 @@ final class Models {
             if (isWaiting() && statusDetail != null && !statusDetail.isEmpty()) {
                 return statusDetail;
             }
+            String cand = "";
             if (lastReplySnippet != null && !lastReplySnippet.isEmpty()) {
-                return lastReplySnippet;
-            }
-            if (summary != null && !summary.isEmpty()) {
+                cand = lastReplySnippet.trim().replaceAll("\\s+", " ");
+            } else if (summary != null && !summary.isEmpty()) {
                 String clean = summary;
                 int fuIdx = clean.indexOf("User follow-up:");
                 if (fuIdx >= 0 && clean.startsWith("Continuing from conversation")) {
                     clean = clean.substring(fuIdx + "User follow-up:".length());
                 }
-                return clean
+                cand = clean
                     .replace("[MOBILE_USER]", "")
                     .replaceAll("\\[([^\\]]+)\\]\\((?:file:///|https?://|conversation://)[^)]*\\)", "$1")
                     .replaceAll("file:///[^\\s)]+", "")
                     .replaceAll("\\s+", " ")
                     .trim();
             }
-            return "";
+            String tNorm = displayTitle().replace("\u2026", "").trim().toLowerCase(Locale.US);
+            String cNorm = cand.replace("\u2026", "").trim().toLowerCase(Locale.US);
+            if (!cNorm.isEmpty() && !cNorm.equals(tNorm) && !tNorm.startsWith(cNorm)) {
+                return cand;
+            }
+            StringBuilder meta = new StringBuilder();
+            if (projectId != null && !projectId.trim().isEmpty()
+                    && !"outside-of-project".equals(projectId)
+                    && !"claude".equalsIgnoreCase(projectId)
+                    && !"codex".equalsIgnoreCase(projectId)) {
+                meta.append(projectId.trim());
+            }
+            if (branch != null && !branch.trim().isEmpty()) {
+                if (meta.length() > 0) meta.append(" \u00b7 ");
+                meta.append(branch.trim());
+            }
+            return meta.toString();
         }
     }
 

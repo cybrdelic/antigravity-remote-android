@@ -672,6 +672,11 @@ final class SheetsController {
             card.addView(hdr);
 
             if (!acc.windows.isEmpty()) {
+                if (!acc.note.isEmpty() && ("gemini".equals(acc.id) || "codex".equals(acc.id))) {
+                    TextView noteTv = UiWidgets.text(ctx, acc.note, 10.5f, th.FAINT, false);
+                    noteTv.setPadding(0, Theme.dp(ctx, 5), 0, 0);
+                    card.addView(noteTv);
+                }
                 for (ProviderLimits.Window w : acc.windows) {
                     Double usedVal = w.usedForMeter();
                     double usedPct = usedVal != null ? usedVal : 0.0;
@@ -684,8 +689,9 @@ final class SheetsController {
                     rowTop.addView(UiWidgets.text(ctx, w.label, 12.5f, th.INK, true),
                         new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
                     int pCol = usedPct >= 90 ? th.RED : (usedPct >= 75 ? th.AMBER : th.BLUE_TEXT);
+                    String pctFmt = Math.abs(usedPct - Math.rint(usedPct)) < 0.05 ? "%.0f%% used" : "%.1f%% used";
                     rowTop.addView(UiWidgets.boldText(ctx,
-                        String.format(Locale.US, "%.0f%% used", usedPct), 12f, pCol));
+                        String.format(Locale.US, pctFmt, usedPct), 12f, pCol));
                     row.addView(rowTop);
 
                     View bar = UiWidgets.buildContextMeterBar(ctx, th, usedPct);
@@ -737,11 +743,15 @@ final class SheetsController {
 
             if (provStats != null) {
                 card.addView(statSpacer());
-                String actLine = "5h: " + Models.formatTokensCompact(provStats.window5h.totalTokens)
-                    + " tok (" + provStats.window5h.turns + "t)"
-                    + "  \u00b7  7d: " + Models.formatTokensCompact(provStats.window7d.totalTokens)
-                    + " tok (" + provStats.window7d.turns + "t)";
-                card.addView(UiWidgets.text(ctx, actLine, 11f, th.MUTED, false));
+                LinearLayout actRow = new LinearLayout(ctx);
+                actRow.setOrientation(LinearLayout.HORIZONTAL);
+                actRow.addView(UiWidgets.text(ctx,
+                    "5h: " + Models.formatTokensCompact(provStats.window5h.totalTokens) + " (" + provStats.window5h.turns + "t)",
+                    11f, th.MUTED, false), new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+                actRow.addView(UiWidgets.text(ctx,
+                    "7d: " + Models.formatTokensCompact(provStats.window7d.totalTokens) + " (" + provStats.window7d.turns + "t)",
+                    11f, th.MUTED, false));
+                card.addView(actRow);
                 if (!provStats.window7d.byModel.isEmpty()) {
                     Models.ModelUsageRow topM = provStats.window7d.byModel.get(0);
                     String topModelLine = "Top (7d): " + Models.formatModelHuman(topM.model)

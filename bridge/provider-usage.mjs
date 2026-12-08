@@ -175,7 +175,18 @@ export function geminiUsage(data,now=Date.now()) {
   return snap('gemini',windows,now);
 }
 
-export function antigravityUsage(payload, now=Date.now()) {
+function parseRelativeResetMs(desc, now) {
+  if (typeof desc !== 'string' || !desc) return NaN;
+  const m = desc.match(/\bin\s+(?:(\d+)\s*days?\s*,?\s*)?(?:(\d+)\s*hours?\s*,?\s*)?(?:(\d+)\s*minutes?)?/i);
+  if (!m) return NaN;
+  const days = Number(m[1] || 0);
+  const hours = Number(m[2] || 0);
+  const minutes = Number(m[3] || 0);
+  const totalMin = days * 1440 + hours * 60 + minutes;
+  return totalMin > 0 ? now + totalMin * 60_000 : NaN;
+}
+
+export function antigravityUsage(payload, now=Date.now(), quotaSummary=null) {
   const userStatus = payload?.userStatus || payload;
   const configs = Array.isArray(userStatus?.cascadeModelConfigData?.clientModelConfigs)
     ? userStatus.cascadeModelConfigData.clientModelConfigs
@@ -186,38 +197,77 @@ export function antigravityUsage(payload, now=Date.now()) {
   const promptCredits = userStatus?.planStatus?.availablePromptCredits;
   const flowCredits = userStatus?.planStatus?.availableFlowCredits;
 
-  const pools = new Map();
+  const byId = new Map();
+
+  // 1. Parse 5-hour & weekly windows from RetrieveUserQuotaSummary (if available)
+  const summaryGroups = Array.isArray(quotaSummary?.response?.groups)
+    ? quotaSummary.response.groups
+    : (Array.isArray(quotaSummary?.groups) ? quotaSummary.groups : []);
+  for (const grp of summaryGroups.slice(0, 8)) {
+    const grpName = String(grp?.displayName || '');
+    const is3p = /claude|gpt|3p/i.test(grpName);
+    for (const b of Array.isArray(grp?.buckets) ? grp.buckets.slice(0, 8) : []) {
+      const rawWin = String(b?.window || b?.bucketId || '').toLowerCase();
+      const isWeekly = rawWin.includes('week') || rawWin.includes('7d');
+      const is5h = !isWeekly && (rawWin.includes('5h') || rawWin.includes('five'));
+      if (!isWeekly && !is5h) continue;
+      if (typeof b?.remainingFraction !== 'number' || !Number.isFinite(b.remainingFraction)) continue;
+
+      const id = is3p
+        ? (isWeekly ? 'ag_claude_weekly' : 'ag_claude_5h')
+        : (isWeekly ? 'ag_gemini_weekly' : 'ag_gemini_5h');
+      const label = is3p
+        ? (isWeekly ? 'Antigravity Claude · Weekly' : 'Antigravity Claude · 5h')
+        : (isWeekly ? 'Gemini · Weekly limit' : 'Gemini · 5-hour limit');
+      const windowMinutes = isWeekly ? 10080 : 300;
+      const remainingPct = Math.round(Math.max(0, Math.min(1, b.remainingFraction)) * 1000) / 10;
+      const rawReset = typeof b?.resetTime === 'string' ? Date.parse(b.resetTime) : NaN;
+      const parsedRel = parseRelativeResetMs(b?.description, now);
+      const resetAt = Number.isFinite(rawReset) && rawReset > now ? rawReset : parsedRel;
+      const w = windowOf({ id, label, scope: is3p ? 'antigravity_claude' : 'antigravity_gemini', remaining: remainingPct, resetAt, windowMinutes });
+      if (w) byId.set(id, w);
+    }
+  }
+
+  // 2. Refine 5-hour pool live reset & remainingFraction from GetUserStatus per-model quotaInfo
+  const statusPools = new Map();
   for (const cfg of configs.slice(0, 64)) {
     const q = cfg?.quotaInfo;
     if (!q || typeof q.remainingFraction !== 'number' || !Number.isFinite(q.remainingFraction)) continue;
     const lbl = String(cfg?.label || '');
     const isClaude = /claude|opus|sonnet|haiku|fable/i.test(lbl);
-    const poolKey = isClaude ? 'antigravity_claude_pool' : 'antigravity_gemini_pool';
-    const poolLabel = isClaude ? 'Antigravity Claude Pool' : 'Gemini 4 Pool';
+    const id = isClaude ? 'ag_claude_5h' : 'ag_gemini_5h';
+    const label = isClaude ? 'Antigravity Claude · 5h' : 'Gemini · 5-hour limit';
     const remainingPct = Math.round(Math.max(0, Math.min(1, q.remainingFraction)) * 1000) / 10;
     const resetMs = typeof q.resetTime === 'string' ? Date.parse(q.resetTime) : NaN;
-    const existing = pools.get(poolKey);
-    // Keep lowest remaining fraction per pool so limits reflect the tightest active headroom.
+    const existing = statusPools.get(id);
     if (!existing || remainingPct < existing.remainingPercent) {
+      const prevWin = byId.get(id);
       const w = windowOf({
-        id: poolKey,
-        label: poolLabel,
-        scope: poolKey,
-        remaining: remainingPct,
-        resetAt: resetMs,
+        id,
+        label,
+        scope: isClaude ? 'antigravity_claude' : 'antigravity_gemini',
+        remaining: prevWin ? Math.min(remainingPct, prevWin.remainingPercent) : remainingPct,
+        resetAt: Number.isFinite(resetMs) && resetMs > now ? resetMs : (prevWin?.resetAt ? Date.parse(prevWin.resetAt) : NaN),
+        windowMinutes: 300,
       });
-      if (w) pools.set(poolKey, w);
+      if (w) statusPools.set(id, w);
     }
   }
+  for (const [id, w] of statusPools.entries()) {
+    byId.set(id, w);
+  }
 
-  const windows = [...pools.values()];
+  // Order cleanly: Gemini 5h -> Gemini Weekly -> Antigravity Claude 5h -> Antigravity Claude Weekly
+  const order = ['ag_gemini_5h', 'ag_gemini_weekly', 'ag_claude_5h', 'ag_claude_weekly'];
+  const windows = order.map(k => byId.get(k)).filter(Boolean);
   if (!windows.length) return empty('gemini', 'unavailable');
   const res = snap('gemini', windows, now, false, 'antigravity-ls');
   if (planName) res.plan = planName.toLowerCase().startsWith('antigravity') ? planName : `Antigravity ${planName}`;
   const creditParts = [];
   if (typeof promptCredits === 'number' && Number.isFinite(promptCredits)) creditParts.push(`${promptCredits} prompt`);
   if (typeof flowCredits === 'number' && Number.isFinite(flowCredits)) creditParts.push(`${flowCredits} flow credits`);
-  if (creditParts.length) res.note = `Live Antigravity quotas \u00b7 ${creditParts.join(' / ')}`;
+  if (creditParts.length) res.note = `Live Antigravity limits \u00b7 ${creditParts.join(' / ')}`;
   return res;
 }
 
@@ -235,20 +285,31 @@ export async function antigravityRead({ lsAddress = '', csrfToken = '', resolveE
   const normAddr = String(addr).replace(/^localhost:/i, '127.0.0.1:');
   const ac = new AbortController();
   const timer = setTimeout(() => ac.abort(), Math.max(400, Math.min(8000, timeoutMs)));
+  const headers = {
+    'Content-Type': 'application/json',
+    'Connect-Protocol-Version': '1',
+    'x-antigravity-csrf-token': token,
+  };
   try {
-    const res = await fetchFn(`http://${normAddr}/exa.language_server_pb.LanguageServerService/GetUserStatus`, {
-      method: 'POST',
-      signal: ac.signal,
-      headers: {
-        'Content-Type': 'application/json',
-        'Connect-Protocol-Version': '1',
-        'x-antigravity-csrf-token': token,
-      },
-      body: '{}',
-    });
-    if (!res.ok) return empty('gemini', res.status === 401 ? 'auth_required' : 'offline');
-    const data = await res.json();
-    return antigravityUsage(data, Date.now());
+    const [statusRes, summaryRes] = await Promise.allSettled([
+      fetchFn(`http://${normAddr}/exa.language_server_pb.LanguageServerService/GetUserStatus`, {
+        method: 'POST', signal: ac.signal, headers, body: '{}',
+      }),
+      fetchFn(`http://${normAddr}/exa.language_server_pb.LanguageServerService/RetrieveUserQuotaSummary`, {
+        method: 'POST', signal: ac.signal, headers, body: '{}',
+      }),
+    ]);
+    let statusData = null;
+    if (statusRes.status === 'fulfilled') {
+      if (statusRes.value.status === 401) return empty('gemini', 'auth_required');
+      if (statusRes.value.ok) statusData = await statusRes.value.json().catch(() => null);
+    }
+    let summaryData = null;
+    if (summaryRes.status === 'fulfilled' && summaryRes.value.ok) {
+      summaryData = await summaryRes.value.json().catch(() => null);
+    }
+    if (!statusData && !summaryData) return empty('gemini', 'offline');
+    return antigravityUsage(statusData, Date.now(), summaryData);
   } catch {
     return empty('gemini', 'offline');
   } finally {

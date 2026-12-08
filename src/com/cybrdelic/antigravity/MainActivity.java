@@ -85,6 +85,7 @@ public class MainActivity extends Activity implements SheetsController.Host {
     private final Set<String> prewarmedConvKeys = Collections.synchronizedSet(new HashSet<>());
     private volatile boolean destroyed;
     private volatile boolean resumed;
+    private volatile boolean hasCompletedAnyFetch;
 
     // Preferences
     private boolean keepAwake = true;
@@ -638,11 +639,11 @@ public class MainActivity extends Activity implements SheetsController.Host {
     private void syncChatScrollPadding() {
         if (chatScroll == null) return;
         int topH = (chatTopChrome != null && chatTopChrome.getHeight() > 0)
-            ? chatTopChrome.getHeight() : (insetTop + dp(62));
+            ? chatTopChrome.getHeight() : (insetTop + dp(68));
         int botH = (chatBottomChrome != null && chatBottomChrome.getHeight() > 0)
             ? chatBottomChrome.getHeight() : ((imeVisible ? imeBottom : insetBottom) + dp(112));
-        chatScroll.setPadding(0, topH + dp(6), 0, botH + dp(12));
-        syncBlurHeight(chatTopBlur, topH + dp(26));
+        chatScroll.setPadding(0, topH + dp(10), 0, botH + dp(14));
+        syncBlurHeight(chatTopBlur, topH + dp(28));
         syncBlurHeight(chatBottomBlur, botH + dp(16));
         if (chatComposerLens != null) chatComposerLens.requestRefresh();
         if (chatScrollOrbLens != null) chatScrollOrbLens.requestRefresh();
@@ -885,6 +886,8 @@ public class MainActivity extends Activity implements SheetsController.Host {
 
         HorizontalScrollView filterScroll = new HorizontalScrollView(this);
         filterScroll.setHorizontalScrollBarEnabled(false);
+        filterScroll.setHorizontalFadingEdgeEnabled(true);
+        filterScroll.setFadingEdgeLength(dp(22));
         stripBar.addView(filterScroll, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.MATCH_PARENT, 1f));
 
         FrameLayout tabsHost = new FrameLayout(this);
@@ -1165,25 +1168,33 @@ public class MainActivity extends Activity implements SheetsController.Host {
     }
 
     private void updateFilterStrip() {
+        int allCount = 0;
+        int geminiCount = 0;
         int runningCount = 0;
         int stoppedCount = 0;
         int codexCount = 0;
         int claudeCount = 0;
         for (Models.ConversationItem c : conversations) {
             if (!c.archived) {
+                allCount++;
                 if (c.isRunning()) runningCount++;
                 else if (c.isStopped()) stoppedCount++;
                 if (c.isCodex()) codexCount++;
                 else if (c.isClaude()) claudeCount++;
+                else geminiCount++;
             }
         }
         if (giBackdrop != null) {
             giBackdrop.setAgentActive(runningCount > 0);
         }
-        String fSig = runningCount + "|" + stoppedCount + "|" + codexCount + "|" + claudeCount + "|" + listFilter;
+        String fSig = allCount + "|" + geminiCount + "|" + runningCount + "|" + stoppedCount + "|" + codexCount + "|" + claudeCount + "|" + listFilter;
         if (fSig.equals(lastFilterStripSig)) return;
         lastFilterStripSig = fSig;
 
+        TextView allTab = filterTabViews.get("all");
+        if (allTab != null) allTab.setText(allCount > 0 ? ("All " + allCount) : "All");
+        TextView geminiTab = filterTabViews.get("gemini");
+        if (geminiTab != null) geminiTab.setText(geminiCount > 0 ? ("Gemini " + geminiCount) : "Gemini");
         TextView runTab = filterTabViews.get("running");
         if (runTab != null) runTab.setText(runningCount > 0 ? ("Running " + runningCount) : "Running");
         TextView stopTab = filterTabViews.get("stopped");
@@ -1509,7 +1520,7 @@ public class MainActivity extends Activity implements SheetsController.Host {
 
         LinearLayout row = new LinearLayout(this);
         row.setOrientation(LinearLayout.VERTICAL);
-        row.setPadding(dp(18), dp(13), dp(18), dp(13));
+        row.setPadding(dp(18), dp(14), dp(18), dp(14));
         row.setBackground(Theme.hoverBg(Color.TRANSPARENT, theme.SURFACE_HOVER, dp(12)));
         row.setClickable(true);
         Spring.attachPressSpring(row, 0.985f);
@@ -1627,7 +1638,7 @@ public class MainActivity extends Activity implements SheetsController.Host {
             boolean isCodex = c.isCodex();
             boolean isClaude = c.isClaude();
             String pvIcon = isCodex ? "codex" : (isClaude ? "claude" : "gemini");
-            int tint = isCodex ? theme.MUTED : (isClaude ? theme.AMBER : theme.FAINT);
+            int tint = isCodex ? theme.GREEN : (isClaude ? theme.AMBER : theme.BLUE_TEXT);
             h.providerIcon.setImageDrawable(new AgIcons(pvIcon, tint).size(dp(11)));
         }
 
@@ -1868,15 +1879,19 @@ public class MainActivity extends Activity implements SheetsController.Host {
             ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
         chatTopChrome.addView(chatFindBar);
 
-        // Context Meter Hairline Track right under floating header
+        // Context Meter Hairline Track inset neatly inside floating header
         chatCtxBarHost = new FrameLayout(this);
         chatCtxBarHost.setClickable(true);
         chatCtxBarHost.setOnClickListener(v -> {
             haptics.tick(v);
             onOpenUsageSheet();
         });
-        chatTopChrome.addView(chatCtxBarHost, new LinearLayout.LayoutParams(
-            ViewGroup.LayoutParams.MATCH_PARENT, Math.max(2, dp(2))));
+        LinearLayout.LayoutParams ctxBarLp = new LinearLayout.LayoutParams(
+            ViewGroup.LayoutParams.MATCH_PARENT, Math.max(2, dp(1.5f)));
+        ctxBarLp.leftMargin = dp(16);
+        ctxBarLp.rightMargin = dp(16);
+        ctxBarLp.bottomMargin = dp(4);
+        chatTopChrome.addView(chatCtxBarHost, ctxBarLp);
         refreshChatContextBar(0.0);
 
         // Layer 3: Refracting Liquid Glass Scroll-to-Bottom Orb
@@ -2801,7 +2816,7 @@ public class MainActivity extends Activity implements SheetsController.Host {
             if (conv.effort != null && !conv.effort.isEmpty() && (conv.isCodex() || conv.isClaude())) {
                 sb.append(" (").append(conv.effort).append(')');
             }
-            if (!sl.isEmpty()) {
+            if (!sl.isEmpty() && !"Ready".equalsIgnoreCase(sl) && !"Completed".equalsIgnoreCase(sl)) {
                 if (sb.length() > 0) sb.append(" \u00b7 ");
                 sb.append(running && liveSec > 0 ? (sl + " " + liveSec + "s") : sl);
             }
@@ -4078,6 +4093,7 @@ public class MainActivity extends Activity implements SheetsController.Host {
                     ? api.listConversations(true) : archivedConversations;
                 main.post(() -> {
                     if (destroyed) return;
+                    hasCompletedAnyFetch = true;
                     loadingList = false;
                     listError = "";
                     conversations.clear();
@@ -4098,6 +4114,7 @@ public class MainActivity extends Activity implements SheetsController.Host {
             } catch (Exception e) {
                 main.post(() -> {
                     if (destroyed) return;
+                    hasCompletedAnyFetch = true;
                     loadingList = false;
                     listError = e.getMessage() != null ? e.getMessage() : "Connection failed";
                     updateHomeConnState();
@@ -4246,15 +4263,19 @@ public class MainActivity extends Activity implements SheetsController.Host {
         if (homeConnDot == null || homeConnLabel == null) return;
         String ep = api.getActiveLabel();
         boolean ok = !"Offline".equals(ep) && listError.isEmpty();
-        homeConnDot.setBackground(Theme.circle(ok ? theme.GREEN : (loadingList ? theme.AMBER : theme.RED),
+        boolean connecting = !ok && (!hasCompletedAnyFetch || loadingList);
+        homeConnDot.setBackground(Theme.circle(ok ? theme.GREEN : (connecting ? theme.AMBER : theme.RED),
             Color.TRANSPARENT, 0));
         homeConnDot.setAlpha(1f);
         if (ok) {
             homeConnLabel.setText(ep);
             homeConnLabel.setTextColor(theme.FAINT);
+        } else if (connecting) {
+            homeConnLabel.setText("Connecting\u2026");
+            homeConnLabel.setTextColor(theme.FAINT);
         } else {
-            homeConnLabel.setText(loadingList ? "Syncing\u2026" : "Offline");
-            homeConnLabel.setTextColor(loadingList ? theme.AMBER : theme.RED);
+            homeConnLabel.setText("Offline");
+            homeConnLabel.setTextColor(theme.RED);
         }
     }
 
