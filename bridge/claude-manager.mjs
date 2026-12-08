@@ -1,4 +1,4 @@
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import fs from "node:fs";
 import fsp from "node:fs/promises";
 import os from "node:os";
@@ -190,7 +190,7 @@ export class ClaudeManager {
     }
 
     const workDir = cwd && fs.existsSync(cwd) ? cwd : os.homedir();
-    const res = await readLocalClaudeModelCatalogue(this.executable, workDir, 7000);
+    const res = await readLocalClaudeModelCatalogue(this.executable, workDir, 8000);
     if (res.models?.length) {
       return await this.#annotateCatalogDefaults(res.models, res.status);
     }

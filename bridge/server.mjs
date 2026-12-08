@@ -557,7 +557,7 @@ const providerModels = createProviderModelService({
   codex: catalogCodex || readCodexModels,
   claude: async () => {
     if (claudeManager.isConfigured()) {
-      const m = await claudeManager.listModels().catch(() => null);
+      const m = await claudeManager.readModelCatalog(SCRATCH_ROOT).catch(() => null);
       if (m) return m;
     }
     const exe = nativeHistoryConfig.claudeExecutable || "";
@@ -1451,7 +1451,7 @@ async function handleHandoff(req, res, id) {
       sourceTitle = sourceTranscript?.conversation?.annotations?.title || sourceTitle;
       sourceModel = sourceTranscript?.conversation?.metadata?.model || "";
     } else if (kind === "acp") {
-      sourceTranscript = acpManager.getTranscript(id);
+      sourceTranscript = acpManager.getTranscriptPayload(id);
       sourceTitle = sourceTranscript?.conversation?.annotations?.title || sourceTitle;
       sourceModel = sourceTranscript?.conversation?.metadata?.model || "";
     } else {

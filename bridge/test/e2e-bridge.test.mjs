@@ -145,3 +145,24 @@ test("Multi-permission queues advance cleanly in both CodexManager and ClaudeMan
   assert.equal((await p1).behavior, "allow");
   assert.equal((await p2).updatedInput.answers["Confirm?"], "Yes");
 });
+
+test("ClaudeManager.readModelCatalog annotates models, computes revision hash, and succeeds offline/live", async () => {
+  const cm = new ClaudeManager({ executable: process.execPath });
+  const live = cm.ensureLiveSession("cl_cat");
+  live.query = {
+    supportedModels: async () => ([
+      { value: "default", displayName: "Default (recommended)", description: "Opus", supportsEffort: true, supportedEffortLevels: ["low", "medium", "high"] },
+      { value: "opus", displayName: "Opus 5.5", description: "Primary", supportsEffort: true, supportedEffortLevels: ["low", "medium", "high", "xhigh"] },
+      { value: "fable", displayName: "Fable 5.2", description: "Heavy", supportsEffort: true, supportedEffortLevels: ["high", "max"] },
+    ]),
+  };
+  const cat = await cm.readModelCatalog(process.cwd());
+  assert.equal(cat.id, "claude-code");
+  assert.equal(cat.status, "ok");
+  assert.equal(cat.launchEnabled, true);
+  assert.equal(cat.selectionMode, "live_launch");
+  assert.match(cat.revision, /^[0-9a-f]{24}$/);
+  assert.equal(cat.models.length, 3);
+  const fable = cat.models.find((m) => m.id === "fable");
+  assert.match(fable.description, /Requires extra Claude usage credits/i);
+});

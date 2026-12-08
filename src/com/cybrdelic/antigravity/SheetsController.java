@@ -1761,11 +1761,21 @@ final class SheetsController {
         content.addView(modelsHolder);
 
         List<Models.ProviderModelCatalog> cached = host.api().getCachedProviderModels();
-        if (!forceRefresh && cached != null && !cached.isEmpty()) {
+        boolean cachedHasActiveModels = false;
+        if (cached != null) {
+            for (Models.ProviderModelCatalog c : cached) {
+                if (normalizedActiveProv.equals(c.id) && !c.models.isEmpty()) {
+                    cachedHasActiveModels = true;
+                    break;
+                }
+            }
+        }
+        boolean autoRecoverEmpty = !forceRefresh && cached != null && !cachedHasActiveModels && !"gemini".equals(normalizedActiveProv);
+        if (!forceRefresh && !autoRecoverEmpty && cached != null && !cached.isEmpty()) {
             populateProviderModelsBody(modelsHolder, inActiveChat, normalizedActiveProv, cached, null);
         } else {
             modelsHolder.addView(UiWidgets.text(ctx, "Loading models from host bridge\u2026", 12.5f, th.FAINT, false));
-            host.loadProviderModels(forceRefresh, (catalogs, err) -> {
+            host.loadProviderModels(forceRefresh || autoRecoverEmpty, (catalogs, err) -> {
                 if (!isModalAlive()) return;
                 float dens = ctx.getResources().getDisplayMetrics().density;
                 FlipAnimator.Snapshot snap = FlipAnimator.capture(modelsHolder);
