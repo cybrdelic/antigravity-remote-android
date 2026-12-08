@@ -575,12 +575,29 @@ final class UiWidgets {
 
     static View buildDesktopTakeoverBanner(Context ctx, Theme theme, String detail,
                                            Runnable onTakeoverAcp, Haptics haptics) {
-        String sub = (detail != null && !detail.isEmpty())
-            ? (detail + " — Desktop tool approvals cannot be submitted remotely by Antigravity LS.")
-            : "This Desktop thread is waiting for approval on PC. Take over in ACP to approve tools and switch models from your phone.";
+        return buildDesktopTakeoverBanner(ctx, theme, detail, "", onTakeoverAcp, haptics);
+    }
+
+    static View buildDesktopTakeoverBanner(Context ctx, Theme theme, String detail, String queuedAnswer,
+                                           Runnable onTakeoverAcp, Haptics haptics) {
+        boolean hasQueuedAnswer = queuedAnswer != null && !queuedAnswer.trim().isEmpty();
+        String title = hasQueuedAnswer
+            ? "Desktop popup requires click on laptop"
+            : "Waiting on Antigravity Desktop PC";
+        String sub;
+        if (hasQueuedAnswer) {
+            sub = "Your answer was queued in Desktop chat, but Antigravity LS cannot unblock the laptop popup remotely. Run your answer in ACP to continue immediately on your phone.";
+        } else if (detail != null && !detail.isEmpty()) {
+            sub = detail + " — Desktop tool approvals cannot be submitted remotely by Antigravity LS.";
+        } else {
+            sub = "This Desktop thread is waiting for approval on PC. Take over in ACP to approve tools and switch models from your phone.";
+        }
+        String btnLabel = hasQueuedAnswer
+            ? "Run Answer in ACP (Phone)"
+            : "Continue in ACP (Phone Controls)";
         return buildStatusActionCard(ctx, theme, "fork", theme.BLUE_TEXT,
-            theme.BLUE_SUBTLE, theme.BLUE, "Waiting on Antigravity Desktop PC", sub, false,
-            buildBannerActionButton(ctx, theme, "Continue in ACP (Phone Controls)", true, haptics, true, onTakeoverAcp));
+            theme.BLUE_SUBTLE, theme.BLUE, title, sub, false,
+            buildBannerActionButton(ctx, theme, btnLabel, true, haptics, true, onTakeoverAcp));
     }
 
     private static final class QuestionFormBinding {
@@ -764,6 +781,13 @@ final class UiWidgets {
 
     static View buildQuestionCard(Context ctx, Theme theme, List<Models.QuestionSpec> questions,
                                   QuestionSubmitListener listener, Haptics haptics) {
+        return buildQuestionCard(ctx, theme, questions, listener, null, haptics);
+    }
+
+    static View buildQuestionCard(Context ctx, Theme theme, List<Models.QuestionSpec> questions,
+                                  QuestionSubmitListener listener,
+                                  QuestionSubmitListener onAcpTakeover,
+                                  Haptics haptics) {
         if (questions == null || questions.isEmpty()) return null;
         LinearLayout card = new LinearLayout(ctx);
         card.setOrientation(LinearLayout.VERTICAL);
@@ -792,7 +816,9 @@ final class UiWidgets {
             ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
         fLp.topMargin = Theme.dp(ctx, 10);
 
-        final String defaultNote = "Select an option or type a reply, then submit.";
+        final String defaultNote = onAcpTakeover != null
+            ? "Queue Reply sends to Desktop chat; Run in ACP continues on your phone now."
+            : "Select an option or type a reply, then submit.";
         final TextView hintNote = text(ctx, defaultNote, 10.5f, theme.FAINT, false);
         LinearLayout.LayoutParams hnLp = new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f);
         hnLp.rightMargin = Theme.dp(ctx, 10);
@@ -800,12 +826,28 @@ final class UiWidgets {
 
         final boolean[] inFlight = { false };
         final boolean[] submitted = { false };
-        final TextView sendBtn = boldText(ctx, "Send Answer", 13f, theme.ON_BLUE);
-        sendBtn.setPadding(Theme.dp(ctx, 16), Theme.dp(ctx, 8), Theme.dp(ctx, 16), Theme.dp(ctx, 8));
-        sendBtn.setBackground(Theme.rect(theme.BLUE, Color.TRANSPARENT, 0, Theme.dp(ctx, 9)));
+        final String submitIdleLabel = onAcpTakeover != null ? "Queue Reply" : "Send Answer";
+        final TextView sendBtn = boldText(ctx, submitIdleLabel, 12.5f,
+            onAcpTakeover != null ? theme.INK : theme.ON_BLUE);
+        sendBtn.setPadding(Theme.dp(ctx, onAcpTakeover != null ? 12 : 16), Theme.dp(ctx, 8),
+            Theme.dp(ctx, onAcpTakeover != null ? 12 : 16), Theme.dp(ctx, 8));
+        sendBtn.setBackground(onAcpTakeover != null
+            ? Theme.hoverBorderedBg(theme.SURFACE, theme.SURFACE_HOVER, theme.BORDER,
+                Math.max(1, Theme.dp(ctx, 1f)), Theme.dp(ctx, 9))
+            : Theme.rect(theme.BLUE, Color.TRANSPARENT, 0, Theme.dp(ctx, 9)));
         sendBtn.setClickable(true);
         Spring.attachPressSpring(sendBtn, 0.95f);
-        sendBtn.setOnClickListener(v -> {
+
+        final TextView acpBtn = onAcpTakeover != null ? boldText(ctx, "Run in ACP", 12.5f, theme.ON_BLUE) : null;
+        if (acpBtn != null) {
+            acpBtn.setPadding(Theme.dp(ctx, 13), Theme.dp(ctx, 8), Theme.dp(ctx, 13), Theme.dp(ctx, 8));
+            acpBtn.setBackground(Theme.rect(theme.BLUE, Color.TRANSPARENT, 0, Theme.dp(ctx, 9)));
+            acpBtn.setClickable(true);
+            Spring.attachPressSpring(acpBtn, 0.95f);
+        }
+
+        final Runnable[] dispatchAction = new Runnable[2]; // 0 = queue/submit, 1 = ACP
+        dispatchAction[0] = () -> {
             if (inFlight[0] || submitted[0]) return;
             StringBuilder out = new StringBuilder();
             Map<String, List<String>> ansMap = collectQuestionAnswersMap(questions, form, out);
@@ -817,12 +859,14 @@ final class UiWidgets {
             inFlight[0] = true;
             sendBtn.setText("Sending\u2026");
             sendBtn.setAlpha(0.72f);
+            if (acpBtn != null) acpBtn.setAlpha(0.55f);
             hintNote.setText("Submitting answer\u2026");
             hintNote.setTextColor(theme.MUTED);
-            if (haptics != null) haptics.confirm(v);
+            if (haptics != null) haptics.confirm(sendBtn);
             if (listener != null) {
                 listener.onSubmitAnswer(out.toString(), ansMap, (success, msg) -> {
                     inFlight[0] = false;
+                    if (acpBtn != null) acpBtn.setAlpha(1f);
                     if (success) {
                         submitted[0] = true;
                         sendBtn.setText("Submitted \u2713");
@@ -836,15 +880,54 @@ final class UiWidgets {
                         }
                     } else {
                         submitted[0] = false;
-                        sendBtn.setText("Send Answer");
+                        sendBtn.setText(submitIdleLabel);
                         sendBtn.setAlpha(1f);
-                        hintNote.setText((msg != null && !msg.isEmpty()) ? msg : "Submit failed \u2014 tap Send Answer to retry.");
+                        hintNote.setText((msg != null && !msg.isEmpty()) ? msg : "Submit failed \u2014 tap to retry.");
                         hintNote.setTextColor(theme.RED);
                     }
                 });
             }
-        });
+        };
+        sendBtn.setOnClickListener(v -> dispatchAction[0].run());
         footer.addView(sendBtn);
+
+        if (acpBtn != null) {
+            dispatchAction[1] = () -> {
+                if (inFlight[0] || submitted[0]) return;
+                StringBuilder out = new StringBuilder();
+                Map<String, List<String>> ansMap = collectQuestionAnswersMap(questions, form, out);
+                if (ansMap.isEmpty() || out.length() == 0) {
+                    Toast.makeText(ctx, "Select an option or enter an answer", Toast.LENGTH_SHORT).show();
+                    return;
+                }
+                hideSoftKeyboardFrom(ctx, card);
+                inFlight[0] = true;
+                acpBtn.setText("Starting ACP\u2026");
+                acpBtn.setAlpha(0.72f);
+                sendBtn.setAlpha(0.55f);
+                hintNote.setText("Continuing conversation in ACP\u2026");
+                hintNote.setTextColor(theme.BLUE_TEXT);
+                if (haptics != null) haptics.confirm(acpBtn);
+                onAcpTakeover.onSubmitAnswer(out.toString(), ansMap, (success, msg) -> {
+                    inFlight[0] = false;
+                    sendBtn.setAlpha(1f);
+                    if (success) {
+                        submitted[0] = true;
+                        acpBtn.setText("Started \u2713");
+                    } else {
+                        acpBtn.setText("Run in ACP");
+                        acpBtn.setAlpha(1f);
+                        hintNote.setText((msg != null && !msg.isEmpty()) ? msg : "ACP handoff failed");
+                        hintNote.setTextColor(theme.RED);
+                    }
+                });
+            };
+            acpBtn.setOnClickListener(v -> dispatchAction[1].run());
+            LinearLayout.LayoutParams aLp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+            aLp.leftMargin = Theme.dp(ctx, 8);
+            footer.addView(acpBtn, aLp);
+        }
         card.addView(footer, fLp);
 
         LinearLayout.LayoutParams cLp = new LinearLayout.LayoutParams(

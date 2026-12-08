@@ -154,6 +154,7 @@ public class MainActivity extends Activity implements SheetsController.Host {
     private String lastQuestionSig = "";
     private View cachedQuestionView = null;
     private final Set<String> answeredQuestionSigs = new HashSet<>();
+    private final Map<String, String> lastQuestionAnswerByConvId = new HashMap<>();
     private String lastPermSig = "";
     private View cachedPermView = null;
     private View stoppedBannerView = null;
@@ -2627,11 +2628,16 @@ public class MainActivity extends Activity implements SheetsController.Host {
                 });
         }
         if (chatInput != null) {
-            boolean busyNow = existingChat && "reply".equals(composerTarget)
+            String curDs = activeTranscript != null ? activeTranscript.derivedState : "";
+            boolean waitingNow = existingChat && "reply".equals(composerTarget)
+                && ("waiting_input".equals(curDs) || "waiting_permission".equals(curDs) || "waiting_question".equals(curDs));
+            boolean busyNow = existingChat && "reply".equals(composerTarget) && !waitingNow
                 && activeTranscript != null && activeTranscript.conversation != null
                 && activeTranscript.conversation.isRunning();
             if (!existingChat || "new".equals(composerTarget)) {
                 chatInput.setHint("Start a new chat (@ files, / actions)\u2026");
+            } else if (waitingNow) {
+                chatInput.setHint("Waiting for answer \u00b7 reply below or continue in ACP\u2026");
             } else if (busyNow) {
                 chatInput.setHint("Agent working \u00b7 message will queue automatically\u2026");
             } else if ("reply".equals(composerTarget)) {
@@ -3354,9 +3360,10 @@ public class MainActivity extends Activity implements SheetsController.Host {
     private void refreshLiveStatusUi(Models.ConversationItem conv, Models.TranscriptPayload payload) {
         if (conv == null || liveStatusBanner == null) return;
         String ds = payload != null ? payload.derivedState : conv.derivedState;
-        boolean running = "running".equals(ds) || conv.isRunning() || (payload != null && payload.isWorking);
         boolean waiting = "waiting_input".equals(ds) || "waiting_permission".equals(ds) || "waiting_question".equals(ds);
         boolean stopping = "stopping".equals(ds);
+        boolean running = !waiting && !stopping
+            && ("running".equals(ds) || conv.isRunning() || (payload != null && payload.isWorking));
         long sinceMs = (payload != null && payload.activeSinceMs > 0L) ? payload.activeSinceMs : conv.activeSinceMs;
         int sec = (running && sinceMs > 0L) ? (int) Math.max(0L, (System.currentTimeMillis() - sinceMs) / 1000L) : 0;
 
@@ -3376,7 +3383,7 @@ public class MainActivity extends Activity implements SheetsController.Host {
                 liveStatusSubTv.setVisibility(View.GONE);
             }
             if (liveStatusStopBtn != null) {
-                liveStatusStopBtn.setVisibility(running && !stoppingTurn && conv.canStop ? View.VISIBLE : View.GONE);
+                liveStatusStopBtn.setVisibility((running || waiting) && !stoppingTurn && conv.canStop ? View.VISIBLE : View.GONE);
             }
             liveStatusBanner.setVisibility(View.VISIBLE);
         } else {
@@ -3693,8 +3700,15 @@ public class MainActivity extends Activity implements SheetsController.Host {
         renderChecklistStrip(payload);
         renderBottomLiveAndQueue(conv, payload);
 
-        boolean isWorkingNow = "running".equals(payload.derivedState) || payload.isWorking
-            || (conv != null && conv.isRunning());
+        boolean isWaitingState = "waiting_input".equals(payload.derivedState)
+            || "waiting_permission".equals(payload.derivedState)
+            || "waiting_question".equals(payload.derivedState);
+        if (!isWaitingState && !convId.isEmpty()) {
+            lastQuestionAnswerByConvId.remove(convId);
+        }
+        boolean isWorkingNow = !isWaitingState && !"stopping".equals(payload.derivedState)
+            && ("running".equals(payload.derivedState) || payload.isWorking
+            || (conv != null && conv.isRunning()));
         int itemCnt = payload.items.size();
         String tailSig = "";
         if (itemCnt > 0) {
@@ -3716,6 +3730,8 @@ public class MainActivity extends Activity implements SheetsController.Host {
            .append(payload.context != null ? payload.context.totalDurationSec : 0).append('|')
            .append(payload.backgroundTasks.size()).append('|')
            .append(payload.pendingPermissions.size()).append('|')
+           .append(answeredQuestionSigs.size()).append('|')
+           .append(lastQuestionAnswerByConvId.containsKey(convId) ? 1 : 0).append('|')
            .append(payload.media.size()).append('|')
            .append(payload.artifacts.size()).append('|')
            .append(payload.subagents.size()).append('|')
@@ -3894,8 +3910,9 @@ public class MainActivity extends Activity implements SheetsController.Host {
                 }
             }
         }
+        final boolean isDesktopThread = conv != null && !conv.isCodex() && !conv.isClaude() && !"acp".equalsIgnoreCase(conv.source);
         String nextQuestionSig = (pendingQs != null && !pendingQs.isEmpty())
-            ? (convId + ":" + qStepIndex + ":" + pendingQs.get(0).question + ":" + pendingQs.get(0).options.size())
+            ? (convId + ":" + qStepIndex + ":" + pendingQs.get(0).question + ":" + pendingQs.get(0).options.size() + ":" + (isDesktopThread ? "desk" : "nat"))
             : "";
         if (pendingQs != null && !pendingQs.isEmpty() && !answeredQuestionSigs.contains(nextQuestionSig)) {
             final String qSig = nextQuestionSig;
@@ -3905,9 +3922,20 @@ public class MainActivity extends Activity implements SheetsController.Host {
                     chatStreamCol.removeView(cachedQuestionView);
                 }
                 lastQuestionSig = qSig;
+                final Models.ConversationItem desktopConvRef = isDesktopThread ? conv : null;
+                UiWidgets.QuestionSubmitListener acpTakeoverListener = isDesktopThread
+                    ? (formattedAnswer, answersMap, cb) -> {
+                        if (!qSig.isEmpty()) answeredQuestionSigs.add(qSig);
+                        if (formattedAnswer != null && !formattedAnswer.trim().isEmpty()) {
+                            lastQuestionAnswerByConvId.put(convId, formattedAnswer.trim());
+                        }
+                        lastRenderedSig = "";
+                        onTakeoverInAcpWithPrompt(desktopConvRef, formattedAnswer, cb);
+                    }
+                    : null;
                 cachedQuestionView = UiWidgets.buildQuestionCard(this, theme, pendingQs,
                     (formattedAnswer, answersMap, cb) -> submitQuestionCardAnswer(convId, qIdxForSubmit, qSig, formattedAnswer, answersMap, cb),
-                    haptics);
+                    acpTakeoverListener, haptics);
                 overlayNewlyCreated = true;
             }
             if (cachedQuestionView != null && cachedQuestionView.getParent() != chatStreamCol) {
@@ -3977,15 +4005,18 @@ public class MainActivity extends Activity implements SheetsController.Host {
             stoppedBannerView = null;
         }
 
-        // Desktop Gemini stuck waiting on PC approval: 1-tap promote into ACP
-        boolean isDesktopWait = conv != null && !conv.isCodex() && !conv.isClaude() && !"acp".equalsIgnoreCase(conv.source)
+        // Desktop Gemini stuck waiting on PC approval/popup: 1-tap promote into ACP
+        boolean questionCleared = (pendingQs == null || pendingQs.isEmpty())
+            || answeredQuestionSigs.contains(nextQuestionSig);
+        boolean isDesktopWait = isDesktopThread
             && "waiting_input".equals(payload.derivedState) && !hasPermCards
-            && (pendingQs == null || pendingQs.isEmpty()) && !convId.isEmpty();
+            && questionCleared && !convId.isEmpty();
         if (isDesktopWait) {
             final Models.ConversationItem convRef = conv;
+            final String queuedAnswer = lastQuestionAnswerByConvId.get(convId);
             takeoverBannerView = UiWidgets.buildDesktopTakeoverBanner(
-                this, theme, payload.latestFocus,
-                () -> onTakeoverInAcp(convRef), haptics);
+                this, theme, payload.latestFocus, queuedAnswer,
+                () -> onTakeoverInAcpWithPrompt(convRef, queuedAnswer, null), haptics);
             chatStreamCol.addView(takeoverBannerView);
         } else {
             takeoverBannerView = null;
@@ -5062,12 +5093,19 @@ public class MainActivity extends Activity implements SheetsController.Host {
                 main.post(() -> {
                     if (destroyed) return;
                     if (qSig != null && !qSig.isEmpty()) answeredQuestionSigs.add(qSig);
+                    if (formattedAnswer != null && !formattedAnswer.trim().isEmpty()) {
+                        lastQuestionAnswerByConvId.put(convId, formattedAnswer.trim());
+                    }
                     haptics.connected(rootFrame);
                     if (callback != null) callback.onComplete(true, res != null ? res.notice : "");
                     if (res != null && res.notice != null && !res.notice.isEmpty()) {
                         toast(res.notice);
                     }
                     if (convId.equals(openConvId)) {
+                        lastRenderedSig = "";
+                        if (activeTranscript != null) {
+                            renderTranscriptUI(activeTranscript, false);
+                        }
                         fetchTranscript(convId, true);
                         fetchConversations(false);
                         main.removeCallbacks(pollRunnable);
@@ -6613,17 +6651,40 @@ public class MainActivity extends Activity implements SheetsController.Host {
 
     @Override
     public void onTakeoverInAcp(final Models.ConversationItem conv) {
-        if (conv == null || conv.id == null || conv.id.isEmpty()) return;
+        onTakeoverInAcpWithPrompt(conv, "", null);
+    }
+
+    private void onTakeoverInAcpWithPrompt(final Models.ConversationItem conv,
+                                           final String extraPrompt,
+                                           final UiWidgets.ActionCallback callback) {
+        if (conv == null || conv.id == null || conv.id.isEmpty()) {
+            if (callback != null) callback.onComplete(false, "Conversation unavailable");
+            return;
+        }
         toast("Moving conversation into ACP\u2026");
-        String mdl = (conv.activeModel != null && !conv.activeModel.isEmpty() && !conv.activeModel.contains("-tiered-"))
+        final String mdl = (conv.activeModel != null && !conv.activeModel.isEmpty() && !conv.activeModel.contains("-tiered-"))
             ? conv.activeModel : selectedModelId;
-        runBridgeCall(() -> api.handoffConversation(conv.id, "gemini", mdl, "acp",
-                selectedWorkspace, "", selectedEffort, selectedApprovalMode),
-            created -> {
-                fetchConversations(false);
-                if (created != null && !created.id.isEmpty()) openConversation(created);
-                else toast("Continued in ACP");
-            }, "ACP takeover failed: ");
+        final String promptText = extraPrompt != null ? extraPrompt.trim() : "";
+        netExec.execute(() -> {
+            try {
+                final Models.ConversationItem created = api.handoffConversation(
+                    conv.id, "gemini", mdl, "acp", selectedWorkspace, promptText, selectedEffort, selectedApprovalMode);
+                main.post(() -> {
+                    if (destroyed) return;
+                    if (callback != null) callback.onComplete(true, "Continued in ACP");
+                    fetchConversations(false);
+                    if (created != null && !created.id.isEmpty()) openConversation(created);
+                    else toast("Continued in ACP");
+                });
+            } catch (Exception e) {
+                final String msg = e.getMessage() != null ? e.getMessage() : "ACP handoff failed";
+                main.post(() -> {
+                    if (destroyed) return;
+                    if (callback != null) callback.onComplete(false, msg);
+                    toast("ACP takeover failed: " + msg);
+                });
+            }
+        });
     }
 
     @Override

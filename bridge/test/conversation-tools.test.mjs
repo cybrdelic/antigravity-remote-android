@@ -108,6 +108,26 @@ test("buildHandoffPrompt distills recent context, touched files, and instruction
   assert.match(prompt, /Antigravity Gemini \(gemini-4-neon-high\)/);
   assert.match(prompt, /scene\.py/);
   assert.match(prompt, /Now run Cycles verify pass/);
+
+  const qPrompt = buildHandoffPrompt({
+    sourceTitle: "Shotgun build",
+    sourceProvider: "Gemini",
+    transcript: {
+      items: [
+        { kind: "user", text: "Fix CAD parts" },
+        {
+          kind: "assistant",
+          text: "",
+          activity: {
+            steps: [{ kind: "question", questions: [{ question: "Which target should we prioritize?" }] }],
+          },
+        },
+      ],
+    },
+    userPrompt: "All three together",
+  });
+  assert.match(qPrompt, /Assistant asked: Which target should we prioritize\?/);
+  assert.match(qPrompt, /Next task: All three together/);
 });
 
 test("git-workspace supports branch list, checkout, stash, stash_pop, and confirmed discard", async () => {

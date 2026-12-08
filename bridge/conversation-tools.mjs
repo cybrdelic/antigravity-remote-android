@@ -313,9 +313,20 @@ export function buildHandoffPrompt({
       }
     }
     const rawText = String(item.text || "").replace(/^\[MOBILE_USER\]\s*/i, "").replace(/\s+/g, " ").trim();
-    if (!rawText) continue;
+    const qStepTexts = [];
+    for (const s of item.activity?.steps || []) {
+      if (s?.kind === "question" && Array.isArray(s.questions) && s.questions.length) {
+        const qs = s.questions.map((q) => String(q?.question || "").trim()).filter(Boolean);
+        if (qs.length) qStepTexts.push(qs.join(" | "));
+      }
+    }
     const role = item.kind === "user" ? "User" : "Assistant";
-    summaryLines.push(`- ${role}: ${clip(rawText, 380)}`);
+    if (rawText) {
+      summaryLines.push(`- ${role}: ${clip(rawText, 380)}`);
+    }
+    if (qStepTexts.length) {
+      summaryLines.push(`- ${role} asked: ${clip(qStepTexts.join("; "), 380)}`);
+    }
   }
 
   if (touchedFiles.size) {
