@@ -1423,14 +1423,13 @@ final class ApiClient {
 
     private static String readTextStream(InputStream rawIs, String enc) throws Exception {
         if (rawIs == null) return "";
-        InputStream is = ("gzip".equalsIgnoreCase(enc)) ? new GZIPInputStream(rawIs) : rawIs;
-        StringBuilder sb = new StringBuilder(1024);
-        try (BufferedReader br = new BufferedReader(new InputStreamReader(is, StandardCharsets.UTF_8), 8192)) {
-            char[] buf = new char[4096];
+        try (InputStream is = ("gzip".equalsIgnoreCase(enc)) ? new GZIPInputStream(rawIs, 8192) : rawIs) {
+            ByteArrayOutputStream baos = new ByteArrayOutputStream(8192);
+            byte[] buf = new byte[8192];
             int n;
-            while ((n = br.read(buf)) != -1) sb.append(buf, 0, n);
+            while ((n = is.read(buf)) != -1) baos.write(buf, 0, n);
+            return new String(baos.toByteArray(), StandardCharsets.UTF_8).trim();
         }
-        return sb.toString().trim();
     }
 
     private static String parseErrorMessage(String respText, int code) {

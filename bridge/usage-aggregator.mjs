@@ -57,6 +57,31 @@ function addTokenEvent(b, modelFam, inTok, outTok, cacheTok, countAsTurn = false
   b.byModel[key] = prev;
 }
 
+function mergeBucket(dst, src) {
+  dst.inputTokens += src.inputTokens;
+  dst.outputTokens += src.outputTokens;
+  dst.cacheReadTokens += src.cacheReadTokens;
+  dst.totalTokens += src.totalTokens;
+  dst.turns += src.turns;
+  dst.responses += src.responses;
+  for (const [modelFam, mv] of Object.entries(src.byModel)) {
+    const prev = dst.byModel[modelFam] || {
+      model: modelFam,
+      inputTokens: 0,
+      outputTokens: 0,
+      cacheReadTokens: 0,
+      totalTokens: 0,
+      responses: 0,
+    };
+    prev.inputTokens += mv.inputTokens;
+    prev.outputTokens += mv.outputTokens;
+    prev.cacheReadTokens += mv.cacheReadTokens;
+    prev.totalTokens += mv.totalTokens;
+    prev.responses += mv.responses;
+    dst.byModel[modelFam] = prev;
+  }
+}
+
 function finalizeBucket(b) {
   return {
     inputTokens: b.inputTokens,
@@ -89,26 +114,34 @@ function collectFilesRecursive(rootDir, ext, out = [], depth = 0) {
   return out;
 }
 
-export function parseCodexSessionEvents(raw, fallbackTs) {
-  const events = [];
-  let model = "gpt-5.3-codex";
-  let prevIn = 0;
-  let prevCached = 0;
-  let prevOut = 0;
-  for (const line of String(raw || "").split(/\r?\n/)) {
-    if (!line) continue;
-    let row;
-    try {
-      row = JSON.parse(line);
-    } catch {
-      continue;
+function forEachJsonLine(raw, keywords, onRow) {
+  const s = String(raw || "");
+  let pos = 0;
+  while (pos < s.length) {
+    let nl = s.indexOf("\n", pos);
+    if (nl === -1) nl = s.length;
+    const end = nl > pos && s.charCodeAt(nl - 1) === 13 ? nl - 1 : nl;
+    if (end > pos) {
+      const line = s.slice(pos, end);
+      if (keywords.some((kw) => line.includes(kw))) {
+        try {
+          onRow(JSON.parse(line));
+        } catch {}
+      }
     }
+    pos = nl + 1;
+  }
+}
+
+function parseCodexDelta(raw, fallbackTs, state) {
+  const events = [];
+  forEachJsonLine(raw, ['"turn_context"', '"token_count"', '"user_message"'], (row) => {
     const ts = Date.parse(row.timestamp || "") || fallbackTs;
     if (row.type === "turn_context" && row.payload?.model) {
-      model = String(row.payload.model);
-      continue;
+      state.model = String(row.payload.model);
+      return;
     }
-    if (row.type !== "event_msg" || !row.payload) continue;
+    if (row.type !== "event_msg" || !row.payload) return;
     const p = row.payload;
     if (p.type === "user_message") {
       events.push({ ts, user: true });
@@ -117,25 +150,34 @@ export function parseCodexSessionEvents(raw, fallbackTs) {
       const totIn = Number(tot.input_tokens || 0);
       const totCached = Number(tot.cached_input_tokens || 0);
       const totOut = Number(tot.output_tokens || 0);
-      const dIn = Math.max(0, totIn - prevIn);
-      const dCached = Math.max(0, totCached - prevCached);
-      const dOut = Math.max(0, totOut - prevOut);
-      if (totIn >= prevIn) prevIn = totIn;
-      if (totCached >= prevCached) prevCached = totCached;
-      if (totOut >= prevOut) prevOut = totOut;
+      if (totIn < state.prevIn || totCached < state.prevCached || totOut < state.prevOut) {
+        state.resetDetected = true;
+        return;
+      }
+      const dIn = totIn - state.prevIn;
+      const dCached = totCached - state.prevCached;
+      const dOut = totOut - state.prevOut;
+      state.prevIn = totIn;
+      state.prevCached = totCached;
+      state.prevOut = totOut;
       const uncachedIn = Math.max(0, dIn - dCached);
       if (uncachedIn + dCached + dOut > 0) {
         events.push({
           ts,
-          model: modelFamilyLabel(model),
+          model: modelFamilyLabel(state.model),
           inTok: uncachedIn,
           outTok: dOut,
           cacheTok: dCached,
         });
       }
     }
-  }
+  });
   return events;
+}
+
+export function parseCodexSessionEvents(raw, fallbackTs) {
+  const state = { model: "gpt-5.3-codex", prevIn: 0, prevCached: 0, prevOut: 0, resetDetected: false };
+  return parseCodexDelta(raw, fallbackTs, state);
 }
 
 export function parseClaudeSessionEvents(raw, fallbackTs) {
@@ -144,15 +186,8 @@ export function parseClaudeSessionEvents(raw, fallbackTs) {
   let lastModel = "claude";
   let anonIdx = 0;
 
-  for (const line of String(raw || "").split(/\r?\n/)) {
-    if (!line) continue;
-    let row;
-    try {
-      row = JSON.parse(line);
-    } catch {
-      continue;
-    }
-    if (row.isMeta || row.isSidechain) continue;
+  forEachJsonLine(raw, ['"user"', '"usage"'], (row) => {
+    if (row.isMeta || row.isSidechain) return;
     const ts = Date.parse(row.timestamp || "") || fallbackTs;
     const m = row.message;
     if (row.type === "user" && m) {
@@ -161,19 +196,19 @@ export function parseClaudeSessionEvents(raw, fallbackTs) {
       if (!hasOnlyToolResult) {
         userTurns.push({ ts, user: true });
       }
-      continue;
+      return;
     }
     if (row.type === "assistant" && m?.usage && typeof m.usage === "object") {
       const rawModel = typeof m.model === "string" ? m.model.trim() : "";
       if (rawModel && rawModel !== "<synthetic>") {
         lastModel = rawModel;
       }
-      if (rawModel === "<synthetic>") continue;
+      if (rawModel === "<synthetic>") return;
       const u = m.usage;
       const inTok = Number(u.input_tokens || 0);
       const outTok = Number(u.output_tokens || 0);
       const cacheTok = Number(u.cache_read_input_tokens || 0) + Number(u.cache_creation_input_tokens || 0);
-      if (inTok + outTok + cacheTok <= 0) continue;
+      if (inTok + outTok + cacheTok <= 0) return;
       const key = typeof m.id === "string" && m.id ? m.id : (row.uuid || `anon:${anonIdx++}`);
       assistantByKey.set(key, {
         ts,
@@ -183,20 +218,13 @@ export function parseClaudeSessionEvents(raw, fallbackTs) {
         cacheTok,
       });
     }
-  }
+  });
   return [...userTurns, ...assistantByKey.values()];
 }
 
 function parseGeminiTranscriptEvents(raw, fallbackTs) {
   const events = [];
-  for (const line of String(raw || "").split(/\r?\n/)) {
-    if (!line) continue;
-    let row;
-    try {
-      row = JSON.parse(line);
-    } catch {
-      continue;
-    }
+  forEachJsonLine(raw, ['"USER_INPUT"', '"PLANNER_RESPONSE"'], (row) => {
     if (row.type === "USER_INPUT") {
       events.push({ ts: Date.parse(row.created_at || "") || fallbackTs, user: true });
     } else if (row.type === "PLANNER_RESPONSE") {
@@ -213,11 +241,68 @@ function parseGeminiTranscriptEvents(raw, fallbackTs) {
         });
       }
     }
-  }
+  });
   return events;
 }
 
-function readCachedEvents(filePath, parser, cache) {
+function compactRecentEvents(recentEvents, cutoffRecent) {
+  const kept = recentEvents.filter((ev) => ev.ts >= cutoffRecent);
+  if (kept.length <= 64) return kept;
+  const binned = new Map();
+  for (const ev of kept) {
+    const bTs = Math.floor(ev.ts / 60_000) * 60_000;
+    const key = ev.user ? `U:${bTs}` : `M:${bTs}:${ev.model || ""}`;
+    if (ev.user) {
+      const prev = binned.get(key) || { ts: bTs, user: true, turns: 0 };
+      prev.turns += ev.turns || 1;
+      binned.set(key, prev);
+    } else {
+      const prev = binned.get(key) || { ts: bTs, model: ev.model, inTok: 0, outTok: 0, cacheTok: 0, responses: 0 };
+      prev.inTok += ev.inTok || 0;
+      prev.outTok += ev.outTok || 0;
+      prev.cacheTok += ev.cacheTok || 0;
+      prev.responses += ev.responses || 1;
+      binned.set(key, prev);
+    }
+  }
+  return Array.from(binned.values());
+}
+
+function summarizeEvents(events, cutoffRecent) {
+  const allBucket = emptyBucket();
+  const recentEvents = [];
+  for (const ev of events) {
+    if (ev.user) {
+      allBucket.turns += ev.turns || 1;
+    } else {
+      addTokenEvent(allBucket, ev.model, ev.inTok, ev.outTok, ev.cacheTok, false);
+    }
+    if (ev.ts >= cutoffRecent) {
+      recentEvents.push(ev);
+    }
+  }
+  return { allBucket, recentEvents: compactRecentEvents(recentEvents, cutoffRecent) };
+}
+
+function readRangeUtf8(filePath, start, end) {
+  const len = end - start;
+  if (len <= 0) return "";
+  const fd = fs.openSync(filePath, "r");
+  try {
+    const buf = Buffer.allocUnsafe(len);
+    let off = 0;
+    while (off < len) {
+      const n = fs.readSync(fd, buf, off, len - off, start + off);
+      if (n <= 0) break;
+      off += n;
+    }
+    return buf.subarray(0, off).toString("utf8");
+  } finally {
+    fs.closeSync(fd);
+  }
+}
+
+function readCachedFileSummary(filePath, parser, cache, cutoff7d, cutoffRecent, isCodex = false) {
   let st;
   try {
     st = fs.statSync(filePath);
@@ -226,15 +311,58 @@ function readCachedEvents(filePath, parser, cache) {
   }
   const prev = cache.get(filePath);
   if (prev && prev.mtimeMs === st.mtimeMs && prev.size === st.size) {
-    return prev.events;
+    if (prev.recentCutoff <= cutoff7d) return prev;
   }
   try {
+    // Fast O(delta) append read for growing Codex rollouts (avoids re-reading multi-MB logs)
+    if (isCodex && prev && prev.codexState && typeof prev.parsedBytes === "number"
+        && st.size > prev.parsedBytes && prev.recentCutoff <= cutoff7d) {
+      const deltaRaw = readRangeUtf8(filePath, prev.parsedBytes, st.size);
+      const lastNl = deltaRaw.lastIndexOf("\n");
+      if (lastNl >= 0) {
+        const completeText = deltaRaw.slice(0, lastNl + 1);
+        const stateCopy = { ...prev.codexState, resetDetected: false };
+        const deltaEvents = parseCodexDelta(completeText, st.mtimeMs, stateCopy);
+        if (!stateCopy.resetDetected) {
+          for (const ev of deltaEvents) {
+            if (ev.user) prev.allBucket.turns += 1;
+            else addTokenEvent(prev.allBucket, ev.model, ev.inTok, ev.outTok, ev.cacheTok, false);
+            if (ev.ts >= cutoffRecent) prev.recentEvents.push(ev);
+          }
+          prev.recentEvents = compactRecentEvents(prev.recentEvents, cutoffRecent);
+          prev.codexState = stateCopy;
+          prev.parsedBytes = prev.parsedBytes + Buffer.byteLength(completeText, "utf8");
+          prev.mtimeMs = st.mtimeMs;
+          prev.size = st.size;
+          return prev;
+        }
+      }
+    }
+
     const raw = fs.readFileSync(filePath, "utf8");
-    const events = parser(raw, st.mtimeMs);
-    cache.set(filePath, { mtimeMs: st.mtimeMs, size: st.size, events });
-    return events;
+    let codexState = null;
+    let events;
+    if (isCodex) {
+      codexState = { model: "gpt-5.3-codex", prevIn: 0, prevCached: 0, prevOut: 0, resetDetected: false };
+      events = parseCodexDelta(raw, st.mtimeMs, codexState);
+    } else {
+      events = parser(raw, st.mtimeMs);
+    }
+    const { allBucket, recentEvents } = summarizeEvents(events, cutoffRecent);
+    const lastNl = raw.lastIndexOf("\n");
+    const parsedBytes = lastNl >= 0 ? Buffer.byteLength(raw.slice(0, lastNl + 1), "utf8") : st.size;
+    const entry = {
+      mtimeMs: st.mtimeMs,
+      size: st.size,
+      recentCutoff: cutoffRecent,
+      allBucket,
+      recentEvents,
+      ...(codexState ? { codexState, parsedBytes } : {}),
+    };
+    cache.set(filePath, entry);
+    return entry;
   } catch {
-    return [];
+    return { mtimeMs: 0, size: 0, recentCutoff: cutoffRecent, allBucket: emptyBucket(), recentEvents: [] };
   }
 }
 
@@ -252,6 +380,7 @@ export function aggregateAllProvidersUsage({
 }) {
   const cutoff5h = now - 5 * 3600 * 1000;
   const cutoff7d = now - 7 * 24 * 3600 * 1000;
+  const cutoffRecent = cutoff7d - 24 * 3600 * 1000;
 
   const makeState = (id, label, plan, quotaNote) => ({
     id,
@@ -293,31 +422,45 @@ export function aggregateAllProvidersUsage({
   const total7d = emptyBucket();
   const totalAll = emptyBucket();
 
-  const applyEvents = (provState, events, defaultTurn = false) => {
+  const applyRecentEvents = (provState, events, defaultTurn = false) => {
     for (const ev of events) {
       if (ev.user) {
-        provState.all.turns += 1;
-        totalAll.turns += 1;
+        const turns = ev.turns || 1;
         if (ev.ts >= cutoff7d) {
-          provState.w7d.turns += 1;
-          total7d.turns += 1;
+          provState.w7d.turns += turns;
+          total7d.turns += turns;
         }
         if (ev.ts >= cutoff5h) {
-          provState.w5h.turns += 1;
-          total5h.turns += 1;
+          provState.w5h.turns += turns;
+          total5h.turns += turns;
         }
       } else {
-        addTokenEvent(provState.all, ev.model, ev.inTok, ev.outTok, ev.cacheTok, defaultTurn);
-        addTokenEvent(totalAll, ev.model, ev.inTok, ev.outTok, ev.cacheTok, defaultTurn);
+        const addBucket = (b) => {
+          const prevResp = b.responses;
+          addTokenEvent(b, ev.model, ev.inTok, ev.outTok, ev.cacheTok, defaultTurn);
+          if (ev.responses && ev.responses > 1) {
+            b.responses = prevResp + ev.responses;
+            const bm = b.byModel[ev.model || "Unknown"];
+            if (bm) bm.responses += ev.responses - 1;
+          }
+        };
         if (ev.ts >= cutoff7d) {
-          addTokenEvent(provState.w7d, ev.model, ev.inTok, ev.outTok, ev.cacheTok, defaultTurn);
-          addTokenEvent(total7d, ev.model, ev.inTok, ev.outTok, ev.cacheTok, defaultTurn);
+          addBucket(provState.w7d);
+          addBucket(total7d);
         }
         if (ev.ts >= cutoff5h) {
-          addTokenEvent(provState.w5h, ev.model, ev.inTok, ev.outTok, ev.cacheTok, defaultTurn);
-          addTokenEvent(total5h, ev.model, ev.inTok, ev.outTok, ev.cacheTok, defaultTurn);
+          addBucket(provState.w5h);
+          addBucket(total5h);
         }
       }
+    }
+  };
+
+  const applySummary = (provState, summary) => {
+    mergeBucket(provState.all, summary.allBucket);
+    mergeBucket(totalAll, summary.allBucket);
+    if (summary.recentEvents.length) {
+      applyRecentEvents(provState, summary.recentEvents, false);
     }
   };
 
@@ -327,41 +470,44 @@ export function aggregateAllProvidersUsage({
       for (const d of fs.readdirSync(brainRoot, { withFileTypes: true })) {
         if (!d.isDirectory() || d.name.startsWith("_")) continue;
         const logPath = path.join(brainRoot, d.name, ".system_generated", "logs", "transcript.jsonl");
-        const events = readCachedEvents(logPath, parseGeminiTranscriptEvents, usageCache);
-        if (!events) continue;
+        const summary = readCachedFileSummary(logPath, parseGeminiTranscriptEvents, usageCache, cutoff7d, cutoffRecent);
+        if (!summary) continue;
         provs.gemini.conversationCount += 1;
-        applyEvents(provs.gemini, events);
+        applySummary(provs.gemini, summary);
       }
     }
   } catch {}
 
   for (const ev of cliEvents) {
-    applyEvents(provs.gemini, [{
+    const one = {
       ts: Number(ev.ts || now),
       model: modelFamilyLabel(ev.model || "agy-cli"),
       inTok: Number(ev.inputTokens || 0),
       outTok: Number(ev.outputTokens || 0),
       cacheTok: Number(ev.cacheReadTokens || 0),
-    }], true);
+    };
+    addTokenEvent(provs.gemini.all, one.model, one.inTok, one.outTok, one.cacheTok, true);
+    addTokenEvent(totalAll, one.model, one.inTok, one.outTok, one.cacheTok, true);
+    applyRecentEvents(provs.gemini, [one], true);
   }
 
   // 2. Codex session JSONLs
   const codexFiles = collectFilesRecursive(codexSessionsRoot, ".jsonl");
   for (const f of codexFiles) {
-    const events = readCachedEvents(f, parseCodexSessionEvents, usageCache);
-    if (!events) continue;
+    const summary = readCachedFileSummary(f, parseCodexSessionEvents, usageCache, cutoff7d, cutoffRecent, true);
+    if (!summary) continue;
     provs.codex.conversationCount += 1;
-    applyEvents(provs.codex, events);
+    applySummary(provs.codex, summary);
   }
 
   // 3. Claude Code session JSONLs
   const claudeFiles = collectFilesRecursive(claudeProjectsRoot, ".jsonl");
   const subSeg = `${path.sep}subagents${path.sep}`;
   for (const f of claudeFiles) {
-    const events = readCachedEvents(f, parseClaudeSessionEvents, usageCache);
-    if (!events) continue;
+    const summary = readCachedFileSummary(f, parseClaudeSessionEvents, usageCache, cutoff7d, cutoffRecent);
+    if (!summary) continue;
     if (!f.includes(subSeg)) provs.claude.conversationCount += 1;
-    applyEvents(provs.claude, events);
+    applySummary(provs.claude, summary);
   }
 
   const totalConversations = provs.gemini.conversationCount + provs.codex.conversationCount + provs.claude.conversationCount;

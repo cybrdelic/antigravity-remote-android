@@ -638,7 +638,19 @@ export class CodexManager {
     this.liveByRawId = new Map();
     this.externalStateByRawId = new Map();
     this.tokenUsageByRawId = new Map();
+    this.transcriptCache = new Map();
     this.lastRateLimits = null;
+  }
+
+  invalidateTranscript(rawId = "") {
+    if (!rawId) {
+      this.transcriptCache.clear();
+      return;
+    }
+    const prefix = `${rawId}:`;
+    for (const k of this.transcriptCache.keys()) {
+      if (k.startsWith(prefix)) this.transcriptCache.delete(k);
+    }
   }
 
   #resetStdoutBuffer() {
@@ -663,6 +675,7 @@ export class CodexManager {
   cleanupProc(err) {
     this.proc = null;
     this.initialized = false;
+    this.transcriptCache.clear();
     this.initPromise = null;
     this.#resetStdoutBuffer();
     for (const [, p] of this.pending.entries()) {
@@ -974,6 +987,7 @@ export class CodexManager {
 
     const rawId = params.threadId || "";
     if (!rawId) return;
+    this.invalidateTranscript(rawId);
     const live = this.ensureLiveSession(rawId);
     live.updateTime = new Date().toISOString();
 
@@ -1322,6 +1336,24 @@ export class CodexManager {
     if (!rawId) throw Object.assign(new Error("Codex conversation not found"), { statusCode: 404 });
 
     const lim = Math.max(1, Math.min(Number(limit) || 10, 50));
+    const liveExisting = this.liveByRawId.get(rawId);
+    const metaExisting = this.metaByRawId.get(rawId);
+    const tCacheKey = `${rawId}:${lim}:${cursor}`;
+    if (!liveExisting?.running && metaExisting?.path) {
+      const hit = this.transcriptCache.get(tCacheKey);
+      if (hit && !hit.isWorking && hit.path === metaExisting.path) {
+        try {
+          const st = fs.statSync(hit.path);
+          const curSig = `${st.mtimeMs}:${st.size}`;
+          if (curSig === hit.statSig) {
+            this.transcriptCache.delete(tCacheKey);
+            this.transcriptCache.set(tCacheKey, hit);
+            return { ...hit.payload };
+          }
+        } catch {}
+      }
+    }
+
     const [threadResp, turnsResp] = await Promise.all([
       this.sendRequest("thread/read", { threadId: rawId, includeTurns: false }),
       this.sendRequest("thread/turns/list", {
@@ -1533,7 +1565,23 @@ export class CodexManager {
       nextCursor: typeof turnsResp?.nextCursor === "string" ? turnsResp.nextCursor : "",
       hasMoreOlder: Boolean(turnsResp?.nextCursor),
     };
-    return payloadOut;
+    const cachePath = thread.path || metaExisting?.path || "";
+    if (!live?.running && !payloadOut.isWorking && cachePath) {
+      try {
+        const st = fs.statSync(cachePath);
+        if (this.transcriptCache.size >= 32) {
+          const oldestKey = this.transcriptCache.keys().next().value;
+          if (oldestKey !== undefined) this.transcriptCache.delete(oldestKey);
+        }
+        this.transcriptCache.set(tCacheKey, {
+          path: cachePath,
+          statSig: `${st.mtimeMs}:${st.size}`,
+          isWorking: false,
+          payload: payloadOut,
+        });
+      } catch {}
+    }
+    return { ...payloadOut };
   }
 
   async createSession({ cwd, title, prompt, model, reasoningEffort, approvalMode, images } = {}) {
@@ -1590,6 +1638,7 @@ export class CodexManager {
   async sendMessage(convId, { text = "", model = "", reasoningEffort = "", approvalMode = "", images = [], mode = "send" } = {}) {
     const rawId = await this.resolveRawId(convId);
     if (!rawId) throw Object.assign(new Error("Codex conversation not found"), { statusCode: 404 });
+    this.invalidateTranscript(rawId);
 
     const live = this.ensureLiveSession(rawId);
     const meta = this.metaByRawId.get(rawId) || {};
@@ -1680,6 +1729,7 @@ export class CodexManager {
   async stopTurn(convId) {
     const rawId = await this.resolveRawId(convId);
     if (!rawId) throw Object.assign(new Error("Codex conversation not found"), { statusCode: 404 });
+    this.invalidateTranscript(rawId);
     const live = this.ensureLiveSession(rawId);
     if (live.activeTurnId) {
       await this.sendRequest("turn/interrupt", {
@@ -1705,6 +1755,7 @@ export class CodexManager {
     const rec = live.pendingPermissions.get(String(requestId));
     if (!rec) throw new Error("Approval/input request already resolved or expired");
     live.pendingPermissions.delete(String(requestId));
+    this.invalidateTranscript(rawId);
 
     if (rec.requestMethod === "item/tool/requestUserInput") {
       const formatted = {};
@@ -1740,6 +1791,7 @@ export class CodexManager {
   async renameThread(convId, name) {
     const rawId = await this.resolveRawId(convId);
     if (!rawId) throw Object.assign(new Error("Codex conversation not found"), { statusCode: 404 });
+    this.invalidateTranscript(rawId);
     const clean = String(name || "").trim();
     if (clean) {
       await this.sendRequest("thread/name/set", { threadId: rawId, name: clean });
@@ -1772,12 +1824,14 @@ export class CodexManager {
       if (live) live.approvalMode = patch.approvalMode;
     }
     const saved = this.annotations?.update(convId, patch) || patch;
+    this.invalidateTranscript(rawId);
     return { ok: true, annotations: saved };
   }
 
   async setArchived(convId, archived) {
     const rawId = await this.resolveRawId(convId);
     if (!rawId) throw Object.assign(new Error("Codex conversation not found"), { statusCode: 404 });
+    this.invalidateTranscript(rawId);
     await this.sendRequest(archived ? "thread/archive" : "thread/unarchive", { threadId: rawId });
     this.annotations?.update(convId, { archived: Boolean(archived) });
     return { ok: true };
@@ -1786,6 +1840,7 @@ export class CodexManager {
   async deleteThread(convId) {
     const rawId = await this.resolveRawId(convId);
     if (!rawId) throw Object.assign(new Error("Codex conversation not found"), { statusCode: 404 });
+    this.invalidateTranscript(rawId);
     await this.sendRequest("thread/delete", { threadId: rawId });
     this.rawByConvId.delete(convId);
     this.metaByRawId.delete(rawId);
@@ -1798,6 +1853,7 @@ export class CodexManager {
   async compactThread(convId) {
     const rawId = await this.resolveRawId(convId);
     if (!rawId) throw Object.assign(new Error("Codex conversation not found"), { statusCode: 404 });
+    this.invalidateTranscript(rawId);
     await this.sendRequest("thread/compact/start", { threadId: rawId });
     return { ok: true, command: "compact", action: "compact_started" };
   }
@@ -1849,6 +1905,7 @@ export class CodexManager {
   async revertThread(convId, arg = "") {
     const rawId = await this.resolveRawId(convId);
     if (!rawId) throw Object.assign(new Error("Codex conversation not found"), { statusCode: 404 });
+    this.invalidateTranscript(rawId);
     const beforeTurnId = typeof arg === "string" ? arg : (arg?.beforeTurnId || arg?.turnId || "");
     if (!beforeTurnId) throw Object.assign(new Error("beforeTurnId is required for revert"), { statusCode: 400 });
     await this.sendRequest("thread/revert", { threadId: rawId, beforeTurnId: String(beforeTurnId) });

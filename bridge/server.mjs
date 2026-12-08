@@ -7,8 +7,8 @@ import zlib from "node:zlib";
 import { execFile } from "node:child_process";
 import { promisify } from "node:util";
 import { fileURLToPath } from "node:url";
+import { Worker } from "node:worker_threads";
 import { antigravityRead, claimAntigravityBankedReset, codexRead, createUsageService, readClaudeAccountMeta, readUsageCapture, resolveCodexExecutable } from "./provider-usage.mjs";
-import { aggregateAllProvidersUsage } from "./usage-aggregator.mjs";
 import { ProviderHistory } from "./provider-history.mjs";
 import { NativeProviderHistory, codexStdio, loadClaudeDiscovery } from "./native-provider-history.mjs";
 import { createProviderModelService, readCodexModels, readLocalClaudeModelCatalogue } from "./provider-models.mjs";
@@ -51,7 +51,7 @@ import {
 } from "./workspace-files.mjs";
 
 const execFileAsync = promisify(execFile);
-const readChatFeed = createChatFeedCache();
+const readChatFeed = createChatFeedCache({ freshMs: 10_000, staleWaitMs: 40 });
 const acpManager = new AcpManager();
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const HOME_DIR = os.homedir();
@@ -71,10 +71,13 @@ const quickCache = new Map();
 const transcriptCache = new Map();
 const logParseCache = new Map();
 const desktopConvCache = new Map();
+const etagPayloadCache = new Map();
+const idleGemHttpCache = new Map();
 const desktopFeedPreviews = new Map();
 let desktopFeedPreviewJob = null;
 const DESKTOP_FEED_TAIL_BYTES = 64 * 1024;
-let usageMemo = { ts: 0, sig: "", data: null };
+let usageMemo = { ts: 0, sig: "", data: null, encoded: null, dirty: false };
+let usageRefreshPending = false;
 let lsModelPlaceholderBySlug = new Map();
 
 const {
@@ -142,7 +145,22 @@ const feedCoordinator = createFeedCoordinator({
   quickCache,
 });
 
+function invalidateIdleGemCache(convId = "") {
+  if (!convId) {
+    idleGemHttpCache.clear();
+    return;
+  }
+  const prefix = `${convId}:`;
+  for (const k of idleGemHttpCache.keys()) {
+    if (k.startsWith(prefix)) idleGemHttpCache.delete(k);
+  }
+}
+
 function handleBridgeEvent(ev) {
+  if (ev?.convId) invalidateIdleGemCache(ev.convId);
+  if (ev?.type === "turn_completed") {
+    usageMemo.dirty = true;
+  }
   feedCoordinator.handleBridgeEvent(ev);
 }
 
@@ -632,7 +650,11 @@ function scheduleDesktopFeedPreviews(rows) {
     .finally(() => { desktopFeedPreviewJob = null; });
 }
 
-const usageCache = new Map();
+const USAGE_DISK_CACHE = path.join(os.tmpdir(), "cybrremote-usage-cache.v1.json");
+let usageWorker = null;
+let usageWorkerSeq = 1;
+const usageWorkerWaiters = new Map();
+let usageRefreshPromise = null;
 let cachedClaudeMeta = { ts: 0, plan: "", tier: "" };
 async function getClaudePlanCached() {
   const now = Date.now();
@@ -685,25 +707,89 @@ async function buildEnrichedProviderUsage() {
   return { version: 1, providers };
 }
 
-function computeUsageSummary(conversations = [], claudePlan = "") {
-  const now = Date.now();
-  const cliEvents = acpManager.getCliUsageEvents();
-  const codexRunning = Array.from(codexManager.liveByRawId.values()).filter((s) => s.running).length;
-  const claudeRunning = Array.from(claudeManager.liveByRawId.values()).filter((s) => s.running).length;
-  const geminiRunning = conversations.filter((c) => c.state?.runState === "RUN_STATE_RUNNING").length
-    + acpManager.getStatusSummary().acpActiveCount;
-
-  const sig = `${cliEvents.length}:${geminiRunning}:${codexRunning}:${claudeRunning}:${claudePlan}`;
-  if (usageMemo.data && usageMemo.sig === sig && now - usageMemo.ts < 4000) return usageMemo.data;
-
-  const out = aggregateAllProvidersUsage({
-    brainRoot: BRAIN_ROOT,
-    codexSessionsRoot: path.join(HOME_DIR, ".codex", "sessions"),
-    claudeProjectsRoot: path.join(HOME_DIR, ".claude", "projects"),
-    cliEvents, geminiRunning, codexRunning, claudeRunning, claudePlan, usageCache, now,
+function ensureUsageWorker() {
+  if (usageWorker) return usageWorker;
+  const w = new Worker(new URL("./usage-worker.mjs", import.meta.url));
+  w.unref?.();
+  w.on("message", (msg) => {
+    const cb = usageWorkerWaiters.get(msg?.reqId);
+    if (!cb) return;
+    usageWorkerWaiters.delete(msg.reqId);
+    if (msg.error) cb.reject(new Error(msg.error));
+    else cb.resolve(msg);
   });
-  usageMemo = { ts: now, sig, data: out };
-  return out;
+  const onStop = (err) => {
+    if (usageWorker === w) usageWorker = null;
+    for (const [, cb] of usageWorkerWaiters) cb.reject(err || new Error("Usage worker exited"));
+    usageWorkerWaiters.clear();
+  };
+  w.on("error", onStop);
+  w.on("exit", () => onStop(new Error("Usage worker exited")));
+  usageWorker = w;
+  return w;
+}
+
+function getNonBlockingDesktopConversations() {
+  const peeked = typeof readChatFeed.peek === "function" ? readChatFeed.peek("desktop:active:25") : null;
+  if (peeked?.available && Array.isArray(peeked.data?.conversations)) return peeked.data.conversations;
+  return Array.from(desktopConvCache.values());
+}
+
+async function refreshUsageMemoAsync() {
+  if (usageRefreshPromise) return usageRefreshPromise;
+  usageRefreshPromise = (async () => {
+    const convs = getNonBlockingDesktopConversations();
+    const claudeMeta = await getClaudePlanCached();
+    const now = Date.now();
+    const cliEvents = acpManager.getCliUsageEvents();
+    const codexRunning = Array.from(codexManager.liveByRawId.values()).filter((s) => s.running).length;
+    const claudeRunning = Array.from(claudeManager.liveByRawId.values()).filter((s) => s.running).length;
+    const geminiRunning = convs.filter((c) => c.state?.runState === "RUN_STATE_RUNNING").length
+      + acpManager.getStatusSummary().acpActiveCount;
+    const sig = `${cliEvents.length}:${geminiRunning}:${codexRunning}:${claudeRunning}:${claudeMeta.plan}`;
+    if (usageMemo.data && usageMemo.sig === sig && !usageMemo.dirty && now - usageMemo.ts < 30_000) {
+      return usageMemo.data;
+    }
+    const reqId = usageWorkerSeq++;
+    const w = ensureUsageWorker();
+    const res = await new Promise((resolve, reject) => {
+      usageWorkerWaiters.set(reqId, { resolve, reject });
+      w.postMessage({
+        reqId,
+        sig,
+        cacheFile: USAGE_DISK_CACHE,
+        brainRoot: BRAIN_ROOT,
+        codexSessionsRoot: path.join(HOME_DIR, ".codex", "sessions"),
+        claudeProjectsRoot: path.join(HOME_DIR, ".claude", "projects"),
+        cliEvents,
+        geminiRunning,
+        codexRunning,
+        claudeRunning,
+        claudePlan: claudeMeta.plan,
+        now,
+      });
+    });
+    const toBuf = (u) => (u ? Buffer.from(u.buffer, u.byteOffset, u.byteLength) : null);
+    usageMemo = {
+      ts: Date.now(),
+      sig,
+      data: res.data,
+      encoded: { rawBuf: toBuf(res.rawBuf), gzBuf: toBuf(res.gzBuf) },
+      dirty: false,
+    };
+    return res.data;
+  })().finally(() => { usageRefreshPromise = null; });
+  return usageRefreshPromise;
+}
+
+function scheduleUsageRefresh() {
+  if (usageRefreshPending || usageRefreshPromise) return;
+  usageRefreshPending = true;
+  setImmediate(() => {
+    refreshUsageMemoAsync()
+      .catch(() => {})
+      .finally(() => { usageRefreshPending = false; });
+  });
 }
 
 function searchConversationsFullText(conversations, query) {
@@ -747,8 +833,7 @@ function searchConversationsFullText(conversations, query) {
   return hits;
 }
 
-function sendJson(res, status, data, req = null, extraHeaders = {}) {
-  const rawBuf = Buffer.from(JSON.stringify(data), "utf8");
+function sendEncodedJson(res, status, entry, req = null, extraHeaders = {}) {
   const acceptEnc = String(req?.headers?.["accept-encoding"] || "").toLowerCase();
   const headers = {
     "Content-Type": "application/json; charset=utf-8",
@@ -756,16 +841,29 @@ function sendJson(res, status, data, req = null, extraHeaders = {}) {
     "Vary": "Accept-Encoding",
     ...extraHeaders,
   };
-  if (rawBuf.length >= 1024 && acceptEnc.includes("gzip")) {
-    const gz = zlib.gzipSync(rawBuf, { level: 5 });
+  if (entry.rawBuf.length >= 1024 && acceptEnc.includes("gzip")) {
+    if (!entry.gzBuf) entry.gzBuf = zlib.gzipSync(entry.rawBuf, { level: 1 });
     headers["Content-Encoding"] = "gzip";
-    headers["Content-Length"] = gz.length;
+    headers["Content-Length"] = entry.gzBuf.length;
     res.writeHead(status, headers);
-    return res.end(gz);
+    return res.end(entry.gzBuf);
   }
-  headers["Content-Length"] = rawBuf.length;
+  headers["Content-Length"] = entry.rawBuf.length;
   res.writeHead(status, headers);
-  return res.end(rawBuf);
+  return res.end(entry.rawBuf);
+}
+
+function sendJson(res, status, data, req = null, extraHeaders = {}) {
+  const etag = extraHeaders?.ETag;
+  if (etag) {
+    let cached = etagPayloadCache.get(etag);
+    if (!cached) {
+      cached = { rawBuf: Buffer.from(JSON.stringify(data), "utf8"), gzBuf: null };
+      lruSet(etagPayloadCache, etag, cached, 48);
+    }
+    return sendEncodedJson(res, status, cached, req, extraHeaders);
+  }
+  return sendEncodedJson(res, status, { rawBuf: Buffer.from(JSON.stringify(data), "utf8"), gzBuf: null }, req, extraHeaders);
 }
 
 function sendNotModified(res, etag) {
@@ -837,23 +935,29 @@ function computeTranscriptEtag(id, payload, extraKey = "") {
 function compactTranscriptTurns(payload) {
   const items = Array.isArray(payload?.items) ? payload.items : [];
   if (!items.length) return payload;
-  const tailKeepStart = Math.max(0, items.length - 3);
+  const tailKeepStart = Math.max(0, items.length - 2);
+  const clipStr = (v, n) => (v ? String(v).slice(0, n) : "");
   const compactItems = items.map((it, idx) => {
-    if (idx >= tailKeepStart) return it;
+    const inTail = idx >= tailKeepStart;
     const fc = Array.isArray(it.filesChanged)
-      ? it.filesChanged.map((f) => ({ ...f, diff: f.diff ? String(f.diff).slice(0, 320) : "" }))
+      ? it.filesChanged.map((f) => ({ ...f, diff: clipStr(f.diff, inTail ? 2400 : 160) }))
       : it.filesChanged;
     const act = it.activity
       ? {
           ...it.activity,
-          thoughts: Array.isArray(it.activity.thoughts) ? it.activity.thoughts.map((t) => String(t).slice(0, 320)) : [],
+          thoughts: Array.isArray(it.activity.thoughts)
+            ? it.activity.thoughts.map((t) => (inTail ? clipStr(t, 1600) : clipStr(t, 160)))
+            : [],
           steps: Array.isArray(it.activity.steps)
-            ? it.activity.steps.map((s) => ({
-                ...s,
-                args: s.args ? String(s.args).slice(0, 220) : "",
-                output: s.output ? String(s.output).slice(0, 220) : "",
-                diffSnippet: s.diffSnippet ? String(s.diffSnippet).slice(0, 280) : "",
-              }))
+            ? it.activity.steps.map((s) => {
+                const liveStep = inTail && (s.status === "RUNNING" || s.status === "DAEMON" || s.status === "WAITING");
+                return {
+                  ...s,
+                  args: clipStr(s.args, liveStep ? 3000 : (inTail ? 1000 : 120)),
+                  output: clipStr(s.output, liveStep ? 4000 : (inTail ? 1400 : 120)),
+                  diffSnippet: clipStr(s.diffSnippet, liveStep ? 3000 : (inTail ? 1400 : 160)),
+                };
+              })
             : [],
         }
       : it.activity;
@@ -865,11 +969,21 @@ function compactTranscriptTurns(payload) {
   return { ...payload, items: compactItems, backgroundTasks: bg };
 }
 
-function sendTranscriptResp(res, req, id, payload, { cacheKey = "", allowEtag = true, compact = false } = {}) {
-  const finalPayload = compact ? compactTranscriptTurns(payload) : payload;
-  const etag = allowEtag ? computeTranscriptEtag(id, finalPayload, cacheKey) : "";
+function sendTranscriptResp(res, req, id, payload, { cacheKey = "", allowEtag = true, compact = false, onCache = null } = {}) {
+  const etag = allowEtag ? computeTranscriptEtag(id, payload, cacheKey) : "";
   if (allowEtag && req.headers["if-none-match"] === etag) return sendNotModified(res, etag);
-  return sendJson(res, 200, finalPayload, req, etag ? { ETag: etag } : {});
+  if (etag && etagPayloadCache.has(etag)) {
+    const cached = etagPayloadCache.get(etag);
+    if (onCache) onCache(etag, cached);
+    return sendEncodedJson(res, 200, cached, req, { ETag: etag });
+  }
+  const finalPayload = compact ? compactTranscriptTurns(payload) : payload;
+  const encoded = { rawBuf: Buffer.from(JSON.stringify(finalPayload), "utf8"), gzBuf: null };
+  if (etag) {
+    lruSet(etagPayloadCache, etag, encoded, 48);
+    if (onCache) onCache(etag, encoded);
+  }
+  return sendEncodedJson(res, 200, encoded, req, etag ? { ETag: etag } : {});
 }
 
 // --- Route Handlers ---
@@ -965,9 +1079,15 @@ async function handleListConversations(req, res, url) {
     providerHistoryNextCursors: nextCursors,
     nextPageToken: data.nextPageToken || "",
   };
-  const listEtag = `"list-${crypto.createHash("sha256").update(JSON.stringify(payload)).digest("base64url")}"`;
+  const rawBuf = Buffer.from(JSON.stringify(payload), "utf8");
+  const listEtag = `"list-${crypto.createHash("sha256").update(rawBuf).digest("base64url")}"`;
   if (req.headers["if-none-match"] === listEtag) return sendNotModified(res, listEtag);
-  return sendJson(res, 200, payload, req, { ETag: listEtag });
+  let cached = etagPayloadCache.get(listEtag);
+  if (!cached) {
+    cached = { rawBuf, gzBuf: null };
+    lruSet(etagPayloadCache, listEtag, cached, 48);
+  }
+  return sendEncodedJson(res, 200, cached, req, { ETag: listEtag });
 }
 
 async function handleCreateConversation(req, res) {
@@ -1050,6 +1170,23 @@ async function handleGetTranscript(req, res, url, id) {
   }
 
   const afterStep = Number(url.searchParams.get("afterStep") ?? -1);
+  const gemCacheKey = `${id}:${limit || "all"}:${compact ? 1 : 0}`;
+  const qVer = messageQueue.getVersion(id);
+  const desktopAnn = providerAnnotations.get(id) || {};
+  const annSig = `${desktopAnn.title || ""}|${desktopAnn.model || ""}|${desktopAnn.archived ? 1 : 0}`;
+  const logStatSig = afterStep === -1 && !cursor
+    ? safeStatSig(path.join(BRAIN_ROOT, safeConvDirName(id), ".system_generated", "logs", "transcript.jsonl"))
+    : "";
+  if (afterStep === -1 && !cursor) {
+    const hit = idleGemHttpCache.get(gemCacheKey);
+    if (hit && hit.runState !== "RUN_STATE_RUNNING" && !feedCoordinator.recentlyTouchedIds.has(id)
+        && hit.qVer === qVer && hit.annSig === annSig && hit.statSig === logStatSig
+        && (Date.now() - hit.at < 3000 || req.headers["if-none-match"] === hit.etag)) {
+      if (req.headers["if-none-match"] === hit.etag) return sendNotModified(res, hit.etag);
+      return sendEncodedJson(res, 200, hit.encoded, req, { ETag: hit.etag });
+    }
+  }
+
   let lsOk = false;
   const convData = await callConversationService("GetConversation", { conversationId: id }, AbortSignal.timeout(4500))
     .then((resp) => { lsOk = true; return resp; })
@@ -1084,7 +1221,6 @@ async function handleGetTranscript(req, res, url, id) {
       };
     });
   }
-  const desktopAnn = providerAnnotations.get(id) || {};
   if (desktopAnn.model && parsed.context && !parsed.context.activeModel) parsed.context.activeModel = desktopAnn.model;
   conv = normalizeDesktopConversation(conv, {
     id, runState,
@@ -1120,6 +1256,13 @@ async function handleGetTranscript(req, res, url, id) {
     allowEtag: afterStep === -1 && !cursor,
     cacheKey: `gem:${limit || "all"}:${compact ? 1 : 0}`,
     compact,
+    onCache: (afterStep === -1 && !cursor && !payloadOut.isWorking && runState !== "RUN_STATE_RUNNING" && !parsed.subagents?.length)
+      ? (etag, encoded) => {
+          lruSet(idleGemHttpCache, gemCacheKey, {
+            at: Date.now(), statSig: logStatSig, qVer, annSig, runState, etag, encoded,
+          }, 32);
+        }
+      : null,
   });
 }
 
@@ -1365,13 +1508,15 @@ const server = http.createServer(async (req, res) => {
       }
     }
     if (req.method === "GET" && pathname === "/api/usage") {
-      let convs = [];
-      try {
-        const desktop = await readChatFeed("desktop:active:25", () => callConversationService("ListConversations", { pageSize: 25, includeArchived: false }, AbortSignal.timeout(30000)));
-        convs = desktop.available && Array.isArray(desktop.data?.conversations) ? desktop.data.conversations : [];
-      } catch {}
-      const claudeMeta = await getClaudePlanCached();
-      return sendJson(res, 200, computeUsageSummary(convs, claudeMeta.plan));
+      if (usageMemo.encoded && !usageMemo.dirty && Date.now() - usageMemo.ts < 30_000) {
+        return sendEncodedJson(res, 200, usageMemo.encoded, req);
+      }
+      if (usageMemo.encoded) {
+        scheduleUsageRefresh();
+        return sendEncodedJson(res, 200, usageMemo.encoded, req);
+      }
+      await refreshUsageMemoAsync();
+      return sendEncodedJson(res, 200, usageMemo.encoded, req);
     }
 
     if (req.method === "POST" && (pathname === "/api/uploads" || pathname === "/api/files/upload")) {
@@ -1783,6 +1928,7 @@ const server = http.createServer(async (req, res) => {
       }
       const deleted = await callConversationService("DeleteConversation", { conversationId: id });
       desktopConvCache.delete(id);
+      invalidateIdleGemCache(id);
       quickCache.delete(id);
       transcriptCache.delete(id);
       logParseCache.delete(id);
@@ -1829,5 +1975,9 @@ server.listen(config.port, "0.0.0.0", () => {
         return { rows: active.rows, nextCursors: { claude: active.nextCursor || "" } };
       }).catch(() => {});
     }
+    setTimeout(() => {
+      providerModels().catch(() => {});
+      refreshUsageMemoAsync().catch(() => {});
+    }, 300).unref?.();
   }, 150).unref?.();
 });

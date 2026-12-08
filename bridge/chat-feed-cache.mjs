@@ -1,6 +1,6 @@
 // Request-driven cache. One in-flight read per source and bounded memory; no timer polling.
 export function createChatFeedCache({ freshMs = 4500, staleMs = 120000, retryMs = 8000,
-  budgetMs = 1000, limit = 16, now = () => performance.now() } = {}) {
+  budgetMs = 1000, staleWaitMs = null, limit = 16, now = () => performance.now() } = {}) {
   const slots = new Map();
   async function read(key, load) {
     let slot = slots.get(key);
@@ -32,7 +32,7 @@ export function createChatFeedCache({ freshMs = 4500, staleMs = 120000, retryMs 
     }
     if (!slot.pending) return cached(false);
     const hasSaved = slot.saved !== null && (t - slot.savedAt < staleMs);
-    const waitMs = hasSaved ? Math.min(budgetMs, 350) : budgetMs;
+    const waitMs = hasSaved ? Math.min(budgetMs, staleWaitMs ?? 350) : budgetMs;
     let timer;
     try {
       return await Promise.race([
@@ -43,6 +43,12 @@ export function createChatFeedCache({ freshMs = 4500, staleMs = 120000, retryMs 
       clearTimeout(timer);
     }
   }
+  read.peek = (key) => {
+    const slot = slots.get(key);
+    if (!slot || slot.saved === null) return { available: false };
+    const stale = now() - slot.savedAt >= staleMs;
+    return stale ? { available: false } : { available: true, delayed: Boolean(slot.dirty), data: slot.saved };
+  };
   read.invalidate = (prefix = "") => {
     for (const [k, slot] of slots) {
       if (!prefix || k.startsWith(prefix)) {
