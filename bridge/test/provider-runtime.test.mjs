@@ -838,3 +838,76 @@ test("claudeRichItems, extractClaudeMainChainFromJsonl, and ClaudeManager detect
   assert.equal(trPage2.items[0].text, "Prompt 1");
   assert.equal(trPage2.hasMoreOlder, false);
 });
+
+test("safeMarkdown preserves local markdown images, ClaudeImagePool tokens are deterministic, and claudeRichItems collects Read and markdown images", async () => {
+  const dir = await fs.mkdtemp(path.join(os.tmpdir(), "cybr-claude-img-"));
+  try {
+    // 1) Local & relative markdown images preserve '!'; external http(s) pixel URLs are disarmed
+    assert.equal(safeMarkdown("See ![shot](renders/out.png)"), "See ![shot](renders/out.png)");
+    assert.equal(safeMarkdown("![win](C:/repo/shot.png)"), "![win](C:/repo/shot.png)");
+    assert.equal(safeMarkdown("![track](https://evil.example/pixel.png)"), "[track](https://evil.example/pixel.png)");
+
+    // 2) Minimal valid 1x1 PNG file on disk
+    const pngBytes = Buffer.from(
+      "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO7+8WQAAAAASUVORK5CYII=",
+      "base64",
+    );
+    const imgPath = path.join(dir, "sheet.png");
+    await fs.writeFile(imgPath, pngBytes);
+
+    const convId = "provider:native:claude:" + "d".repeat(32);
+    const pool = new ClaudeImagePool();
+    const firstPut = pool.put(convId, { mime: "image/png", bytes: pngBytes });
+    const secondPut = pool.put(convId, { mime: "image/png", bytes: pngBytes });
+    assert.ok(firstPut?.urlPath);
+    assert.equal(firstPut.urlPath, secondPut.urlPath);
+
+    const rich = claudeRichItems([
+      {
+        type: "user",
+        timestamp: "2026-12-09T01:00:00Z",
+        message: {
+          role: "user",
+          content: [
+            { type: "text", text: "Check this screenshot" },
+            { type: "image", source: { type: "base64", media_type: "image/png", data: pngBytes.toString("base64") } },
+          ],
+        },
+      },
+      {
+        type: "assistant",
+        timestamp: "2026-12-09T01:00:02Z",
+        message: {
+          role: "assistant",
+          model: "claude-opus-4-6",
+          content: [
+            { type: "tool_use", id: "tu_img_1", name: "Read", input: { file_path: imgPath } },
+          ],
+        },
+      },
+      {
+        type: "user",
+        timestamp: "2026-12-09T01:00:03Z",
+        message: { role: "user", content: [{ type: "tool_result", tool_use_id: "tu_img_1", content: "Image read." }] },
+      },
+      {
+        type: "assistant",
+        timestamp: "2026-12-09T01:00:05Z",
+        message: {
+          role: "assistant",
+          model: "claude-opus-4-6",
+          stop_reason: "end_turn",
+          content: [{ type: "text", text: "Here it is:\n\n![Sheet](sheet.png)" }],
+        },
+      },
+    ], convId, pool, { cwd: dir });
+
+    assert.equal(rich.items[0].kind, "user");
+    assert.equal(rich.items[0].media.length, 1);
+    assert.equal(rich.items[1].activity.steps[0].media.length, 1);
+    assert.match(rich.items[1].text, /!\[Sheet\]\(sheet\.png\)/);
+    assert.ok(rich.media.some((m) => m.name === "sheet.png"));
+  } finally {
+    await fs.rm(dir, { recursive: true, force: true });
+  }
+});

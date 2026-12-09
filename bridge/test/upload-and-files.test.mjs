@@ -136,6 +136,14 @@ test("streaming binary uploads, base64 compat, files upload-first listing, subdi
   assert.ok(dirListing.files.some((f) => f.name === "index.js"));
   assert.ok(!dirListing.files.some((f) => f.isUpload));
 
+  // 5b. Relative workspace file serving resolves relative paths against cwd cleanly
+  const relGetResp = await fetch(
+    `${base}/api/conversations/${encodeURIComponent(convId)}/file?path=${encodeURIComponent("src/index.js")}&cwd=${encodeURIComponent(wsDir)}&raw=1`,
+    { headers }
+  );
+  assert.equal(relGetResp.status, 200);
+  assert.match(await relGetResp.text(), /console\.log\(/);
+
   // 6. Deleting an uploaded file works, while deleting a workspace source file is forbidden (403)
   const delUpload = await fetch(
     `${base}/api/conversations/${encodeURIComponent(convId)}/file?path=${encodeURIComponent(b64Meta.path)}`,

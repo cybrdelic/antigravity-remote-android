@@ -4248,7 +4248,8 @@ public class MainActivity extends Activity implements SheetsController.Host {
         sb.append(item.stepIndex).append('|').append(item.kind).append('|')
           .append(item.text != null ? item.text.length() + ":" + item.text.hashCode() : "0").append('|')
           .append(item.isLive).append('|').append(item.wasStopped).append('|')
-          .append(item.media.size()).append('|').append(item.artifacts.size()).append('|')
+          .append(item.media.size()).append(':').append(item.media.isEmpty() ? 0 : item.media.get(0).urlPath.hashCode()).append('|')
+          .append(item.artifacts.size()).append('|')
           .append(item.filesChanged.size()).append('|').append(showProceed).append('|')
           .append(focusIfLive).append('|').append(showThinking).append('|').append(showTools);
         if (item.activity != null) {
@@ -4314,6 +4315,11 @@ public class MainActivity extends Activity implements SheetsController.Host {
                 return true;
             });
             box.addView(ub);
+            if (!item.media.isEmpty()) {
+                View userMediaStrip = UiWidgets.buildInlineMediaStrip(this, theme, api, convId,
+                    item.media, 128, 90, stepActionListener, haptics);
+                if (userMediaStrip != null) box.addView(userMediaStrip);
+            }
             applyTurnSelectionHighlight(item.stepIndex, box);
             return box;
         }

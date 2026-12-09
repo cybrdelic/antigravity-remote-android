@@ -1,15 +1,29 @@
-import { randomBytes } from "node:crypto";
+import { createHash } from "node:crypto";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { buildEditDiffSnippet, clip, stringifyCompact } from "./shared-utils.mjs";
 
-export const IMAGE_MAX_BYTES = 2 * 1024 * 1024;
-const PAGE_MAX_BYTES = 5 * 1024 * 1024;
-const PAGE_MAX_IMAGES = 8;
-const POOL_MAX_BYTES = 12 * 1024 * 1024;
-const POOL_MAX_IMAGES = 32;
-const ALLOW_MIME = { "image/png": "png", "image/jpeg": "jpg", "image/webp": "webp" };
+export const IMAGE_MAX_BYTES = 5 * 1024 * 1024;
+const PAGE_MAX_BYTES = 16 * 1024 * 1024;
+const PAGE_MAX_IMAGES = 32;
+const POOL_MAX_BYTES = 24 * 1024 * 1024;
+const POOL_MAX_IMAGES = 64;
+const ALLOW_MIME = { "image/png": "png", "image/jpeg": "jpg", "image/webp": "webp", "image/gif": "gif" };
+const CLAUDE_MEDIA_EXTS = {
+  ".png": "image/png",
+  ".jpg": "image/jpeg",
+  ".jpeg": "image/jpeg",
+  ".webp": "image/webp",
+  ".gif": "image/gif",
+  ".bmp": "image/bmp",
+  ".svg": "image/svg+xml",
+  ".mp4": "video/mp4",
+  ".webm": "video/webm",
+  ".mov": "video/quicktime",
+  ".mp3": "audio/mpeg",
+  ".wav": "audio/wav",
+};
 const WRAPPER_BLOCK_RE = /<(?:system-reminder|local-command(?:-caveat|-stdout)?|command-(?:name|message|args)|user-prompt-submit-hook|available-deferred-tools)\b[^>]*>[\s\S]*?<\/\1>/gi;
 const LOOSE_WRAPPER_TAG_RE = /<(?:system-reminder|local-command(?:-caveat|-stdout)?|command-(?:name|message|args)|user-prompt-submit-hook|available-deferred-tools)\b/i;
 
@@ -27,7 +41,7 @@ export function safeMarkdown(source, n = 16384) {
     .replace(/\b(?:sk-(?:ant-|proj-)?[a-z0-9_-]{16,}|gh[pousr]_[0-9a-z_]{20,}|github_pat_[a-z0-9_]{20,}|AKIA[0-9A-Z]{16}|xox[baprs]-[0-9a-z-]{12,})\b/ig, "[redacted credential]")
     .replace(/(\bBearer\s+)[a-zA-Z0-9._~+\/=\-]{8,}/ig, "$1[redacted credential]")
     .replace(/((?:["']?)(?:api[_-]?key|access[_-]?token|refresh[_-]?token|auth[_-]?token|client[_-]?secret|password)(?:["']?)\s*[:=]\s*)(?:"[^"\r\n]*"|'[^'\r\n]*'|[^\s,;\]}]+)/ig, "$1[redacted credential]")
-    .replace(/!\s*\[/g, "[")
+    .replace(/!\s*(\[[^\]]*\]\(\s*(?:https?:|data:|blob:|javascript:)[^)]*\))/gi, "$1")
     .replace(/<\s*(?:img|image|picture)\b/ig, "&lt;image")
     .replace(/[\x00-\x08\x0B\x0C\x0E-\x1F\x7F]/g, "")
     .trim();
@@ -36,6 +50,9 @@ export function safeMarkdown(source, n = 16384) {
 function dimensions(mime, b) {
   if (mime === "image/png" && b.length >= 33 && b.subarray(0, 8).equals(Buffer.from("89504e470d0a1a0a", "hex")) && b.readUInt32BE(8) === 13 && b.toString("ascii", 12, 16) === "IHDR") {
     return [b.readUInt32BE(16), b.readUInt32BE(20)];
+  }
+  if (mime === "image/gif" && b.length >= 10 && (b.toString("ascii", 0, 6) === "GIF89a" || b.toString("ascii", 0, 6) === "GIF87a")) {
+    return [b.readUInt16LE(6), b.readUInt16LE(8)];
   }
   if (mime === "image/jpeg" && b.length >= 11 && b[0] === 255 && b[1] === 216) {
     let p = 2;
@@ -65,7 +82,7 @@ export function localInlineImage(source) {
   const bytes = Buffer.from(encoded, "base64");
   if (!bytes.length || bytes.length > IMAGE_MAX_BYTES || bytes.toString("base64") !== encoded) return null;
   const wh = dimensions(source.media_type, bytes);
-  if (!wh || wh.some((x) => x < 1 || x > 4096) || wh[0] * wh[1] > 12_000_000) return null;
+  if (!wh || wh.some((x) => x < 1 || x > 8192) || wh[0] * wh[1] > 36_000_000) return null;
   return { mime: source.media_type, bytes, width: wh[0], height: wh[1] };
 }
 
@@ -83,13 +100,26 @@ export class ClaudeImagePool {
   put(conversationId, value) {
     if (!/^provider:native:claude:[0-9a-f]{32}$/.test(conversationId)) return null;
     this.#prune();
-    while (this.#bytes + value.bytes.length > POOL_MAX_BYTES || this.#available.size >= POOL_MAX_IMAGES) {
-      const [token, item] = this.#available.entries().next().value;
-      this.#delete(token, item);
+    // Deterministic content-addressed token so repeated transcript polls never churn URLs or evict in-flight images
+    const token = createHash("sha256")
+      .update(conversationId)
+      .update("|")
+      .update(String(value.mime || ""))
+      .update("|")
+      .update(value.bytes)
+      .digest("base64url")
+      .slice(0, 24);
+    const existing = this.#available.get(token);
+    if (existing) {
+      existing.expiry = this.clock() + this.ttlMs;
+    } else {
+      while (this.#bytes + value.bytes.length > POOL_MAX_BYTES || this.#available.size >= POOL_MAX_IMAGES) {
+        const [oldTok, item] = this.#available.entries().next().value;
+        this.#delete(oldTok, item);
+      }
+      this.#available.set(token, { ...value, conversationId, expiry: this.clock() + this.ttlMs });
+      this.#bytes += value.bytes.length;
     }
-    const token = randomBytes(18).toString("base64url");
-    this.#available.set(token, { ...value, conversationId, expiry: this.clock() + this.ttlMs });
-    this.#bytes += value.bytes.length;
     const name = "Claude Code image." + ALLOW_MIME[value.mime];
     return {
       name,
@@ -168,6 +198,12 @@ export function mapClaudeToolUse(block, ctx = null) {
     base.fileName = fn;
     base.summary = input.offset ? `${fn} (L${input.offset})` : fn;
     base.args = fp;
+    if (fp && ctx?.resolveLocalMediaEntry) {
+      const mediaEntry = ctx.resolveLocalMediaEntry(fp);
+      if (mediaEntry && mediaEntry.mediaKind === "image") {
+        base.media.push(mediaEntry);
+      }
+    }
     return base;
   }
 
@@ -500,9 +536,10 @@ export function detectClaudeExternalActivity(entries, lastModifiedMs = 0, nowMs 
   return { working: false, focus: "", startedMs: 0, openToolCount: 0, ...baseStop };
 }
 
-export function claudeRichItems(entries, conversationId, pool, { includeSidechain = false, isRunning = false } = {}) {
+export function claudeRichItems(entries, conversationId, pool, { includeSidechain = false, isRunning = false, cwd = "" } = {}) {
   let pageBytes = 0, pageImages = 0;
   const media = [];
+  const mediaKeys = new Set();
   const artifacts = [];
   const filesChangedMap = new Map();
   const referencedPaths = new Set();
@@ -516,16 +553,65 @@ export function claudeRichItems(entries, conversationId, pool, { includeSidechai
   let cumulativeCacheTokens = 0;
   let activeModel = "claude";
 
+  const pushTopMedia = (item) => {
+    if (!item) return null;
+    const key = item.path || item.urlPath || item.name;
+    if (key && !mediaKeys.has(key)) {
+      mediaKeys.add(key);
+      media.push(item);
+    }
+    return item;
+  };
+
+  const resolveLocalMediaEntry = (rawPath, caption = "") => {
+    let clean = String(rawPath || "").trim().replace(/^<(.+)>$/, "$1").trim();
+    if (!clean || /^https?:\/\//i.test(clean) || clean.startsWith("data:") || clean.startsWith("/api/")) return null;
+    if (/^file:\/\//i.test(clean)) {
+      try { clean = decodeURIComponent(clean.replace(/^file:\/\/\/?/i, (m) => (m.length === 8 && /^file:\/\/\/[a-zA-Z]:/.test(clean) ? "" : "/"))); } catch {}
+    }
+    clean = clean.split("#")[0].split("?")[0].trim();
+    if (!clean) return null;
+    const candidates = path.isAbsolute(clean) ? [clean] : (cwd ? [path.resolve(cwd, clean)] : []);
+    for (const cand of candidates) {
+      const ext = path.extname(cand).toLowerCase();
+      const mime = CLAUDE_MEDIA_EXTS[ext];
+      if (!mime) continue;
+      try {
+        if (!fs.existsSync(cand) || !fs.statSync(cand).isFile()) continue;
+        const norm = path.normalize(cand);
+        referencedPaths.add(norm);
+        const st = fs.statSync(norm);
+        const mediaKind = mime.startsWith("video/") ? "video" : (mime.startsWith("audio/") ? "audio" : "image");
+        const urlPath = `/api/conversations/${encodeURIComponent(conversationId)}/file?path=${encodeURIComponent(norm)}&raw=1`;
+        const thumbUrlPath = mediaKind === "video"
+          ? `/api/conversations/${encodeURIComponent(conversationId)}/file?path=${encodeURIComponent(norm)}&thumb=1`
+          : urlPath;
+        return pushTopMedia({
+          name: path.basename(norm),
+          path: norm,
+          mimeType: mime,
+          mediaKind,
+          sizeBytes: st.size,
+          caption: caption || path.basename(norm),
+          urlPath,
+          thumbUrlPath,
+        });
+      } catch {}
+    }
+    return null;
+  };
+
   const capture = (block) => {
     if (!pool || pageImages >= PAGE_MAX_IMAGES) return null;
     const parsed = localInlineImage(block?.source);
     if (!parsed || pageBytes + parsed.bytes.length > PAGE_MAX_BYTES) return null;
     const item = pool.put(conversationId, parsed);
     if (!item) return null;
-    pageBytes += parsed.bytes.length;
-    pageImages++;
-    media.push(item);
-    return item;
+    if (!mediaKeys.has(item.urlPath)) {
+      pageBytes += parsed.bytes.length;
+      pageImages++;
+    }
+    return pushTopMedia(item);
   };
 
   let openTurn = null;
@@ -591,6 +677,7 @@ export function claudeRichItems(entries, conversationId, pool, { includeSidechai
     filesChangedMap,
     activeSteps,
     artifacts,
+    resolveLocalMediaEntry,
   };
 
   for (const entry of Array.isArray(entries) ? entries : []) {
@@ -631,7 +718,14 @@ export function claudeRichItems(entries, conversationId, pool, { includeSidechai
           if (think) turn.thoughts.push(think);
         } else if (block.type === "text") {
           const s = safeMarkdown(block.text, 32768);
-          if (s) turn.textParts.push(s);
+          if (s) {
+            turn.textParts.push(s);
+            const mdMediaRx = /!?\[([^\]]*)\]\(([^)]+)\)/g;
+            let mm;
+            while ((mm = mdMediaRx.exec(s)) !== null) {
+              resolveLocalMediaEntry(mm[2], mm[1]);
+            }
+          }
         } else if (block.type === "image") {
           const img = capture(block);
           if (img) turn.media.push(img);

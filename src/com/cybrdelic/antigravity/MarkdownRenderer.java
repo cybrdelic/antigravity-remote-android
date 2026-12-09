@@ -57,6 +57,7 @@ final class MarkdownRenderer {
     }
 
     private static final Pattern RX_LINK_OR_IMG = Pattern.compile("(!?)\\[([^\\]]*)\\]\\(([^)]+)\\)");
+    private static final Pattern RX_INLINE_IMG = Pattern.compile("!\\[([^\\]]*)\\]\\(([^)]+)\\)");
     private static final Pattern RX_BARE_URL = Pattern.compile("https?://[^\\s<>)\"]+[^\\s<>)\".,!?:;']");
     private static final Pattern RX_NUMBERED = Pattern.compile("^(\\d+)\\.\\s+(.*)$");
     private static final Pattern RX_CHECKBOX = Pattern.compile("^[-*]\\s+\\[([ xX])\\]\\s+(.*)$");
@@ -129,7 +130,47 @@ final class MarkdownRenderer {
                 continue;
             }
 
-            // Standalone image / video / audio line: ![alt](src) or standalone [label](video/audio)
+            // Standalone or inline markdown images ![alt](src) / standalone [label](video/audio)
+            Matcher inlineImgM = RX_INLINE_IMG.matcher(line);
+            if (inlineImgM.find()) {
+                int segStart = 0;
+                boolean emittedAnyImg = false;
+                do {
+                    int backticksBefore = 0;
+                    for (int k = 0; k < inlineImgM.start(); k++) {
+                        if (line.charAt(k) == '`') backticksBefore++;
+                    }
+                    if ((backticksBefore & 1) == 1) continue;
+                    String beforeSeg = line.substring(segStart, inlineImgM.start()).trim();
+                    if ("-".equals(beforeSeg) || "*".equals(beforeSeg)) beforeSeg = "";
+                    if (!beforeSeg.isEmpty()) {
+                        if (proseBuf.length() > 0) proseBuf.append('\n');
+                        proseBuf.append(beforeSeg);
+                    }
+                    flushProse(ctx, target, convId, api, proseBuf.toString(), theme, density, callbacks);
+                    proseBuf.setLength(0);
+                    String altText = inlineImgM.group(1);
+                    String mediaSrc = inlineImgM.group(2);
+                    if (looksLikeVideo(mediaSrc)) {
+                        addVideoCard(ctx, target, convId, api, altText, mediaSrc, theme, density, haptics, callbacks, false);
+                    } else if (looksLikeAudio(mediaSrc)) {
+                        addAudioCard(ctx, target, convId, altText, mediaSrc, theme, density, haptics, callbacks);
+                    } else {
+                        addImageCard(ctx, target, convId, api, altText, mediaSrc, theme, density, haptics, callbacks, false);
+                    }
+                    segStart = inlineImgM.end();
+                    emittedAnyImg = true;
+                } while (inlineImgM.find());
+                if (emittedAnyImg) {
+                    String afterSeg = line.substring(segStart).trim();
+                    if (!afterSeg.isEmpty()) {
+                        if (proseBuf.length() > 0) proseBuf.append('\n');
+                        proseBuf.append(afterSeg);
+                    }
+                    continue;
+                }
+            }
+
             Matcher imgM = RX_LINK_OR_IMG.matcher(t);
             if (imgM.matches()) {
                 boolean isBang = "!".equals(imgM.group(1));
@@ -1051,7 +1092,11 @@ final class MarkdownRenderer {
 
     static String resolveImageUrl(String convId, String rawSrc) {
         if (rawSrc == null) return "";
-        String clean = stripFileScheme(rawSrc.trim());
+        String trimmed = rawSrc.trim();
+        if (trimmed.startsWith("<") && trimmed.endsWith(">") && trimmed.length() > 2) {
+            trimmed = trimmed.substring(1, trimmed.length() - 1).trim();
+        }
+        String clean = stripFileScheme(trimmed);
         int hashIdx = clean.indexOf('#');
         if (hashIdx > 0 && !clean.startsWith("http://") && !clean.startsWith("https://")) {
             clean = clean.substring(0, hashIdx);

@@ -53,7 +53,7 @@ import {
 } from "./workspace-files.mjs";
 
 const execFileAsync = promisify(execFile);
-const readChatFeed = createChatFeedCache({ freshMs: 10_000, staleWaitMs: 40 });
+const readChatFeed = createChatFeedCache({ freshMs: 25_000, budgetMs: 3500, staleWaitMs: 450 });
 const acpManager = new AcpManager({ onEvent: (ev) => handleBridgeEvent(ev) });
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const HOME_DIR = os.homedir();

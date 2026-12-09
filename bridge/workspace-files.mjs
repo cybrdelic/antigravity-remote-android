@@ -518,8 +518,23 @@ export function createWorkspaceFileTools({
     if (!reqPath) return sendJson(res, 400, { error: "path query parameter is required" });
 
     let candidate = fileUriToLocalPath(reqPath);
-    if (!path.isAbsolute(candidate)) candidate = path.join(brainRoot, safeConvDirName(id), candidate);
     const wsInfo = await getConvWorkspaceInfo(id, explicitCwd);
+    if (!path.isAbsolute(candidate)) {
+      const searchDirs = [
+        path.join(brainRoot, safeConvDirName(id)),
+        ...(wsInfo.roots || []),
+        scratchRoot,
+      ].filter(Boolean);
+      let matched = "";
+      for (const dir of searchDirs) {
+        const cand = path.resolve(dir, candidate);
+        if (fs.existsSync(cand) && fs.statSync(cand).isFile()) {
+          matched = cand;
+          break;
+        }
+      }
+      candidate = matched || path.join(brainRoot, safeConvDirName(id), candidate);
+    }
     if (!isPathAllowedForConv(id, candidate, wsInfo.referencedPaths, wsInfo.roots)) {
       return sendJson(res, 403, { error: "Access denied for path outside conversation scope" });
     }

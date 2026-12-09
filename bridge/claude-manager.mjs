@@ -611,7 +611,10 @@ export class ClaudeManager {
     }
     const transcriptRunning = Boolean(live?.running || (ext?.working && !live?.stoppedMidTurn));
 
-    const fullRich = claudeRichItems(msgs, convId, this.#imagePool, { isRunning: transcriptRunning });
+    const fullRich = claudeRichItems(msgs, convId, this.#imagePool, {
+      isRunning: transcriptRunning,
+      cwd: sessInfo.cwd || live?.cwd || "",
+    });
     const allRichItems = Array.isArray(fullRich.items) ? fullRich.items : [];
     const pageLimit = Math.max(4, Math.min(Number(limit) || 80, 200));
     const endIdx = cursor && /^\d+$/.test(cursor) ? Math.min(allRichItems.length, Number(cursor)) : allRichItems.length;
