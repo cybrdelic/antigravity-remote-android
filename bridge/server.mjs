@@ -116,6 +116,7 @@ function loadOrCreateConfig() {
 }
 
 let lsReachable = false;
+const lsReloadHooks = [];
 
 function resetLsCachesOnReload() {
   lsReachable = false;
@@ -126,6 +127,9 @@ function resetLsCachesOnReload() {
   usageMemo.dirty = true;
   if (typeof readChatFeed?.invalidate === "function") {
     readChatFeed.invalidate();
+  }
+  for (const hook of lsReloadHooks) {
+    try { hook(); } catch {}
   }
 }
 
@@ -554,6 +558,11 @@ const providerModels = createProviderModelService({
   },
 });
 
+lsReloadHooks.push(() => {
+  providerUsage?.invalidate?.();
+  providerModels?.invalidate?.();
+});
+
 async function postLsRpc(servicePath, body = {}, { signal = null, timeoutMs = 12000 } = {}) {
   const curLs = getLiveLsEnv();
   if (!curLs.lsAddress || !curLs.csrfToken) {
@@ -756,16 +765,17 @@ let usageWorkerSeq = 1;
 const usageWorkerWaiters = new Map();
 let usageRefreshPromise = null;
 let cachedClaudeMeta = { ts: 0, plan: "", tier: "" };
-async function getClaudePlanCached() {
+let lastAntigravityPlan = "";
+async function getClaudePlanCached({ force = false } = {}) {
   const now = Date.now();
-  if (now - cachedClaudeMeta.ts < 60_000) return cachedClaudeMeta;
+  if (!force && now - cachedClaudeMeta.ts < 60_000) return cachedClaudeMeta;
   const meta = await readClaudeAccountMeta().catch(() => ({ plan: "", tier: "" }));
   cachedClaudeMeta = { ts: now, ...meta };
   return cachedClaudeMeta;
 }
 
-async function buildEnrichedProviderUsage() {
-  const [snap, claudeMeta] = await Promise.all([providerUsage(), getClaudePlanCached()]);
+async function buildEnrichedProviderUsage({ force = false } = {}) {
+  const [snap, claudeMeta] = await Promise.all([providerUsage({ force }), getClaudePlanCached({ force })]);
   const providers = [];
   for (const row of Array.isArray(snap?.providers) ? snap.providers : []) {
     let p = row;
@@ -800,9 +810,14 @@ async function buildEnrichedProviderUsage() {
     } else if (row.id === "codex") {
       p = { ...p, plan: "ChatGPT / Codex", note: p.windows?.length ? "Live Codex app-server rate limits." : "" };
     } else if (row.id === "gemini") {
+      const observedPlan = typeof p.plan === "string" ? p.plan.trim() : "";
+      if (observedPlan && observedPlan !== lastAntigravityPlan) {
+        lastAntigravityPlan = observedPlan;
+        usageMemo.dirty = true;
+      }
       p = {
         ...p,
-        plan: p.plan || "Antigravity Pro",
+        plan: observedPlan || lastAntigravityPlan || "Antigravity",
         note: p.note || (p.windows?.length ? "Live Antigravity model pools." : "Antigravity LS offline; 5h & 7d token load is tracked below."),
       };
     }
@@ -844,13 +859,16 @@ async function refreshUsageMemoAsync() {
   usageRefreshPromise = (async () => {
     const convs = getNonBlockingDesktopConversations();
     const claudeMeta = await getClaudePlanCached();
+    if (!lastAntigravityPlan) {
+      await buildEnrichedProviderUsage().catch(() => null);
+    }
     const now = Date.now();
     const cliEvents = acpManager.getCliUsageEvents();
     const codexRunning = Array.from(codexManager.liveByRawId.values()).filter((s) => s.running).length;
     const claudeRunning = Array.from(claudeManager.liveByRawId.values()).filter((s) => s.running).length;
     const geminiRunning = convs.filter((c) => c.state?.runState === "RUN_STATE_RUNNING").length
       + acpManager.getStatusSummary().acpActiveCount;
-    const sig = `${cliEvents.length}:${geminiRunning}:${codexRunning}:${claudeRunning}:${claudeMeta.plan}`;
+    const sig = `${cliEvents.length}:${geminiRunning}:${codexRunning}:${claudeRunning}:${claudeMeta.plan}:${lastAntigravityPlan}`;
     if (usageMemo.data && usageMemo.sig === sig && !usageMemo.dirty && now - usageMemo.ts < 30_000) {
       return usageMemo.data;
     }
@@ -869,6 +887,7 @@ async function refreshUsageMemoAsync() {
         geminiRunning,
         codexRunning,
         claudeRunning,
+        geminiPlan: lastAntigravityPlan,
         claudePlan: claudeMeta.plan,
         now,
       });
@@ -1440,7 +1459,11 @@ async function handleUsageAndModelRoute(req, res, url, pathname) {
     if (claudeManager.isConfigured()) {
       await claudeManager.probeRateLimits({ force: true }).catch((e) => warnOnError("claude:probeRateLimits", e));
     }
-    sendJson(res, 200, await buildEnrichedProviderUsage());
+    if (typeof providerModels.invalidate === "function") providerModels.invalidate();
+    const enriched = await buildEnrichedProviderUsage({ force: true });
+    usageMemo.dirty = true;
+    await refreshUsageMemoAsync().catch(() => null);
+    sendJson(res, 200, enriched);
     return true;
   }
   if (req.method === "POST" && pathname === "/api/usage/antigravity/claim-reset") {

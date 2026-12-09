@@ -552,6 +552,29 @@ final class SheetsController {
         final Models.UsageSummary[] usageState = new Models.UsageSummary[]{initialUsage};
 
         final Runnable[] renderLimitsBox = new Runnable[1];
+        final Runnable refreshUsageNow = () -> host.loadUsageSummary((usage, error) -> {
+            if (!isModalAlive()) return;
+            if (usage != null) {
+                usageState[0] = usage;
+                if (limitsState.get() != null || limitsErrState[0] != null) {
+                    renderLimitsBox[0].run();
+                }
+            }
+            float dens = ctx.getResources().getDisplayMetrics().density;
+            FlipAnimator.Snapshot snap = FlipAnimator.capture(globalHolder);
+            globalHolder.removeAllViews();
+            if (usage != null) {
+                populateUsageSummary(globalHolder, usage, currentChat);
+            } else if (error != null && initialUsage == null) {
+                globalHolder.addView(UiWidgets.text(ctx,
+                    "Failed to load usage telemetry: " + error,
+                    12.5f, th.RED, false));
+            } else if (initialUsage != null) {
+                populateUsageSummary(globalHolder, initialUsage, currentChat);
+            }
+            FlipAnimator.play(globalHolder, snap, FlipAnimator.listConfig(10f, dens));
+        });
+
         renderLimitsBox[0] = () -> {
             if (!isModalAlive()) return;
             float dens = ctx.getResources().getDisplayMetrics().density;
@@ -568,7 +591,7 @@ final class SheetsController {
                     float d = ctx.getResources().getDisplayMetrics().density;
                     FlipAnimator.Snapshot s2 = FlipAnimator.capture(limitsHolder);
                     limitsHolder.removeAllViews();
-                    TextView pTv = UiWidgets.text(ctx, "Probing live Claude & Codex limits\u2026",
+                    TextView pTv = UiWidgets.text(ctx, "Probing live Antigravity, Codex & Claude limits\u2026",
                         12f, th.BLUE_TEXT, false);
                     pTv.setPadding(0, Theme.dp(ctx, 10), 0, Theme.dp(ctx, 6));
                     limitsHolder.addView(pTv);
@@ -578,6 +601,7 @@ final class SheetsController {
                         limitsState.set(accs2);
                         limitsErrState[0] = err2;
                         renderLimitsBox[0].run();
+                        refreshUsageNow.run();
                     });
                 });
             }
@@ -599,25 +623,8 @@ final class SheetsController {
                 12.5f, th.FAINT, false);
             loading.setPadding(0, Theme.dp(ctx, 14), 0, Theme.dp(ctx, 8));
             globalHolder.addView(loading);
-            host.loadUsageSummary((usage, error) -> {
-                if (!isModalAlive()) return;
-                usageState[0] = usage;
-                if (limitsState.get() != null || limitsErrState[0] != null) {
-                    renderLimitsBox[0].run();
-                }
-                float dens = ctx.getResources().getDisplayMetrics().density;
-                FlipAnimator.Snapshot snap = FlipAnimator.capture(globalHolder);
-                globalHolder.removeAllViews();
-                if (error != null || usage == null) {
-                    globalHolder.addView(UiWidgets.text(ctx,
-                        "Failed to load usage telemetry: " + (error != null ? error : "unknown"),
-                        12.5f, th.RED, false));
-                } else {
-                    populateUsageSummary(globalHolder, usage, currentChat);
-                }
-                FlipAnimator.play(globalHolder, snap, FlipAnimator.listConfig(10f, dens));
-            });
         }
+        refreshUsageNow.run();
     }
 
     private static String formatResetCountdown(Instant now, Instant reset) {
@@ -683,9 +690,12 @@ final class SheetsController {
             hdr.addView(UiWidgets.buildProviderChip(ctx, th, acc.id, false));
             if (!acc.plan.isEmpty()) {
                 TextView planTv = UiWidgets.text(ctx, " \u00b7 " + acc.plan, 11f, th.MUTED, true);
-                hdr.addView(planTv);
+                planTv.setSingleLine(true);
+                planTv.setEllipsize(TextUtils.TruncateAt.END);
+                hdr.addView(planTv, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+            } else {
+                hdr.addView(new View(ctx), new LinearLayout.LayoutParams(0, 1, 1f));
             }
-            hdr.addView(new View(ctx), new LinearLayout.LayoutParams(0, 1, 1f));
 
             boolean isGeminiLocal = "gemini".equals(acc.id) && acc.windows.isEmpty();
             boolean isOk = "ok".equals(acc.status) || "partial".equals(acc.status);

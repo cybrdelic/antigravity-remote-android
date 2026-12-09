@@ -374,6 +374,7 @@ export function aggregateAllProvidersUsage({
   geminiRunning = 0,
   codexRunning = 0,
   claudeRunning = 0,
+  geminiPlan = "",
   claudePlan = "",
   usageCache = new Map(),
   now = Date.now(),
@@ -398,7 +399,7 @@ export function aggregateAllProvidersUsage({
     gemini: makeState(
       "gemini",
       "Gemini / Antigravity",
-      "Antigravity",
+      geminiPlan || "Antigravity",
       "Measured from local Antigravity transcripts & agy CLI runs (account % is shown inside Antigravity Desktop /usage)."
     ),
     codex: makeState(

@@ -611,6 +611,20 @@ test("antigravityUsage normalizes GetUserStatus + RetrieveUserQuotaSummary (5h a
   assert.ok(Date.parse(res.windows[1].resetAt) > Date.parse("2026-12-10T00:00:00Z"));
   assert.equal(res.windows[2].label, "Antigravity Claude · 5h");
   assert.equal(res.windows[3].label, "Antigravity Claude · Weekly");
+
+  // userTier.name (e.g. Google AI Ultra) overrides planInfo.planName ("Pro")
+  const ultra = antigravityUsage({
+    userStatus: {
+      userTier: { id: "g1-ultra-lite-tier", name: "Google AI Ultra" },
+      planStatus: { planInfo: { planName: "Pro" }, availablePromptCredits: 500, availableFlowCredits: 100 },
+      cascadeModelConfigData: {
+        clientModelConfigs: [
+          { label: "Gemini 4 Neon (High)", quotaInfo: { remainingFraction: 0.9, resetTime: "2026-12-09T19:00:00Z" } },
+        ],
+      },
+    },
+  }, Date.parse("2026-12-09T15:00:00Z"));
+  assert.equal(ultra.plan, "Google AI Ultra");
 });
 
 test("detectClaudeExternalActivity preserves long-running open tool renders beyond 25s up to 15m", () => {

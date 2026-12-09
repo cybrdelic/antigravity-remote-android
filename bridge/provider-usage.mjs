@@ -188,14 +188,21 @@ function parseRelativeResetMs(desc, now) {
   return totalMin > 0 ? now + totalMin * 60_000 : NaN;
 }
 
+function formatAntigravityPlanName(tierName, planInfoName) {
+  const tier = typeof tierName === 'string' ? tierName.trim() : '';
+  const infoPlan = typeof planInfoName === 'string' ? planInfoName.trim() : '';
+  const raw = tier || infoPlan;
+  if (!raw) return '';
+  if (/(?:antigravity|google)/i.test(raw)) return raw;
+  return `Antigravity ${raw}`;
+}
+
 export function antigravityUsage(payload, now=Date.now(), quotaSummary=null) {
   const userStatus = payload?.userStatus || payload;
   const configs = Array.isArray(userStatus?.cascadeModelConfigData?.clientModelConfigs)
     ? userStatus.cascadeModelConfigData.clientModelConfigs
     : [];
-  const planName = typeof userStatus?.planStatus?.planInfo?.planName === 'string'
-    ? userStatus.planStatus.planInfo.planName.trim()
-    : '';
+  const planName = formatAntigravityPlanName(userStatus?.userTier?.name, userStatus?.planStatus?.planInfo?.planName);
   const promptCredits = userStatus?.planStatus?.availablePromptCredits;
   const flowCredits = userStatus?.planStatus?.availableFlowCredits;
 
@@ -265,7 +272,7 @@ export function antigravityUsage(payload, now=Date.now(), quotaSummary=null) {
   const windows = order.map(k => byId.get(k)).filter(Boolean);
   if (!windows.length) return empty('gemini', 'unavailable');
   const res = snap('gemini', windows, now, false, 'antigravity-ls');
-  if (planName) res.plan = planName.toLowerCase().startsWith('antigravity') ? planName : `Antigravity ${planName}`;
+  if (planName) res.plan = planName;
   const creditParts = [];
   if (typeof promptCredits === 'number' && Number.isFinite(promptCredits)) creditParts.push(`${promptCredits} prompt`);
   if (typeof flowCredits === 'number' && Number.isFinite(flowCredits)) creditParts.push(`${flowCredits} flow credits`);
@@ -361,6 +368,7 @@ export async function antigravityRead({ lsAddress = '', csrfToken = '', resolveE
     'Content-Type': 'application/json',
     'Connect-Protocol-Version': '1',
     'x-antigravity-csrf-token': token,
+    'x-codeium-csrf-token': token,
   };
   try {
     const [statusRes, summaryRes] = await Promise.allSettled([
@@ -466,8 +474,11 @@ export function createUsageService({now=Date.now,dir=usageDir,loaders,intervalMs
     gemini:()=>readCapture('gemini',geminiUsage,dir),
   };
   let inflight, snapshots, next=-Infinity;
-  return async function usage() {
-    if (!inflight && now()>=next) {
+  async function usage({force=false}={}) {
+    if (force && inflight) {
+      await inflight.catch(() => {});
+    }
+    if (!inflight && (force || now()>=next)) {
       inflight=Promise.all(keys.map(async(id,i)=>{
         let value;
         try{value=await providers[id]();}catch(e){value=empty(id,e?.code==='ENOENT'?(id==='gemini'?'unsupported':'unavailable'):'offline');}
@@ -485,5 +496,7 @@ export function createUsageService({now=Date.now,dir=usageDir,loaders,intervalMs
       if (!windows.length) return empty(p.id,'unavailable');
       return {...p,status:p.status==='stale' || age>120_000?'stale':windows.length<p.windows.length?'partial':p.status,windows};
     })};
-  };
+  }
+  usage.invalidate = () => { next = -Infinity; };
+  return usage;
 }
