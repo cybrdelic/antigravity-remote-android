@@ -29,7 +29,14 @@ if (Test-Path $cfgPath) {
     $cfg = Get-Content $cfgPath -Raw | ConvertFrom-Json
     $port = if ($cfg.port) { $cfg.port } else { 4420 }
     if ($cfg.lanHost) { $lanUrl = "http://$($cfg.lanHost):$port" }
-    if ($cfg.tailscaleHost) { $tsUrl = "http://$($cfg.tailscaleHost):$port" }
+    if ($cfg.tailscaleUrl) {
+        $tsUrl = ([string]$cfg.tailscaleUrl).TrimEnd('/')
+    } elseif ($cfg.tailscaleHost) {
+        $rawTs = ([string]$cfg.tailscaleHost).TrimEnd('/')
+        if ($rawTs -match '^https?://') { $tsUrl = $rawTs }
+        elseif ($rawTs -match '\.ts\.net$') { $tsUrl = "https://$rawTs" }
+        else { $tsUrl = "http://${rawTs}:${port}" }
+    }
     if ($cfg.token) { $token = [string]$cfg.token }
 }
 $defaultsXml = @"

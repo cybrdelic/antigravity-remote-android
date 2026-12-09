@@ -114,12 +114,34 @@ final class ApiClient {
         String defTs = ctx.getString(R.string.default_tailscale_url);
         String defTok = ctx.getString(R.string.default_bridge_token);
 
-        this.lanUrl = cleanBase(prefs.getString(PREF_LAN_URL, defLan));
-        this.tailscaleUrl = cleanBase(prefs.getString(PREF_TS_URL, defTs));
+        String cleanDefLan = cleanBase(defLan);
+        String cleanDefTs = cleanBase(defTs);
+        String syncedDefLan = prefs.getString("syncedDefaultLanUrl", "");
+        String syncedDefTs = prefs.getString("syncedDefaultTailscaleUrl", "");
+        String savedLan = cleanBase(prefs.getString(PREF_LAN_URL, ""));
+        String savedTs = cleanBase(prefs.getString(PREF_TS_URL, ""));
+
+        boolean migrateLan = savedLan.isEmpty()
+            || (!cleanDefLan.isEmpty() && !cleanDefLan.equals(syncedDefLan) && savedLan.equals(syncedDefLan));
+        boolean migrateTs = savedTs.isEmpty()
+            || (!cleanDefTs.isEmpty() && !cleanDefTs.equals(syncedDefTs)
+                && (savedTs.equals(syncedDefTs)
+                    || "http://100.64.0.1:4420".equals(savedTs)
+                    || "http://100.68.211.58:4420".equals(savedTs)));
+
+        this.lanUrl = migrateLan ? cleanDefLan : savedLan;
+        this.tailscaleUrl = migrateTs ? cleanDefTs : savedTs;
         String savedTok = prefs.getString(PREF_TOKEN, "");
         this.token = (savedTok == null || savedTok.isEmpty()) ? defTok : savedTok;
-        if (savedTok == null || savedTok.isEmpty()) {
-            prefs.edit().putString(PREF_TOKEN, this.token).apply();
+        if (migrateLan || migrateTs || savedTok == null || savedTok.isEmpty()
+                || !cleanDefLan.equals(syncedDefLan) || !cleanDefTs.equals(syncedDefTs)) {
+            prefs.edit()
+                .putString(PREF_LAN_URL, this.lanUrl)
+                .putString(PREF_TS_URL, this.tailscaleUrl)
+                .putString("syncedDefaultLanUrl", cleanDefLan)
+                .putString("syncedDefaultTailscaleUrl", cleanDefTs)
+                .putString(PREF_TOKEN, this.token)
+                .apply();
         }
         this.policy = policyFor(this.lanUrl, this.tailscaleUrl, false);
 

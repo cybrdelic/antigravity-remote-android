@@ -748,7 +748,7 @@ final class SettingsThemeSheets {
         bGroup.addView(lanEt);
 
         bGroup.addView(ctrl.fieldTitle("Tailscale URL"));
-        final EditText tsEt = ctrl.settingsInput(host.api().getTailscaleUrl(), "http://100.64.0.1:4420");
+        final EditText tsEt = ctrl.settingsInput(host.api().getTailscaleUrl(), "https://host.tailnet.ts.net or http://100.64.0.1:4420");
         bGroup.addView(tsEt);
 
         bGroup.addView(ctrl.fieldTitle("Bearer Token"));

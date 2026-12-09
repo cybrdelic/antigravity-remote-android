@@ -39,7 +39,7 @@ final class BridgeEndpointPolicy {
 
     BridgeEndpointPolicy(String lan, String tailscale) {
         this.lan = new Route(lan, "LAN", 1600);
-        this.tailscale = new Route(lan.equals(tailscale) ? "" : tailscale, "Tailscale", 3500);
+        this.tailscale = new Route(lan.equals(tailscale) ? "" : tailscale, "Tailscale", 5000);
     }
 
     synchronized void updateNetwork(Object current) {

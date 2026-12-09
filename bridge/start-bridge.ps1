@@ -25,12 +25,14 @@ $cfgPath = Join-Path $PSScriptRoot "bridge-config.json"
 $port = 4420
 $lanHost = ""
 $tsHost = ""
+$tsUrlCfg = ""
 if (Test-Path $cfgPath) {
     try {
         $cfg = Get-Content $cfgPath -Raw | ConvertFrom-Json
         if ($cfg.port) { $port = [int]$cfg.port }
         if ($cfg.lanHost) { $lanHost = [string]$cfg.lanHost }
         if ($cfg.tailscaleHost) { $tsHost = [string]$cfg.tailscaleHost }
+        if ($cfg.tailscaleUrl) { $tsUrlCfg = [string]$cfg.tailscaleUrl }
     } catch {}
 }
 
@@ -98,7 +100,8 @@ function Show-BridgeStatus {
         $h = Invoke-RestMethod -Uri $healthUrl -TimeoutSec 3
         Write-Host "CybrRemote Bridge RUNNING on port $port"
         if ($lanHost) { Write-Host "  LAN:       http://${lanHost}:${port}" }
-        if ($tsHost)  { Write-Host "  Tailscale: http://${tsHost}:${port}" }
+        if ($tsUrlCfg) { Write-Host "  Tailscale: $tsUrlCfg" }
+        elseif ($tsHost) { Write-Host "  Tailscale: http://${tsHost}:${port}" }
         Write-Host ("  Providers: LS={0} (reachable={1}) | Codex={2} ({3} active) | Claude={4} ({5} active, {6}) | agyACP={7}" -f `
             $h.lsConnected, $h.lsReachable, $h.codexEnabled, $h.codexRunningCount, $h.claudeEnabled, $h.claudeRunningCount, $h.claudeAuthMode, $h.agyReady)
         return $true
