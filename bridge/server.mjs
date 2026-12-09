@@ -1542,8 +1542,13 @@ async function handleWorkspaceAndArtifactRoute(req, res, url, pathname) {
     const id = decodeURIComponent(taskLogMatch[1]);
     const taskId = decodeURIComponent(taskLogMatch[2]);
     const offsetParam = url.searchParams.get("offset");
+    const offset = offsetParam !== null ? Number(offsetParam) : -1;
+    if (providerRegistry.forConversation(id).kind === "claude" && claudeManager.isConfigured()) {
+      sendJson(res, 200, await claudeManager.getTaskLog(id, taskId, { offset, maxBytes: 65536 }));
+      return true;
+    }
     sendJson(res, 200, parseTaskLogTail(path.join(BRAIN_ROOT, safeConvDirName(id)), taskId, {
-      offset: offsetParam !== null ? Number(offsetParam) : -1, maxBytes: 65536,
+      offset, maxBytes: 65536,
     }));
     return true;
   }

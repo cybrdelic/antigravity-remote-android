@@ -911,3 +911,182 @@ test("safeMarkdown preserves local markdown images, ClaudeImagePool tokens are d
     await fs.rm(dir, { recursive: true, force: true });
   }
 });
+
+test("claudeRichItems and ClaudeManager hide task-notifications, bridge compact_boundary, map PowerShell/Monitor/TaskStop, and expose backgroundTasks + getTaskLog", async () => {
+  const dir = await fs.mkdtemp(path.join(os.tmpdir(), "cybr-claude-bg-"));
+  try {
+    const outFile = path.join(dir, "bgtask1.output");
+    await fs.writeFile(outFile, "line 1\nrender ok\n", "utf8");
+    const rawSid = "cd".repeat(16);
+    const convId = claudeConvId(rawSid);
+
+    // Build JSONL with pre-compaction turns + compact_boundary (logicalParentUuid) + isCompactSummary
+    const entries = [
+      {
+        type: "user",
+        uuid: "u_init",
+        parentUuid: null,
+        timestamp: "2026-12-09T01:00:00Z",
+        message: { role: "user", content: "<system-reminder>\nInternal wrapper\n</system-reminder>\nRender all guns" },
+      },
+      {
+        type: "assistant",
+        uuid: "a_bg",
+        parentUuid: "u_init",
+        timestamp: "2026-12-09T01:00:05Z",
+        message: {
+          role: "assistant",
+          model: "claude-opus-5-5",
+          stop_reason: "tool_use",
+          content: [
+            { type: "tool_use", id: "tu_ps", name: "PowerShell", input: { command: "render.py", description: "Render dark studio", run_in_background: true } },
+            { type: "tool_use", id: "tu_mon", name: "Monitor", input: { command: "tail render.log", description: "Render watch" } },
+          ],
+        },
+      },
+      {
+        type: "user",
+        uuid: "u_res",
+        parentUuid: "a_bg",
+        timestamp: "2026-12-09T01:00:06Z",
+        toolUseResult: { backgroundTaskId: "bgtask1", backgroundOutputPath: outFile },
+        message: {
+          role: "user",
+          content: [
+            { type: "tool_result", tool_use_id: "tu_ps", content: `Command running in background with ID: bgtask1. Output is being written to: ${outFile}. You will be notified.` },
+            { type: "tool_result", tool_use_id: "tu_mon", content: "Monitor started (task mon1)" },
+          ],
+        },
+      },
+      {
+        type: "user",
+        uuid: "u_mon_evt",
+        parentUuid: "u_res",
+        timestamp: "2026-12-09T01:00:20Z",
+        origin: { kind: "task-notification", producer: "session-task" },
+        message: {
+          role: "user",
+          content: "<task-notification>\n<task-id>mon1</task-id>\n<summary>Monitor event: \"Render watch\"</summary>\n<event>Rendered frame 1</event>\n</task-notification>",
+        },
+      },
+      {
+        type: "assistant",
+        uuid: "a_synth1",
+        parentUuid: "u_mon_evt",
+        timestamp: "2026-12-09T01:01:00Z",
+        isApiErrorMessage: true,
+        message: { role: "assistant", model: "<synthetic>", stop_reason: "stop_sequence", content: [{ type: "text", text: "You've hit your 5-hour limit" }] },
+      },
+      {
+        type: "user",
+        uuid: "u_notif",
+        parentUuid: "a_synth1",
+        timestamp: "2026-12-09T02:00:00Z",
+        origin: { kind: "task-notification", producer: "session-task" },
+        message: {
+          role: "user",
+          content: `<task-notification>\n<task-id>bgtask1</task-id>\n<tool-use-id>tu_ps</tool-use-id>\n<output-file>${outFile}</output-file>\n<status>completed</status>\n<summary>Background command "Render dark studio" completed (exit code 0)</summary>\n</task-notification>`,
+        },
+      },
+      {
+        type: "assistant",
+        uuid: "a_synth2",
+        parentUuid: "u_notif",
+        timestamp: "2026-12-09T02:00:01Z",
+        isApiErrorMessage: true,
+        message: { role: "assistant", model: "<synthetic>", stop_reason: "stop_sequence", content: [{ type: "text", text: "You've hit your 5-hour limit" }] },
+      },
+      {
+        type: "system",
+        subtype: "compact_boundary",
+        uuid: "sys_cmp",
+        parentUuid: null,
+        logicalParentUuid: "a_synth2",
+        timestamp: "2026-12-09T03:00:00Z",
+        content: "Conversation compacted",
+      },
+      {
+        type: "user",
+        uuid: "u_cmp",
+        parentUuid: "sys_cmp",
+        isCompactSummary: true,
+        isVisibleInTranscriptOnly: true,
+        timestamp: "2026-12-09T03:00:01Z",
+        message: { role: "user", content: "This session is being continued from a previous conversation that ran out of context." },
+      },
+      {
+        type: "user",
+        uuid: "u_cont",
+        parentUuid: "u_cmp",
+        timestamp: "2026-12-09T03:00:05Z",
+        message: { role: "user", content: "continue" },
+      },
+      {
+        type: "assistant",
+        uuid: "a_cont",
+        parentUuid: "u_cont",
+        timestamp: "2026-12-09T03:00:12Z",
+        message: { role: "assistant", model: "claude-opus-5-5", stop_reason: "end_turn", content: [{ type: "text", text: "All renders done." }] },
+      },
+    ];
+
+    const jsonl = entries.map((e) => JSON.stringify(e)).join("\n");
+    const chain = extractClaudeMainChainFromJsonl(jsonl);
+    assert.ok(chain.some((e) => e.uuid === "u_init"), "compact_boundary must bridge logicalParentUuid");
+    assert.ok(chain.some((e) => e.uuid === "a_cont"));
+
+    const rich = claudeRichItems(chain, convId, null, { isRunning: false });
+    const users = rich.items.filter((it) => it.kind === "user");
+    assert.deepEqual(users.map((u) => u.text), ["Render all guns", "continue"]);
+    assert.equal(rich.items[1].text, "You've hit your 5-hour limit", "duplicate consecutive synthetic text collapsed");
+    assert.ok(rich.items[1].activity.durationSec < 600, "long rate-limit sleep should not inflate active duration");
+
+    const bgStep = rich.items[1].activity.steps.find((s) => s.name === "tu_ps");
+    assert.equal(bgStep.kind, "command");
+    assert.equal(bgStep.label, "Background command");
+    assert.equal(bgStep.status, "DONE");
+    assert.match(bgStep.output, /completed \(exit code 0\)/);
+
+    const monStep = rich.items[1].activity.steps.find((s) => s.name === "tu_mon");
+    assert.equal(monStep.kind, "command");
+    assert.equal(monStep.label, "Monitor");
+    assert.match(monStep.output, /Rendered frame 1/);
+
+    const cmpStep = rich.items[1].activity.steps.find((s) => s.label === "Compacted context");
+    assert.ok(cmpStep);
+    assert.equal(rich.backgroundTasks.length, 2);
+    assert.equal(rich.backgroundTasks.find((t) => t.taskId === "bgtask1").status, "DONE");
+
+    // Verify ClaudeManager exposes backgroundTasks & getTaskLog tail safely
+    const cm = new ClaudeManager({ executable: process.execPath });
+    cm.loadSdk = async () => ({
+      listSessions: async () => [{ sessionId: rawSid, summary: "Render test", lastModified: Date.now() - 120_000 }],
+      getSessionInfo: async () => ({ sessionId: rawSid, summary: "Render test", lastModified: Date.now() - 120_000 }),
+      getSessionMessages: async () => chain,
+    });
+    const payload = await cm.getTranscriptPayload(convId, { limit: 20 });
+    assert.equal(payload.backgroundTasks.length, 2);
+    assert.equal("outputFile" in payload.backgroundTasks[0], false);
+    assert.equal(payload.derivedState, "idle");
+
+    const bgLog = await cm.getTaskLog(convId, "bgtask1", { offset: 0 });
+    assert.equal(bgLog.exists, true);
+    assert.match(bgLog.content, /render ok/);
+
+    const monLog = await cm.getTaskLog(convId, "mon1", { offset: 0 });
+    assert.equal(monLog.exists, true);
+    assert.match(monLog.content, /Rendered frame 1/);
+
+    // Interrupted tail entry marks stopped without creating a fake user chat bubble
+    const interruptedRich = claudeRichItems([
+      { type: "user", uuid: "iu1", timestamp: "2026-12-09T04:00:00Z", message: { role: "user", content: "Run check" } },
+      { type: "assistant", uuid: "ia1", timestamp: "2026-12-09T04:00:02Z", message: { role: "assistant", model: "claude-opus-5-5", content: [{ type: "text", text: "Starting" }] } },
+      { type: "user", uuid: "iu2", timestamp: "2026-12-09T04:00:03Z", message: { role: "user", content: "[Request interrupted by user for tool use]" } },
+    ], convId, null, { isRunning: false });
+    assert.equal(interruptedRich.items.length, 2);
+    assert.equal(interruptedRich.items[1].wasStopped, true);
+    assert.equal(interruptedRich.endedMidTurn, true);
+  } finally {
+    await fs.rm(dir, { recursive: true, force: true });
+  }
+});

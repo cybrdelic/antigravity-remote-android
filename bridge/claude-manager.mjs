@@ -12,6 +12,7 @@ import {
   resolveClaudeSessionJsonlPath,
   safeMarkdown,
 } from "./claude-rich-history.mjs";
+import { readLogFileTail } from "./conversation-tools.mjs";
 import { readLocalClaudeModelCatalogue } from "./provider-models.mjs";
 import { claudeUsage, writeUsageCapture } from "./provider-usage.mjs";
 import { normalizeApprovalMode } from "./provider-settings.mjs";
@@ -157,6 +158,7 @@ export class ClaudeManager {
     this.externalStateByRawId = new Map();
     this.usageByRawId = new Map();
     this.sdkRateLimits = new Map();
+    this.taskLogFilesByConvId = new Map();
     this.lastRateObservedAt = 0;
     this.lastUserDefaults = { model: "", effort: "" };
     this.cachedSupportedCommands = [];
@@ -761,6 +763,20 @@ export class ClaudeManager {
         }))
       : [];
 
+    const rawBgTasks = Array.isArray(fullRich.backgroundTasks) ? fullRich.backgroundTasks : [];
+    const taskLogMap = new Map();
+    for (const bt of rawBgTasks) {
+      if (bt?.taskId) {
+        taskLogMap.set(String(bt.taskId), {
+          outputFile: String(bt.outputFile || ""),
+          output: String(bt.output || ""),
+          status: String(bt.status || "DONE"),
+        });
+      }
+    }
+    if (taskLogMap.size > 0) this.taskLogFilesByConvId.set(convId, taskLogMap);
+    const backgroundTasks = rawBgTasks.map(({ outputFile: _of, ...rest }) => rest);
+
     return {
       conversation: conv,
       items,
@@ -770,7 +786,7 @@ export class ClaudeManager {
       media: rich.media,
       links: [],
       filesChanged: rich.filesChanged,
-      backgroundTasks: [],
+      backgroundTasks,
       subagents,
       pendingPermissions,
       referencedPaths: rich.referencedPaths,
@@ -1535,6 +1551,43 @@ export class ClaudeManager {
     return {
       conversationId: newConvId,
       conversation: this.serializeConversation(info || { sessionId: forkedRawId }),
+    };
+  }
+
+  /**
+   * Read tail/increment from a background task output file belonging to this Claude conversation.
+   */
+  async getTaskLog(convId, taskId, { offset = -1, maxBytes = 65536 } = {}) {
+    const cleanId = String(taskId || "").trim();
+    if (!cleanId) return readLogFileTail("", { taskId: cleanId, offset, maxBytes });
+    let taskMap = this.taskLogFilesByConvId.get(convId);
+    if (!taskMap || !taskMap.has(cleanId)) {
+      await this.getTranscriptPayload(convId, { limit: 10 }).catch(() => null);
+      taskMap = this.taskLogFilesByConvId.get(convId);
+    }
+    const rec = taskMap?.get(cleanId) || null;
+    const rawId = this.rawByConvId.get(convId) || "";
+    const live = rawId ? this.liveByRawId.get(rawId) : null;
+    const ext = rawId ? this.externalStateByRawId.get(rawId) : null;
+    const isConvRunning = Boolean(live?.running || ext?.working);
+    const tail = rec?.outputFile
+      ? readLogFileTail(rec.outputFile, { taskId: cleanId, offset, maxBytes, isRunning: isConvRunning && rec.status === "RUNNING" })
+      : null;
+    if (tail?.exists) return tail;
+    const fallbackText = String(rec?.output || "");
+    const fallbackBytes = Buffer.byteLength(fallbackText, "utf8");
+    const content = offset >= 0 && offset <= fallbackBytes
+      ? Buffer.from(fallbackText, "utf8").subarray(offset).toString("utf8")
+      : fallbackText;
+    return {
+      ok: true,
+      taskId: cleanId,
+      exists: Boolean(fallbackText),
+      sizeBytes: fallbackBytes,
+      nextOffset: fallbackBytes,
+      mtimeMs: 0,
+      running: Boolean(isConvRunning && rec?.status === "RUNNING"),
+      content,
     };
   }
 

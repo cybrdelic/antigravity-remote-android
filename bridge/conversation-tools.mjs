@@ -40,14 +40,14 @@ function safeTaskFileId(taskId) {
 }
 
 /**
- * Read full tail or byte-offset increment from a conversation task log safely.
+ * Read full tail or byte-offset increment from an arbitrary log/output file safely.
  */
-export function parseTaskLogTail(convDir, taskId, { offset = -1, maxBytes = 65536, isRunning = false } = {}) {
-  const id = safeTaskFileId(taskId);
-  if (!id || !convDir) {
+export function readLogFileTail(filePath, { taskId = "", offset = -1, maxBytes = 65536, isRunning = false } = {}) {
+  const id = safeTaskFileId(taskId) || String(taskId || "");
+  if (!filePath) {
     return {
       ok: false,
-      taskId: String(taskId || ""),
+      taskId: id,
       exists: false,
       sizeBytes: 0,
       nextOffset: 0,
@@ -56,8 +56,9 @@ export function parseTaskLogTail(convDir, taskId, { offset = -1, maxBytes = 6553
       content: "",
     };
   }
-  const logPath = path.join(convDir, ".system_generated", "tasks", `${id}.log`);
-  if (!fs.existsSync(logPath)) {
+  let exists = false;
+  try { exists = fs.existsSync(filePath) && fs.statSync(filePath).isFile(); } catch {}
+  if (!exists) {
     return {
       ok: true,
       taskId: id,
@@ -69,10 +70,10 @@ export function parseTaskLogTail(convDir, taskId, { offset = -1, maxBytes = 6553
       content: "",
     };
   }
-  const st = fs.statSync(logPath);
+  const st = fs.statSync(filePath);
   const sizeBytes = Number(st.size || 0);
   const mtimeMs = Number(st.mtimeMs || 0);
-  const cap = Math.max(4096, Math.min(262144, Number(maxBytes) || 65536));
+  const cap = Math.max(256, Math.min(262144, Number(maxBytes) || 65536));
   const reqOffset = Number(offset);
   let startPos = 0;
   if (Number.isFinite(reqOffset) && reqOffset >= 0 && reqOffset <= sizeBytes) {
@@ -83,7 +84,7 @@ export function parseTaskLogTail(convDir, taskId, { offset = -1, maxBytes = 6553
   const toRead = Math.max(0, sizeBytes - startPos);
   let text = "";
   if (toRead > 0) {
-    const fd = fs.openSync(logPath, "r");
+    const fd = fs.openSync(filePath, "r");
     try {
       const buf = Buffer.alloc(toRead);
       const bytesRead = fs.readSync(fd, buf, 0, toRead, startPos);
@@ -103,6 +104,18 @@ export function parseTaskLogTail(convDir, taskId, { offset = -1, maxBytes = 6553
     running: Boolean(isRunning || recentlyModified),
     content: text,
   };
+}
+
+/**
+ * Read full tail or byte-offset increment from a conversation task log safely.
+ */
+export function parseTaskLogTail(convDir, taskId, { offset = -1, maxBytes = 65536, isRunning = false } = {}) {
+  const id = safeTaskFileId(taskId);
+  if (!id || !convDir) {
+    return readLogFileTail("", { taskId, offset, maxBytes, isRunning });
+  }
+  const logPath = path.join(convDir, ".system_generated", "tasks", `${id}.log`);
+  return readLogFileTail(logPath, { taskId: id, offset, maxBytes, isRunning });
 }
 
 /**

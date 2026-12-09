@@ -2706,7 +2706,7 @@ final class SheetsController {
 
     private static String extractTaskIdFromText(String txt) {
         if (txt == null || txt.isEmpty()) return "";
-        Matcher m = Pattern.compile("(?:tasks/|task\\s*id[:\\s]+)([a-zA-Z0-9_-]{3,40})(?:\\.log)?", Pattern.CASE_INSENSITIVE).matcher(txt);
+        Matcher m = Pattern.compile("(?:tasks[/\\\\]|\\btask\\s*id[:\\s=\"']+|\\(task\\s+)([a-zA-Z0-9_-]{3,40})(?:\\.(?:log|output))?", Pattern.CASE_INSENSITIVE).matcher(txt);
         return m.find() ? m.group(1) : "";
     }
 
