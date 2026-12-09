@@ -3,7 +3,13 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { readLogFileTail } from "./conversation-tools.mjs";
-import { buildEditDiffSnippet, clip, stringifyCompact } from "./shared-utils.mjs";
+import {
+  buildEditDiffSnippet,
+  clip,
+  collectLocalMediaRefsFromText,
+  resolveLocalMediaFileEntry,
+  stringifyCompact,
+} from "./shared-utils.mjs";
 
 export const IMAGE_MAX_BYTES = 5 * 1024 * 1024;
 const PAGE_MAX_BYTES = 16 * 1024 * 1024;
@@ -11,20 +17,6 @@ const PAGE_MAX_IMAGES = 32;
 const POOL_MAX_BYTES = 24 * 1024 * 1024;
 const POOL_MAX_IMAGES = 64;
 const ALLOW_MIME = { "image/png": "png", "image/jpeg": "jpg", "image/webp": "webp", "image/gif": "gif" };
-const CLAUDE_MEDIA_EXTS = {
-  ".png": "image/png",
-  ".jpg": "image/jpeg",
-  ".jpeg": "image/jpeg",
-  ".webp": "image/webp",
-  ".gif": "image/gif",
-  ".bmp": "image/bmp",
-  ".svg": "image/svg+xml",
-  ".mp4": "video/mp4",
-  ".webm": "video/webm",
-  ".mov": "video/quicktime",
-  ".mp3": "audio/mpeg",
-  ".wav": "audio/wav",
-};
 const WRAPPER_BLOCK_RE = /<(?:system-reminder|local-command(?:-caveat|-stdout)?|command-(?:name|message|args)|user-prompt-submit-hook|available-deferred-tools)\b[^>]*>[\s\S]*?<\/\1>/gi;
 const LOOSE_WRAPPER_TAG_RE = /<(?:system-reminder|local-command(?:-caveat|-stdout)?|command-(?:name|message|args)|user-prompt-submit-hook|available-deferred-tools)\b/i;
 
@@ -758,41 +750,14 @@ export function claudeRichItems(entries, conversationId, pool, { includeSidechai
   };
 
   const resolveLocalMediaEntry = (rawPath, caption = "") => {
-    let clean = String(rawPath || "").trim().replace(/^<(.+)>$/, "$1").trim();
-    if (!clean || /^https?:\/\//i.test(clean) || clean.startsWith("data:") || clean.startsWith("/api/")) return null;
-    if (/^file:\/\//i.test(clean)) {
-      try { clean = decodeURIComponent(clean.replace(/^file:\/\/\/?/i, (m) => (m.length === 8 && /^file:\/\/\/[a-zA-Z]:/.test(clean) ? "" : "/"))); } catch {}
-    }
-    clean = clean.split("#")[0].split("?")[0].trim();
-    if (!clean) return null;
-    const candidates = path.isAbsolute(clean) ? [clean] : (cwd ? [path.resolve(cwd, clean)] : []);
-    for (const cand of candidates) {
-      const ext = path.extname(cand).toLowerCase();
-      const mime = CLAUDE_MEDIA_EXTS[ext];
-      if (!mime) continue;
-      try {
-        if (!fs.existsSync(cand) || !fs.statSync(cand).isFile()) continue;
-        const norm = path.normalize(cand);
-        referencedPaths.add(norm);
-        const st = fs.statSync(norm);
-        const mediaKind = mime.startsWith("video/") ? "video" : (mime.startsWith("audio/") ? "audio" : "image");
-        const urlPath = `/api/conversations/${encodeURIComponent(conversationId)}/file?path=${encodeURIComponent(norm)}&raw=1`;
-        const thumbUrlPath = mediaKind === "video"
-          ? `/api/conversations/${encodeURIComponent(conversationId)}/file?path=${encodeURIComponent(norm)}&thumb=1`
-          : urlPath;
-        return pushTopMedia({
-          name: path.basename(norm),
-          path: norm,
-          mimeType: mime,
-          mediaKind,
-          sizeBytes: st.size,
-          caption: caption || path.basename(norm),
-          urlPath,
-          thumbUrlPath,
-        });
-      } catch {}
-    }
-    return null;
+    const entry = resolveLocalMediaFileEntry({
+      rawPath,
+      caption,
+      convId: conversationId,
+      baseDirs: cwd ? [cwd] : [],
+      referencedPaths,
+    });
+    return entry ? pushTopMedia(entry) : null;
   };
 
   const capture = (block) => {
@@ -982,10 +947,11 @@ export function claudeRichItems(entries, conversationId, pool, { includeSidechai
             if (!(isSynthetic && turn.textParts.at(-1) === s)) {
               turn.textParts.push(s);
             }
-            const mdMediaRx = /!?\[([^\]]*)\]\(([^)]+)\)/g;
-            let mm;
-            while ((mm = mdMediaRx.exec(s)) !== null) {
-              resolveLocalMediaEntry(mm[2], mm[1]);
+            for (const ref of collectLocalMediaRefsFromText(s)) {
+              const mediaItem = resolveLocalMediaEntry(ref.path, ref.caption);
+              if (mediaItem && !turn.media.some((x) => (x.path || x.urlPath) === (mediaItem.path || mediaItem.urlPath))) {
+                turn.media.push(mediaItem);
+              }
             }
           }
         } else if (block.type === "image") {

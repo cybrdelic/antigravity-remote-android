@@ -16,7 +16,7 @@ import { readLogFileTail } from "./conversation-tools.mjs";
 import { readLocalClaudeModelCatalogue } from "./provider-models.mjs";
 import { claudeUsage, writeUsageCapture } from "./provider-usage.mjs";
 import { normalizeApprovalMode } from "./provider-settings.mjs";
-import { buildTurnOutcomeEvent, clip, sha32, toIsoFromMs } from "./shared-utils.mjs";
+import { buildTurnOutcomeEvent, clip, CYBRREMOTE_MEDIA_INSTRUCTIONS, sha32, toIsoFromMs } from "./shared-utils.mjs";
 
 export function claudeConvId(rawSessionId) {
   return `provider:native:claude:${sha32(rawSessionId)}`;
@@ -925,6 +925,11 @@ export class ClaudeManager {
       allowDangerouslySkipPermissions: true,
       settingSources: ["user", "project", "local"],
       tools: { type: "preset", preset: "claude_code" },
+      systemPrompt: {
+        type: "preset",
+        preset: "claude_code",
+        append: CYBRREMOTE_MEDIA_INSTRUCTIONS,
+      },
       includePartialMessages: true,
       enableFileCheckpointing: true,
       abortController,

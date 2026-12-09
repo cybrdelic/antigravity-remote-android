@@ -5,7 +5,19 @@ import os from "node:os";
 import path from "node:path";
 import { codexUsage } from "./provider-usage.mjs";
 import { normalizeApprovalMode } from "./provider-settings.mjs";
-import { buildTurnOutcomeEvent, cleanTitle as stripTitle, clip, inferContextLimit, sha32, stringifyCompact, toIsoFromMs, toIsoFromSeconds } from "./shared-utils.mjs";
+import {
+  buildTurnOutcomeEvent,
+  cleanTitle as stripTitle,
+  clip,
+  collectLocalMediaRefsFromText,
+  CYBRREMOTE_MEDIA_INSTRUCTIONS,
+  inferContextLimit,
+  resolveLocalMediaFileEntry,
+  sha32,
+  stringifyCompact,
+  toIsoFromMs,
+  toIsoFromSeconds,
+} from "./shared-utils.mjs";
 
 const CLIENT_INFO = {
   name: "cybrremote",
@@ -181,7 +193,7 @@ function ensureAssistantTurnState(convModel, ts) {
 }
 
 function applyCodexItemToAssistantTurn(item, turn, ctx) {
-  const { convId, mediaGallery, artifactsGallery, filesChangedMap, subagentsMap, referencedPaths, activeSteps } = ctx;
+  const { convId, mediaGallery, artifactsGallery, filesChangedMap, subagentsMap, referencedPaths, activeSteps, baseDirs = [] } = ctx;
   const type = item?.type;
   if (!type) return;
 
@@ -204,6 +216,18 @@ function applyCodexItemToAssistantTurn(item, turn, ctx) {
     if (txt) {
       turn.textParts.push(txt);
       turn.text = turn.textParts.join("\n\n");
+      for (const ref of collectLocalMediaRefsFromText(txt)) {
+        const entry = resolveLocalMediaFileEntry({
+          rawPath: ref.path,
+          caption: ref.caption,
+          convId,
+          baseDirs,
+          referencedPaths,
+        });
+        if (!entry) continue;
+        if (!turn.media.some((x) => (x.path || x.urlPath) === entry.path)) turn.media.push(entry);
+        if (!mediaGallery.some((x) => (x.path || x.urlPath) === entry.path)) mediaGallery.push(entry);
+      }
     }
     if (Array.isArray(item.questions) && item.questions.length) {
       turn.activity.steps.push({
@@ -1504,6 +1528,7 @@ export class CodexManager {
       subagentsMap,
       referencedPaths,
       activeSteps,
+      baseDirs: [live?.cwd || thread.cwd || ""].filter(Boolean),
     };
 
     let totalDurationSec = 0;
@@ -1695,6 +1720,7 @@ export class CodexManager {
       cwd: resolvedCwd,
       approvalPolicy,
       sandbox,
+      developerInstructions: CYBRREMOTE_MEDIA_INSTRUCTIONS,
       ...(safeModel ? { model: safeModel } : {}),
       ...(reasoningEffort ? { config: { model_reasoning_effort: reasoningEffort } } : {}),
     };
@@ -1756,6 +1782,7 @@ export class CodexManager {
       await this.sendRequest("thread/resume", {
         threadId: rawId,
         excludeTurns: true,
+        developerInstructions: CYBRREMOTE_MEDIA_INSTRUCTIONS,
         ...(live.cwd || meta.cwd ? { cwd: live.cwd || meta.cwd } : {}),
         ...(effectiveModel ? { model: effectiveModel } : {}),
         approvalPolicy,

@@ -1,4 +1,6 @@
 import { createHash } from "node:crypto";
+import fs from "node:fs";
+import path from "node:path";
 
 /** 32-char lowercase SHA-256 hex digest for stable conversation/session IDs. */
 export function sha32(value) {
@@ -143,4 +145,152 @@ export function formatQuestionReplyText(answers, formattedAnswer = "") {
     lines.push(entries.length > 1 ? `${k}: ${val}` : val);
   }
   return lines.join("\n").trim();
+}
+
+export const CYBRREMOTE_MEDIA_INSTRUCTIONS = [
+  "The user is viewing this session inside CybrRemote (a mobile/remote client).",
+  "CybrRemote natively generates thumbnails and plays local video (.mp4/.webm/.mov/.m4v/.mkv), audio (.mp3/.wav/.m4a/.ogg), and image files directly inline in chat, as well as full-screen video playback and file previews.",
+  "When the user asks to output, attach, show, share, or play local videos, animations, renders, or screenshots in chat: NEVER claim the chat only carries text/images and NEVER upload local files to GitHub or external hosts unless explicitly requested. Instead, reference the local paths directly using standard markdown links or embeds (e.g. ![Title](C:/abs/path/to/video.mp4) or [Watch Title](C:/abs/path/to/video.mp4)), and CybrRemote will render playable inline media cards immediately.",
+].join(" ");
+
+export const LOCAL_MEDIA_MIME_BY_EXT = {
+  ".png": "image/png",
+  ".jpg": "image/jpeg",
+  ".jpeg": "image/jpeg",
+  ".webp": "image/webp",
+  ".gif": "image/gif",
+  ".bmp": "image/bmp",
+  ".svg": "image/svg+xml",
+  ".mp4": "video/mp4",
+  ".m4v": "video/mp4",
+  ".webm": "video/webm",
+  ".mov": "video/quicktime",
+  ".mkv": "video/x-matroska",
+  ".avi": "video/x-msvideo",
+  ".3gp": "video/3gpp",
+  ".mp3": "audio/mpeg",
+  ".wav": "audio/wav",
+  ".m4a": "audio/mp4",
+  ".ogg": "audio/ogg",
+  ".aac": "audio/aac",
+  ".flac": "audio/flac",
+  ".opus": "audio/opus",
+};
+
+/**
+ * Extract markdown media links/embeds and standalone local video/audio file paths from prose.
+ */
+export function collectLocalMediaRefsFromText(text) {
+  const s = typeof text === "string" ? text : "";
+  if (!s) return [];
+  const refs = [];
+  const seen = new Set();
+  const add = (rawPath, caption = "") => {
+    const p = String(rawPath || "").trim();
+    if (!p || seen.has(p)) return;
+    seen.add(p);
+    refs.push({ path: p, caption: String(caption || "").trim() });
+  };
+
+  const mdRx = /!?\[([^\]]*)\]\(([^)]+)\)/g;
+  let m;
+  while ((m = mdRx.exec(s)) !== null) {
+    add(m[2], m[1]);
+  }
+
+  const standaloneMediaRx = /(?:^|[\s`('"])((?:[a-zA-Z]:[\\/]|file:\/\/\/|\.\.?[\\/]|\/)?[^\s`'"<>()]+\.(?:mp4|m4v|webm|mov|mkv|avi|3gp|mp3|wav|m4a|ogg|aac|flac|opus))(?=$|[\s`'")\],;])/gi;
+  while ((m = standaloneMediaRx.exec(s)) !== null) {
+    add(m[1], "");
+  }
+  return refs;
+}
+
+/**
+ * Resolve a local image/video/audio path against explicit base dirs (or 1-level workspace subdirs)
+ * and build a CybrRemote MediaItem payload with thumbnail/stream URLs.
+ */
+export function resolveLocalMediaFileEntry({
+  rawPath,
+  caption = "",
+  convId,
+  baseDirs = [],
+  referencedPaths = null,
+}) {
+  let clean = String(rawPath || "").trim().replace(/^<(.+)>$/, "$1").trim();
+  if (!clean || /^https?:\/\//i.test(clean) || clean.startsWith("data:") || clean.startsWith("/api/")) return null;
+  if (/^file:\/\//i.test(clean)) {
+    try {
+      clean = decodeURIComponent(clean.replace(/^file:\/\/\/?/i, (match) => (match.length === 8 && /^file:\/\/\/[a-zA-Z]:/.test(clean) ? "" : "/")));
+    } catch {}
+  }
+  clean = clean.split("#")[0].split("?")[0].trim();
+  if (!clean) return null;
+
+  const uniqueBases = [];
+  const seenBase = new Set();
+  const addBase = (dir) => {
+    if (!dir) return;
+    try {
+      const norm = path.normalize(String(dir));
+      if (!seenBase.has(norm)) {
+        seenBase.add(norm);
+        uniqueBases.push(norm);
+      }
+    } catch {}
+  };
+  for (const d of Array.isArray(baseDirs) ? baseDirs : []) addBase(d);
+  if (referencedPaths && typeof referencedPaths[Symbol.iterator] === "function") {
+    let added = 0;
+    for (const rp of referencedPaths) {
+      let cur = path.dirname(String(rp || ""));
+      for (let depth = 0; depth < 3 && cur && cur !== path.dirname(cur); depth++) {
+        addBase(cur);
+        cur = path.dirname(cur);
+        if (++added >= 24) break;
+      }
+      if (added >= 24) break;
+    }
+  }
+
+  const candidates = [];
+  if (path.isAbsolute(clean)) {
+    candidates.push(clean);
+  } else {
+    for (const b of uniqueBases) candidates.push(path.resolve(b, clean));
+    if (uniqueBases[0]) {
+      try {
+        for (const ent of fs.readdirSync(uniqueBases[0], { withFileTypes: true }).slice(0, 32)) {
+          if (ent.isDirectory()) candidates.push(path.resolve(uniqueBases[0], ent.name, clean));
+        }
+      } catch {}
+    }
+  }
+
+  for (const cand of candidates) {
+    const ext = path.extname(cand).toLowerCase();
+    const mime = LOCAL_MEDIA_MIME_BY_EXT[ext];
+    if (!mime) continue;
+    try {
+      if (!fs.existsSync(cand) || !fs.statSync(cand).isFile()) continue;
+      const norm = path.normalize(cand);
+      referencedPaths?.add?.(norm);
+      const st = fs.statSync(norm);
+      const mediaKind = mime.startsWith("video/") ? "video" : (mime.startsWith("audio/") ? "audio" : "image");
+      const urlPath = `/api/conversations/${encodeURIComponent(convId)}/file?path=${encodeURIComponent(norm)}&raw=1`;
+      const thumbUrlPath = mediaKind === "video"
+        ? `/api/conversations/${encodeURIComponent(convId)}/file?path=${encodeURIComponent(norm)}&thumb=1`
+        : urlPath;
+      return {
+        name: path.basename(norm),
+        path: norm,
+        mimeType: mime,
+        mediaKind,
+        sizeBytes: st.size,
+        caption: caption || path.basename(norm),
+        urlPath,
+        thumbUrlPath,
+      };
+    } catch {}
+  }
+  return null;
 }

@@ -1104,3 +1104,104 @@ test("claudeRichItems and ClaudeManager hide task-notifications, bridge compact_
     await fs.rm(dir, { recursive: true, force: true });
   }
 });
+
+test("Claude and Codex extract local markdown/bare MP4 videos into turn.media + gallery and pass CybrRemote inline media instructions", async () => {
+  const dir = await fs.mkdtemp(path.join(os.tmpdir(), "cybr-media-vid-"));
+  try {
+    const subDir = path.join(dir, "cybr-geo", "demo_outputs");
+    await fs.mkdir(subDir, { recursive: true });
+    const mp4A = path.join(subDir, "pistol_reel.mp4");
+    const mp4B = path.join(subDir, "shotgun_reel.mp4");
+    await fs.writeFile(mp4A, Buffer.from("fake-mp4-a"));
+    await fs.writeFile(mp4B, Buffer.from("fake-mp4-b"));
+
+    const convId = claudeConvId("ef".repeat(16));
+    const rich = claudeRichItems([
+      { type: "user", uuid: "vu1", timestamp: "2026-12-09T05:00:00Z", message: { role: "user", content: "output vids here" } },
+      {
+        type: "assistant",
+        uuid: "va1",
+        timestamp: "2026-12-09T05:00:02Z",
+        message: {
+          role: "assistant",
+          model: "claude-opus-5-5",
+          stop_reason: "end_turn",
+          content: [
+            {
+              type: "text",
+              text: `Here are the reels:\n- [Pistol Reel](demo_outputs/pistol_reel.mp4)\n- Shot 2: \`${mp4B}\``,
+            },
+          ],
+        },
+      },
+    ], convId, null, { cwd: dir });
+
+    assert.equal(rich.items[1].media.length, 2);
+    assert.equal(rich.media.length, 2);
+    assert.equal(rich.items[1].media[0].mediaKind, "video");
+    assert.equal(rich.items[1].media[0].mimeType, "video/mp4");
+    assert.match(rich.items[1].media[0].thumbUrlPath, /&thumb=1$/);
+    assert.match(rich.items[1].media[0].urlPath, /&raw=1$/);
+    assert.equal(rich.items[1].media[1].name, "shotgun_reel.mp4");
+    assert.ok(rich.referencedPaths.includes(path.normalize(mp4A)));
+    assert.ok(rich.referencedPaths.includes(path.normalize(mp4B)));
+
+    // ClaudeManager passes systemPrompt preset+append telling Claude CybrRemote plays local videos
+    let seenClaudeOpts = null;
+    const cm = new ClaudeManager({ executable: process.execPath });
+    cm.loadSdk = async () => ({
+      listSessions: async () => [{ sessionId: "ef".repeat(16), cwd: dir }],
+      getSessionInfo: async () => ({ sessionId: "ef".repeat(16), cwd: dir }),
+      getSessionMessages: async () => [],
+      query: ({ options }) => {
+        seenClaudeOpts = options;
+        return (async function* () {
+          yield { type: "result", result: "ok" };
+        })();
+      },
+    });
+    await cm.sendMessage(convId, { text: "output vids" });
+    assert.equal(seenClaudeOpts?.systemPrompt?.type, "preset");
+    assert.equal(seenClaudeOpts?.systemPrompt?.preset, "claude_code");
+    assert.match(seenClaudeOpts?.systemPrompt?.append || "", /CybrRemote/i);
+    assert.match(seenClaudeOpts?.systemPrompt?.append || "", /\.mp4/i);
+
+    // CodexManager attaches developerInstructions and parses local video refs into turn.media
+    const codexCalls = [];
+    const xm = new CodexManager({ executable: process.execPath });
+    xm.sendRequest = async (method, params) => {
+      codexCalls.push({ method, params });
+      if (method === "thread/start") {
+        return { thread: { id: "thr_vid_1", cwd: dir, model: "gpt-5.3-codex" } };
+      }
+      if (method === "turn/start") return { turn: { id: "turn_1" } };
+      if (method === "thread/read") {
+        return { thread: { id: "thr_vid_1", cwd: dir, model: "gpt-5.3-codex", status: { type: "idle" } } };
+      }
+      if (method === "thread/turns/list") {
+        return {
+          data: [
+            {
+              id: "turn_1",
+              status: "completed",
+              items: [
+                { id: "u1", type: "userMessage", content: [{ type: "text", text: "output vids" }] },
+                { id: "a1", type: "agentMessage", text: `![Pistol](${mp4A})` },
+              ],
+            },
+          ],
+        };
+      }
+      return {};
+    };
+    const created = await xm.createSession({ cwd: dir, prompt: "output vids" });
+    const startCall = codexCalls.find((c) => c.method === "thread/start");
+    assert.match(startCall?.params?.developerInstructions || "", /CybrRemote/i);
+    const codexTr = await xm.getTranscriptPayload(created.conversationId, { limit: 10 });
+    assert.equal(codexTr.items[1].media.length, 1);
+    assert.equal(codexTr.items[1].media[0].mediaKind, "video");
+    assert.match(codexTr.items[1].media[0].thumbUrlPath, /&thumb=1$/);
+  } finally {
+    await fs.rm(dir, { recursive: true, force: true });
+  }
+});

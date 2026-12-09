@@ -57,7 +57,6 @@ final class MarkdownRenderer {
     }
 
     private static final Pattern RX_LINK_OR_IMG = Pattern.compile("(!?)\\[([^\\]]*)\\]\\(([^)]+)\\)");
-    private static final Pattern RX_INLINE_IMG = Pattern.compile("!\\[([^\\]]*)\\]\\(([^)]+)\\)");
     private static final Pattern RX_BARE_URL = Pattern.compile("https?://[^\\s<>)\"]+[^\\s<>)\".,!?:;']");
     private static final Pattern RX_NUMBERED = Pattern.compile("^(\\d+)\\.\\s+(.*)$");
     private static final Pattern RX_CHECKBOX = Pattern.compile("^[-*]\\s+\\[([ xX])\\]\\s+(.*)$");
@@ -130,12 +129,16 @@ final class MarkdownRenderer {
                 continue;
             }
 
-            // Standalone or inline markdown images ![alt](src) / standalone [label](video/audio)
-            Matcher inlineImgM = RX_INLINE_IMG.matcher(line);
+            // Standalone or inline markdown media embeds ![alt](src) and video/audio links [label](video/audio)
+            Matcher inlineImgM = RX_LINK_OR_IMG.matcher(line);
             if (inlineImgM.find()) {
                 int segStart = 0;
                 boolean emittedAnyImg = false;
                 do {
+                    boolean isBang = "!".equals(inlineImgM.group(1));
+                    String altText = inlineImgM.group(2);
+                    String mediaSrc = inlineImgM.group(3);
+                    if (!isBang && !looksLikeVideo(mediaSrc) && !looksLikeAudio(mediaSrc)) continue;
                     int backticksBefore = 0;
                     for (int k = 0; k < inlineImgM.start(); k++) {
                         if (line.charAt(k) == '`') backticksBefore++;
@@ -149,8 +152,6 @@ final class MarkdownRenderer {
                     }
                     flushProse(ctx, target, convId, api, proseBuf.toString(), theme, density, callbacks);
                     proseBuf.setLength(0);
-                    String altText = inlineImgM.group(1);
-                    String mediaSrc = inlineImgM.group(2);
                     if (looksLikeVideo(mediaSrc)) {
                         addVideoCard(ctx, target, convId, api, altText, mediaSrc, theme, density, haptics, callbacks, false);
                     } else if (looksLikeAudio(mediaSrc)) {
