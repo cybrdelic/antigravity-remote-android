@@ -10,6 +10,8 @@ import android.graphics.Path;
 import android.graphics.PixelFormat;
 import android.graphics.Rect;
 import android.graphics.RectF;
+import android.graphics.RecordingCanvas;
+import android.graphics.RenderNode;
 import android.graphics.RuntimeShader;
 import android.graphics.Shader;
 import android.graphics.drawable.Drawable;
@@ -135,6 +137,12 @@ final class GlassSurfaceDrawable extends Drawable {
     private boolean pressed = false;
     private int lastW = -1;
     private int lastH = -1;
+    private RenderNode cachedAgslNode;
+    private int cachedNodeW = -1;
+    private int cachedNodeH = -1;
+    private boolean cachedNodePressed = false;
+    private int currentAlpha = 255;
+    private boolean hasColorFilter = false;
 
     private GlassSurfaceDrawable(Context ctx,
                                  Theme th,
@@ -390,6 +398,27 @@ final class GlassSurfaceDrawable extends Drawable {
 
         if (useAgsl && runtimeShader != null && Build.VERSION.SDK_INT >= 33) {
             try {
+                if (canvas.isHardwareAccelerated() && !hasColorFilter && currentAlpha == 255) {
+                    if (cachedAgslNode == null) cachedAgslNode = new RenderNode("cybr-glass-surface");
+                    if (cachedNodeW != w || cachedNodeH != h || cachedNodePressed != pressed || !cachedAgslNode.hasDisplayList()) {
+                        runtimeShader.setFloatUniform("uPressed", pressed ? 1f : 0f);
+                        cachedAgslNode.setPosition(0, 0, w, h);
+                        RecordingCanvas rc = cachedAgslNode.beginRecording(w, h);
+                        try {
+                            rc.drawRect(0f, 0f, w, h, agslPaint);
+                        } finally {
+                            cachedAgslNode.endRecording();
+                        }
+                        cachedNodeW = w;
+                        cachedNodeH = h;
+                        cachedNodePressed = pressed;
+                    }
+                    int save = canvas.save();
+                    canvas.translate(b.left, b.top);
+                    canvas.drawRenderNode(cachedAgslNode);
+                    canvas.restoreToCount(save);
+                    return;
+                }
                 runtimeShader.setFloatUniform("uPressed", pressed ? 1f : 0f);
                 int save = canvas.save();
                 canvas.translate(b.left, b.top);
@@ -430,6 +459,7 @@ final class GlassSurfaceDrawable extends Drawable {
     }
 
     @Override public void setAlpha(int alpha) {
+        currentAlpha = alpha;
         agslPaint.setAlpha(alpha);
         fillPaint.setAlpha(alpha);
         sheenPaint.setAlpha(alpha);
@@ -437,6 +467,7 @@ final class GlassSurfaceDrawable extends Drawable {
         meniscusPaint.setAlpha(alpha);
     }
     @Override public void setColorFilter(ColorFilter cf) {
+        hasColorFilter = (cf != null);
         agslPaint.setColorFilter(cf);
         fillPaint.setColorFilter(cf);
         sheenPaint.setColorFilter(cf);

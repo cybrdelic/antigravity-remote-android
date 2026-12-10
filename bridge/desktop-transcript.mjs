@@ -131,7 +131,7 @@ function extractSystemMessageAsUser(raw) {
   return content;
 }
 
-export function makeMediaEntry(convId, filePath, mimeType, caption = "") {
+export function makeMediaEntry(convId, filePath, mimeType, caption = "", statMemo = null) {
   const norm = path.normalize(filePath);
   const ext = path.extname(norm).toLowerCase();
   const mediaKind = mediaKindFor(ext, mimeType) || "image";
@@ -139,7 +139,15 @@ export function makeMediaEntry(convId, filePath, mimeType, caption = "") {
   const mime = mimeType || MIME_BY_EXT[ext] || defaultMime;
   let sizeBytes = 0;
   try {
-    if (fs.existsSync(norm)) sizeBytes = fs.statSync(norm).size;
+    if (statMemo && statMemo.has(norm)) {
+      const st = statMemo.get(norm);
+      if (st?.isFile) sizeBytes = st.sizeBytes;
+    } else {
+      const st = fs.existsSync(norm) ? fs.statSync(norm) : null;
+      const isFile = Boolean(st && st.isFile());
+      if (statMemo) statMemo.set(norm, { isFile, sizeBytes: isFile ? st.size : 0 });
+      if (isFile) sizeBytes = st.size;
+    }
   } catch {}
   const urlPath = `/api/conversations/${encodeURIComponent(convId)}/file?path=${encodeURIComponent(norm)}&raw=1`;
   const thumbUrlPath = mediaKind === "video"
@@ -390,7 +398,9 @@ function readTaskLogTail(convDir, taskId, maxChars = 2200) {
   return "";
 }
 
-function friendlyArtifactMeta(fileName, fullPath, relPath) {
+const SKIP_SCRATCH_DIRS = new Set(["node_modules", ".git", ".gradle", "build", "dist", ".cache", "__pycache__", "target"]);
+
+function friendlyArtifactMeta(fileName, fullPath, relPath, readPreview = true) {
   const lower = fileName.toLowerCase();
   const ext = path.extname(lower);
   let kind = "doc";
@@ -423,7 +433,7 @@ function friendlyArtifactMeta(fileName, fullPath, relPath) {
   }
 
   let summary = "";
-  if (kind === "doc" || kind === "plan" || kind === "walkthrough" || kind === "task") {
+  if (readPreview && (kind === "doc" || kind === "plan" || kind === "walkthrough" || kind === "task")) {
     try {
       const fd = fs.openSync(fullPath, "r");
       const buf = Buffer.alloc(1400);
@@ -662,21 +672,37 @@ export function createDesktopTranscriptTools({
     if (!fs.existsSync(convDir)) return [];
     const out = [];
     const seen = new Set();
+    let scratchCount = 0;
+    let scratchDocPreviews = 0;
+    const MAX_SCRATCH_FILES = 100;
 
-    const pushFile = (fullPath, relName, location) => {
+    const pushFile = (fullPath, relName, location, mtimeHint = 0, sizeHint = 0) => {
       const base = path.basename(fullPath);
       if (BLOCKED_BASENAMES.has(base.toLowerCase())) return;
       const ext = path.extname(base).toLowerCase();
       if (!IMAGE_EXTS.has(ext) && !VIDEO_EXTS.has(ext) && !AUDIO_EXTS.has(ext) && !PREVIEWABLE_DOC_EXTS.has(ext) && !TEXT_EXTS.has(ext)) {
         return;
       }
+      if (location === "scratch" && scratchCount >= MAX_SCRATCH_FILES) return;
       const norm = path.normalize(fullPath);
       if (seen.has(norm)) return;
       seen.add(norm);
       try {
-        const st = fs.statSync(norm);
-        if (!st.isFile()) return;
-        const meta = friendlyArtifactMeta(base, norm, relName);
+        let sizeBytes = sizeHint;
+        let updatedMs = mtimeHint;
+        if (!updatedMs) {
+          const st = fs.statSync(norm);
+          if (!st.isFile()) return;
+          sizeBytes = st.size;
+          updatedMs = Math.round(st.mtimeMs);
+        }
+        const isDocKind = ext === ".md" || ext === ".txt" || ext === ".pdf";
+        const readPreview = location === "artifact" || (isDocKind && scratchDocPreviews < 20);
+        const meta = friendlyArtifactMeta(base, norm, relName, readPreview);
+        if (location === "scratch") {
+          scratchCount++;
+          if (readPreview && isDocKind) scratchDocPreviews++;
+        }
         const urlPath = `/api/conversations/${encodeURIComponent(convId)}/file?path=${encodeURIComponent(norm)}&raw=1`;
         const thumbUrlPath = meta.kind === "video"
           ? `/api/conversations/${encodeURIComponent(convId)}/file?path=${encodeURIComponent(norm)}&thumb=1`
@@ -684,7 +710,7 @@ export function createDesktopTranscriptTools({
         out.push({
           name: relName, fileName: base, path: norm, title: meta.title, kind: meta.kind, location,
           mimeType: MIME_BY_EXT[ext] || (IMAGE_EXTS.has(ext) ? "image/png" : "text/plain"),
-          summary: meta.summary, sizeBytes: st.size, updatedMs: Math.round(st.mtimeMs), urlPath, thumbUrlPath,
+          summary: meta.summary, sizeBytes, updatedMs, urlPath, thumbUrlPath,
         });
       } catch {}
     };
@@ -695,12 +721,16 @@ export function createDesktopTranscriptTools({
       }
       if (fs.existsSync(scratchDir)) {
         const walkScratch = (dir, prefix, depth) => {
-          if (depth > 3) return;
+          if (depth > 2 || scratchCount >= MAX_SCRATCH_FILES) return;
           for (const e of fs.readdirSync(dir, { withFileTypes: true })) {
-            const full = path.join(dir, e.name);
-            const rel = prefix ? `${prefix}/${e.name}` : e.name;
-            if (e.isDirectory()) walkScratch(full, rel, depth + 1);
-            else if (e.isFile()) pushFile(full, rel, "scratch");
+            if (scratchCount >= MAX_SCRATCH_FILES) return;
+            if (e.isDirectory()) {
+              if (!SKIP_SCRATCH_DIRS.has(e.name.toLowerCase())) {
+                walkScratch(path.join(dir, e.name), prefix ? `${prefix}/${e.name}` : e.name, depth + 1);
+              }
+            } else if (e.isFile()) {
+              pushFile(path.join(dir, e.name), prefix ? `${prefix}/${e.name}` : e.name, "scratch");
+            }
           }
         };
         walkScratch(scratchDir, "scratch", 0);
@@ -715,15 +745,34 @@ export function createDesktopTranscriptTools({
     return out;
   }
 
-  function collectMarkdownMediaAndLinks(convId, text, mediaMap, linksMap) {
+  function collectMarkdownMediaAndLinks(convId, text, mediaMap, linksMap, statMemo = null) {
     if (!text) return;
+    const resolveExistingFile = (rawTargetPath) => {
+      const candidates = [rawTargetPath, path.join(brainRoot, convId, rawTargetPath)];
+      for (const c of candidates) {
+        if (!c) continue;
+        if (statMemo && statMemo.has(c)) {
+          if (statMemo.get(c)?.isFile) return c;
+          continue;
+        }
+        try {
+          const st = fs.existsSync(c) ? fs.statSync(c) : null;
+          const isFile = Boolean(st && st.isFile());
+          if (statMemo) statMemo.set(c, { isFile, sizeBytes: isFile ? st.size : 0 });
+          if (isFile) return c;
+        } catch {
+          if (statMemo) statMemo.set(c, { isFile: false, sizeBytes: 0 });
+        }
+      }
+      return "";
+    };
     const imgRx = /!\[([^\]]*)\]\(([^)]+)\)/g;
     let m;
     while ((m = imgRx.exec(text)) !== null) {
       const localPath = fileUriToLocalPath((m[2] || "").trim());
-      const candidate = fs.existsSync(localPath) ? localPath : path.join(brainRoot, convId, localPath);
-      if (fs.existsSync(candidate) && fs.statSync(candidate).isFile()) {
-        const entry = makeMediaEntry(convId, candidate, "", (m[1] || "").trim());
+      const existing = resolveExistingFile(localPath);
+      if (existing) {
+        const entry = makeMediaEntry(convId, existing, "", (m[1] || "").trim(), statMemo);
         if (!mediaMap.has(entry.path)) mediaMap.set(entry.path, entry);
       }
     }
@@ -731,14 +780,13 @@ export function createDesktopTranscriptTools({
     while ((m = localMediaLinkRx.exec(text)) !== null) {
       const rawTarget = (m[2] || "").trim();
       if (/^https?:\/\//i.test(rawTarget) || rawTarget.startsWith("#")) continue;
+      const extHint = path.extname(rawTarget.split(/[?#]/)[0]).toLowerCase();
+      if (!IMAGE_EXTS.has(extHint) && !VIDEO_EXTS.has(extHint) && !AUDIO_EXTS.has(extHint)) continue;
       const localPath = fileUriToLocalPath(rawTarget);
-      const candidate = fs.existsSync(localPath) ? localPath : path.join(brainRoot, convId, localPath);
-      if (fs.existsSync(candidate) && fs.statSync(candidate).isFile()) {
-        const ext = path.extname(candidate).toLowerCase();
-        if (IMAGE_EXTS.has(ext) || VIDEO_EXTS.has(ext) || AUDIO_EXTS.has(ext)) {
-          const entry = makeMediaEntry(convId, candidate, "", (m[1] || "").trim());
-          if (!mediaMap.has(entry.path)) mediaMap.set(entry.path, entry);
-        }
+      const existing = resolveExistingFile(localPath);
+      if (existing) {
+        const entry = makeMediaEntry(convId, existing, "", (m[1] || "").trim(), statMemo);
+        if (!mediaMap.has(entry.path)) mediaMap.set(entry.path, entry);
       }
     }
     const linkRx = /(?<!!)\[([^\]]+)\]\((https?:\/\/[^\s)]+)\)/g;
@@ -986,8 +1034,26 @@ export function createDesktopTranscriptTools({
       afterStep: Number.isFinite(afterStep) ? afterStep : -1,
       recentFullOnly, recentRowWindow, readFullLines: readFullLinesMap,
     });
+    const statMemo = new Map();
     const items = [];
     const allChangesMap = new Map();
+
+    let richStartIdx = 0;
+    if (recentFullOnly && afterStep === -1 && rows.length > recentRowWindow) {
+      let seenTurns = 0;
+      const minWindowStart = Math.max(0, rows.length - recentRowWindow);
+      for (let k = rows.length - 1; k >= 0; k--) {
+        const rk = rows[k];
+        if (!rk) continue;
+        if (rk.type === "USER_INPUT" || (rk.type === "PLANNER_RESPONSE" && (rk.content || (Array.isArray(rk.truncated_fields) && rk.truncated_fields.includes("content"))))) {
+          seenTurns++;
+        }
+        if (k <= minWindowStart && seenTurns >= 28 && (rk.type === "USER_INPUT" || (k > 0 && rows[k - 1]?.type === "PLANNER_RESPONSE" && rows[k - 1]?.content))) {
+          richStartIdx = k;
+          break;
+        }
+      }
+    }
 
     let cumulativeInputTokens = 0, cumulativeOutputTokens = 0, cumulativeCacheTokens = 0;
     let latestInputTokens = 0, latestCacheTokens = 0, latestOutputTokens = 0;
@@ -996,7 +1062,7 @@ export function createDesktopTranscriptTools({
     let lastWasUserOnly = false, lastHadQuestion = false, lastHadPlan = false;
     let hasCompletedTurn = false, hasErrorOrCancel = false, stopReason = "", lastToolDetail = "";
     let lastTurnCancelIdx = -1;
-    for (let j = 0; j < rows.length; j++) {
+    for (let j = Math.max(0, richStartIdx - 20); j < rows.length; j++) {
       const rj = rows[j];
       if (rj?.type === "SYSTEM_MESSAGE" && typeof rj.content === "string"
         && /\b(turn|run|execution|request)\s+(was\s+)?(interrupted|cancelled|canceled|aborted|stopped)\b/i.test(rj.content)
@@ -1029,7 +1095,7 @@ export function createDesktopTranscriptTools({
         resetPending();
         return;
       }
-      if (text) collectMarkdownMediaAndLinks(convId, text, mediaMap, linksMap);
+      if (text) collectMarkdownMediaAndLinks(convId, text, mediaMap, linksMap, statMemo);
       if (stepIndex > afterStep) {
         items.push({
           stepIndex, kind: "assistant", timestamp, model, text: text || "",
@@ -1054,7 +1120,103 @@ export function createDesktopTranscriptTools({
       }
     };
 
-    for (let i = 0; i < rows.length; i++) {
+    let prePendingModel = "";
+    let prePendingTs = "";
+    let prePendingStep = 0;
+    let preHasPending = false;
+    const flushPreStub = (stoppedFlag = false) => {
+      if (!preHasPending && !stoppedFlag) return;
+      items.push({
+        stepIndex: prePendingStep, kind: "assistant", timestamp: prePendingTs, model: prePendingModel, text: "",
+        isLive: false, wasStopped: Boolean(stoppedFlag), activity: null, filesChanged: [], artifacts: [], media: [],
+      });
+      preHasPending = false;
+    };
+
+    for (let i = 0; i < richStartIdx; i++) {
+      const row = rows[i];
+      const stepIdx = typeof row.step_index === "number" ? row.step_index : i;
+      if (row.type === "USER_INPUT") {
+        flushPreStub(true);
+        const text = extractUserRequest(row.content || "");
+        if (text) pushUserItem(stepIdx, row.created_at, "");
+      } else if (row.type === "SYSTEM_MESSAGE" && typeof row.content === "string") {
+        const um = extractSystemMessageAsUser(row.content);
+        if (um) {
+          flushPreStub(true);
+          pushUserItem(stepIdx, row.created_at, "");
+        } else if (/\b(turn|run|execution|request)\s+(was\s+)?(interrupted|cancelled|canceled|aborted|stopped)\b/i.test(row.content) && !row.content.includes("finished with result:")) {
+          hasErrorOrCancel = true;
+          stopReason = "Stopped / interrupted";
+        }
+      } else if (row.type === "PLANNER_RESPONSE") {
+        lastWasUserOnly = false;
+        if (row.model) {
+          const isTieredTrace = /-tiered-/i.test(String(row.model));
+          prePendingModel = isTieredTrace ? (activeModel || "orchestrator") : row.model;
+          if (!isTieredTrace) activeModel = row.model;
+          else if (!activeModel) activeModel = "orchestrator";
+        }
+        if (row.created_at) prePendingTs = row.created_at;
+        prePendingStep = stepIdx;
+        const inTok = Number(row.input_tokens || 0), outTok = Number(row.output_tokens || 0), cacheTok = Number(row.cache_read_tokens || 0);
+        if (inTok + outTok + cacheTok > 0) {
+          latestInputTokens = inTok;
+          latestCacheTokens = cacheTok;
+          latestOutputTokens = outTok;
+          cumulativeInputTokens += inTok;
+          cumulativeOutputTokens += outTok;
+          cumulativeCacheTokens += cacheTok;
+        }
+        const toolCalls = Array.isArray(row.tool_calls) ? row.tool_calls : [];
+        for (let k = 0; k < toolCalls.length; k++) {
+          const tc = toolCalls[k];
+          if (!tc || !tc.name) continue;
+          if (tc.name === "update_focus") {
+            if (tc.args?.focus) latestFocus = String(unquoteArg(tc.args.focus));
+            continue;
+          }
+          if (tc.name === "update_steps") {
+            const parsed = tc.args?.steps ? unquoteArg(tc.args.steps) : null;
+            if (Array.isArray(parsed)) {
+              activeSteps = parsed.map((s) => ({ title: String(s.title || ""), status: String(s.status || "pending") }));
+            }
+            continue;
+          }
+          preHasPending = true;
+          const rawP = tc.args?.Path || tc.args?.AbsolutePath || tc.args?.TargetFile;
+          if (typeof rawP === "string" && rawP) {
+            const p = String(unquoteArg(rawP));
+            if (p) {
+              referencedPaths.add(path.normalize(p));
+              const low = p.toLowerCase();
+              const isEdit = tc.name === "edit_file" || tc.name === "replace_file_content" || tc.name === "multi_replace_file_content" || tc.name === "write_file" || tc.name === "write_to_file";
+              if (low.includes("implementation_plan.md")) lastHadPlan = true;
+              else if (low.includes("walkthrough.md") || isEdit) lastHadPlan = false;
+              if (isEdit && !low.includes("\\brain\\") && !low.includes("/brain/")) {
+                if (!allChangesMap.has(p)) {
+                  allChangesMap.set(p, { path: p, name: path.basename(p), added: 0, removed: 0, diffs: [] });
+                }
+              }
+            }
+          }
+        }
+        const hasBody = Boolean((row.content && String(row.content).trim()) || (Array.isArray(row.truncated_fields) && row.truncated_fields.includes("content")));
+        if (row.thinking && String(row.thinking).trim()) preHasPending = true;
+        if (hasBody) {
+          hasCompletedTurn = true;
+          hasErrorOrCancel = false;
+          stopReason = "";
+          preHasPending = true;
+          flushPreStub(false);
+        }
+      }
+    }
+    if (richStartIdx > 0 && preHasPending) {
+      flushPreStub(false);
+    }
+
+    for (let i = richStartIdx; i < rows.length; i++) {
       const row = rows[i];
       const stepIdx = typeof row.step_index === "number" ? row.step_index : i;
       const fullRow = fullMap.get(stepIdx);
@@ -1217,9 +1379,12 @@ export function createDesktopTranscriptTools({
       if (!stopReason) stopReason = lastWasUserOnly ? "Stopped before replying" : "Stopped / interrupted";
     }
 
+    let scannedDocs = 0;
     for (const a of artifacts) {
+      if (recentFullOnly && a.location !== "artifact") continue;
       if ((a.kind === "doc" || a.kind === "plan" || a.kind === "walkthrough" || a.kind === "task") && a.sizeBytes <= 256 * 1024) {
-        try { collectMarkdownMediaAndLinks(convId, fs.readFileSync(a.path, "utf8"), mediaMap, linksMap); } catch {}
+        if (++scannedDocs > 12) break;
+        try { collectMarkdownMediaAndLinks(convId, fs.readFileSync(a.path, "utf8"), mediaMap, linksMap, statMemo); } catch {}
       }
     }
     for (const me of mediaMap.values()) referencedPaths.add(path.normalize(me.path));

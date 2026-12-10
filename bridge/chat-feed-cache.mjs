@@ -1,6 +1,6 @@
 // Request-driven cache. One in-flight read per source and bounded memory; no timer polling.
 export function createChatFeedCache({ freshMs = 4500, staleMs = 120000, retryMs = 8000,
-  budgetMs = 1000, staleWaitMs = null, limit = 16, now = () => performance.now() } = {}) {
+  budgetMs = 1000, staleWaitMs = null, limit = 16, now = () => performance.now(), onRefresh = null } = {}) {
   const slots = new Map();
   async function read(key, load) {
     let slot = slots.get(key);
@@ -20,10 +20,14 @@ export function createChatFeedCache({ freshMs = 4500, staleMs = 120000, retryMs 
     if (!slot.dirty && t - slot.savedAt < freshMs) return { available: true, delayed: false, data: slot.saved };
     if (!slot.pending && (slot.dirty || t >= slot.retryAt)) {
       slot.dirty = false;
+      const hadSaved = slot.saved !== null && (t - slot.savedAt < staleMs);
       slot.pending = Promise.resolve().then(load).then(data => {
         slot.saved = data;
         slot.savedAt = now();
         slot.dirty = false;
+        if (hadSaved && typeof onRefresh === "function") {
+          try { onRefresh(key, data); } catch {}
+        }
         return { available: true, delayed: false, data };
       }, () => {
         slot.retryAt = now() + retryMs;
@@ -33,6 +37,9 @@ export function createChatFeedCache({ freshMs = 4500, staleMs = 120000, retryMs 
     if (!slot.pending) return cached(false);
     const hasSaved = slot.saved !== null && (t - slot.savedAt < staleMs);
     const waitMs = hasSaved ? Math.min(budgetMs, staleWaitMs ?? 350) : budgetMs;
+    if (hasSaved && waitMs <= 0) {
+      return cached(true);
+    }
     let timer;
     try {
       return await Promise.race([

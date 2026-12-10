@@ -190,7 +190,7 @@ public final class BridgeMonitorService extends Service {
                             }
                         }
                     });
-                    long lastPollMs = 0L;
+                    long lastPollMs = System.currentTimeMillis() - 22_500L;
                     while (!stopped && !sseDropped[0] && isEnabled(this)) {
                         long now = System.currentTimeMillis();
                         if (now - lastPollMs >= 25_000L) {

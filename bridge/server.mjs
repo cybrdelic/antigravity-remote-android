@@ -53,7 +53,16 @@ import {
 } from "./workspace-files.mjs";
 
 const execFileAsync = promisify(execFile);
-const readChatFeed = createChatFeedCache({ freshMs: 25_000, budgetMs: 3500, staleWaitMs: 450 });
+let sseHub = null;
+const readChatFeed = createChatFeedCache({
+  freshMs: 25_000,
+  budgetMs: 3500,
+  staleWaitMs: 0,
+  onRefresh: (key) => {
+    const scope = String(key || "").split(":")[0] || "";
+    sseHub?.emit?.("conversations_dirty", scope ? { scope } : {});
+  },
+});
 const acpManager = new AcpManager({ onEvent: (ev) => handleBridgeEvent(ev) });
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const HOME_DIR = os.homedir();
@@ -165,7 +174,7 @@ if (nativeHistoryConfig.claudeEnabled === true) {
 
 const messageQueue = new MessageQueueManager();
 const queueDrainCooldown = new Map();
-const sseHub = buildSseHub({ heartbeatMs: 12000, coalesceMs: 200 });
+sseHub = buildSseHub({ heartbeatMs: 12000, coalesceMs: 200 });
 const feedCoordinator = createFeedCoordinator({
   readChatFeed,
   sseHub,
@@ -210,6 +219,10 @@ feedCoordinator.watchDirectory({
   scopePrefix: "claude:",
   emitTranscriptDirty: false,
   delayMs: 320,
+  onChange: () => {
+    claudeManager?.listCache?.clear();
+    claudeManager?.invalidateTranscript?.();
+  },
 });
 
 feedCoordinator.watchDirectory({
@@ -217,6 +230,9 @@ feedCoordinator.watchDirectory({
   scopePrefix: "codex:",
   emitTranscriptDirty: false,
   delayMs: 320,
+  onChange: () => {
+    codexManager?.invalidateTranscript?.();
+  },
 });
 
 const codexManager = new CodexManager({
@@ -1056,40 +1072,71 @@ function computeTranscriptEtag(id, payload, extraKey = "") {
 }
 
 function compactTranscriptTurns(payload) {
-  const items = Array.isArray(payload?.items) ? payload.items : [];
-  if (!items.length) return payload;
+  if (!payload || typeof payload !== "object") return payload;
+  const items = Array.isArray(payload.items) ? payload.items : [];
   const tailKeepStart = Math.max(0, items.length - 2);
   const clipStr = (v, n) => (v ? String(v).slice(0, n) : "");
   const compactItems = items.map((it, idx) => {
     const inTail = idx >= tailKeepStart;
     const fc = Array.isArray(it.filesChanged)
-      ? it.filesChanged.map((f) => ({ ...f, diff: clipStr(f.diff, inTail ? 2400 : 160) }))
+      ? it.filesChanged.slice(0, inTail ? 24 : 10).map((f) => ({ ...f, diff: clipStr(f.diff, inTail ? 2000 : 120) }))
       : it.filesChanged;
     const act = it.activity
       ? {
           ...it.activity,
           thoughts: Array.isArray(it.activity.thoughts)
-            ? it.activity.thoughts.map((t) => (inTail ? clipStr(t, 1600) : clipStr(t, 160)))
+            ? it.activity.thoughts.slice(-12).map((t) => (inTail ? clipStr(t, 1600) : clipStr(t, 160)))
             : [],
           steps: Array.isArray(it.activity.steps)
             ? it.activity.steps.map((s) => {
                 const liveStep = inTail && (s.status === "RUNNING" || s.status === "DAEMON" || s.status === "WAITING");
                 return {
                   ...s,
-                  args: clipStr(s.args, liveStep ? 3000 : (inTail ? 1000 : 120)),
-                  output: clipStr(s.output, liveStep ? 4000 : (inTail ? 1400 : 120)),
-                  diffSnippet: clipStr(s.diffSnippet, liveStep ? 3000 : (inTail ? 1400 : 160)),
+                  args: clipStr(s.args, liveStep ? 2400 : (inTail ? 900 : 120)),
+                  output: clipStr(s.output, liveStep ? 3200 : (inTail ? 1200 : 120)),
+                  diffSnippet: clipStr(s.diffSnippet, liveStep ? 2400 : (inTail ? 1200 : 140)),
                 };
               })
             : [],
         }
       : it.activity;
-    return { ...it, filesChanged: fc, activity: act };
+    const clippedText = typeof it.text === "string" && it.text.length > (inTail ? 48000 : 14000)
+      ? it.text.slice(0, inTail ? 48000 : 14000) + "\n…(truncated)"
+      : it.text;
+    return { ...it, text: clippedText, filesChanged: fc, activity: act };
   });
-  const bg = Array.isArray(payload.backgroundTasks)
-    ? payload.backgroundTasks.map((b) => ({ ...b, output: b.output ? String(b.output).slice(0, 400) : "" }))
-    : payload.backgroundTasks;
-  return { ...payload, items: compactItems, backgroundTasks: bg };
+  let bg = payload.backgroundTasks;
+  if (Array.isArray(bg) && bg.length > 0) {
+    const activeBg = bg.filter((b) => b && (b.status === "RUNNING" || b.status === "DAEMON"));
+    const recentBg = bg.slice(-30);
+    const mergedBg = [];
+    const seenBg = new Set();
+    for (const b of [...activeBg, ...recentBg]) {
+      const k = b?.taskId || mergedBg.length;
+      if (!seenBg.has(k)) {
+        seenBg.add(k);
+        mergedBg.push({ ...b, output: b?.output ? String(b.output).slice(0, 400) : "" });
+      }
+      if (mergedBg.length >= 30) break;
+    }
+    bg = mergedBg;
+  }
+  const filesChanged = Array.isArray(payload.filesChanged)
+    ? payload.filesChanged.slice(0, 48).map((f, idx) => ({
+        ...f,
+        diff: idx < 20 ? clipStr(f.diff, 1600) : "",
+      }))
+    : payload.filesChanged;
+  const media = Array.isArray(payload.media) && payload.media.length > 48
+    ? payload.media.slice(-48)
+    : payload.media;
+  const links = Array.isArray(payload.links) && payload.links.length > 40
+    ? payload.links.slice(-40)
+    : payload.links;
+  const artifacts = Array.isArray(payload.artifacts) && payload.artifacts.length > 48
+    ? payload.artifacts.slice(0, 48)
+    : payload.artifacts;
+  return { ...payload, items: compactItems, backgroundTasks: bg, filesChanged, media, links, artifacts };
 }
 
 function sendTranscriptResp(res, req, id, payload, { cacheKey = "", allowEtag = true, compact = false, onCache = null } = {}) {
@@ -1173,7 +1220,9 @@ async function handleListConversations(req, res, url) {
         return { rows: [...active.rows, ...arch.rows], nextCursors: { claude: active.nextCursor || "" } };
       })]);
     }
-    reads.push(["Local history", readChatFeed("legacy", () => providerHistory.list())]);
+    if (Array.isArray(config.providerHistory?.transcripts) && config.providerHistory.transcripts.length > 0) {
+      reads.push(["Local history", readChatFeed("legacy", () => providerHistory.list())]);
+    }
   } else {
     reads.push(["Local history", readChatFeed(`native:${view}`, async () => {
       const merged = await nativeProviderHistory.mergedFirstPage(providerHistory);

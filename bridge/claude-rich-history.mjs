@@ -749,7 +749,13 @@ export function claudeRichItems(entries, conversationId, pool, { includeSidechai
     return item;
   };
 
+  const localMediaMemo = new Map();
   const resolveLocalMediaEntry = (rawPath, caption = "") => {
+    const mKey = `${String(rawPath || "")}|${String(caption || "")}`;
+    if (localMediaMemo.has(mKey)) {
+      const cached = localMediaMemo.get(mKey);
+      return cached ? pushTopMedia(cached) : null;
+    }
     const entry = resolveLocalMediaFileEntry({
       rawPath,
       caption,
@@ -757,6 +763,7 @@ export function claudeRichItems(entries, conversationId, pool, { includeSidechai
       baseDirs: cwd ? [cwd] : [],
       referencedPaths,
     });
+    localMediaMemo.set(mKey, entry || null);
     return entry ? pushTopMedia(entry) : null;
   };
 

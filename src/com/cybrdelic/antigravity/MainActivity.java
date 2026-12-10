@@ -181,6 +181,9 @@ public class MainActivity extends Activity implements SheetsController.Host {
     private final AtomicBoolean transcriptFetchInFlight = new AtomicBoolean(false);
     private volatile String transcriptFetchQueuedId = null;
     private volatile boolean transcriptScrollQueued = false;
+    private volatile boolean sseConnected = false;
+    private long createdAtMs = 0L;
+    private boolean startupMetaLoaded = false;
     private ConnectivityManager.NetworkCallback connectivityCallback;
     private final Runnable networkRecoveryDebounce = this::onNetworkRecoveryTriggered;
     private String pendingUploadConvId = null;
@@ -365,10 +368,13 @@ public class MainActivity extends Activity implements SheetsController.Host {
                 boolean running = wasOpenConvRunning || (activeTranscript != null
                     && (activeTranscript.isWorking || "running".equals(activeTranscript.derivedState)
                     || (activeTranscript.conversation != null && activeTranscript.conversation.isRunning())));
-                main.postDelayed(this, running ? 1000L : 4200L);
+                long delay = sseConnected ? (running ? 8000L : 15000L) : (running ? 1400L : 4200L);
+                main.postDelayed(this, delay);
             } else {
                 fetchConversations(false);
-                main.postDelayed(this, anyHomeConversationActive() ? 1500L : 3500L);
+                boolean active = anyHomeConversationActive();
+                long delay = sseConnected ? (active ? 9000L : 16000L) : (active ? 1800L : 3500L);
+                main.postDelayed(this, delay);
             }
         }
     };
@@ -426,6 +432,7 @@ public class MainActivity extends Activity implements SheetsController.Host {
         String savedFilter = prefs.getString("listFilter", "all");
         if (savedFilter != null && !savedFilter.isEmpty()) listFilter = savedFilter;
 
+        createdAtMs = android.os.SystemClock.elapsedRealtime();
         theme = new Theme(themeId, accentId);
         applyKeepAwakeFlag();
         buildUi();
@@ -437,10 +444,6 @@ public class MainActivity extends Activity implements SheetsController.Host {
         if (BridgeMonitorService.isEnabled(this)) {
             BridgeMonitorService.syncServiceState(this, true);
         }
-        netExec.execute(() -> {
-            try { api.getProviderModels(false); } catch (Exception e) { Log.w("CybrRemote", "Initial model preload failed: " + e.getMessage()); }
-            loadProviderSettings(null);
-        });
     }
 
     private void registerConnectivityMonitor() {
@@ -552,17 +555,23 @@ public class MainActivity extends Activity implements SheetsController.Host {
         resumed = true;
         api.onConnectivityChanged();
         if (giBackdrop != null) giBackdrop.setPaused(false);
-        startSseStream();
+        boolean coldBooting = !hasCompletedAnyFetch
+            && (android.os.SystemClock.elapsedRealtime() - createdAtMs) < 1200L;
+        if (!coldBooting) {
+            startSseStream();
+        }
         main.removeCallbacks(pollRunnable);
-        if ("Offline".equals(api.getActiveLabel()) || !listError.isEmpty()) {
-            reconnectBridgeNow(false);
-        } else {
-            fetchConversations(false);
-            if (inChatScreen && openConvId != null) {
-                fetchTranscript(openConvId, false);
+        if (!coldBooting) {
+            if ("Offline".equals(api.getActiveLabel()) || !listError.isEmpty()) {
+                reconnectBridgeNow(false);
+            } else {
+                fetchConversations(false);
+                if (inChatScreen && openConvId != null) {
+                    fetchTranscript(openConvId, false);
+                }
             }
         }
-        main.postDelayed(pollRunnable, 1600L);
+        main.postDelayed(pollRunnable, sseConnected ? 8000L : 2200L);
     }
 
     @Override
@@ -972,9 +981,9 @@ public class MainActivity extends Activity implements SheetsController.Host {
                 giBackdrop.setScrollParallax(scrollY);
             }
             if (!inChatScreen) {
-                if (homeTopBlur != null) homeTopBlur.requestRefresh();
-                if (homeBottomBlur != null) homeBottomBlur.requestRefresh();
-                if (homeQuickLens != null) homeQuickLens.requestRefresh();
+                if (homeTopBlur != null) homeTopBlur.notifyScrollMoved();
+                if (homeBottomBlur != null) homeBottomBlur.notifyScrollMoved();
+                if (homeQuickLens != null) homeQuickLens.notifyScrollMoved();
             }
         });
         screen.addView(homeScroll, matchFrame());
@@ -2280,10 +2289,10 @@ public class MainActivity extends Activity implements SheetsController.Host {
                 giBackdrop.setScrollParallax(scrollY);
             }
             if (inChatScreen) {
-                if (chatTopBlur != null) chatTopBlur.requestRefresh();
-                if (chatBottomBlur != null) chatBottomBlur.requestRefresh();
-                if (chatComposerLens != null) chatComposerLens.requestRefresh();
-                if (chatScrollOrbLens != null) chatScrollOrbLens.requestRefresh();
+                if (chatTopBlur != null) chatTopBlur.notifyScrollMoved();
+                if (chatBottomBlur != null) chatBottomBlur.notifyScrollMoved();
+                if (chatComposerLens != null) chatComposerLens.notifyScrollMoved();
+                if (chatScrollOrbLens != null) chatScrollOrbLens.notifyScrollMoved();
             }
             if (openConvId == null || chatStreamCol == null) {
                 FlipAnimator.popHide(scrollDownBtn, dp(12));
@@ -5228,12 +5237,6 @@ public class MainActivity extends Activity implements SheetsController.Host {
         loadingList = true;
         transcriptExec.execute(() -> {
             try {
-                if (!api.isLastAgyInstalled()) {
-                    try { api.checkHealth(); } catch (Exception e) { Log.w("CybrRemote", "checkHealth precheck failed: " + e.getMessage()); }
-                }
-                if (api.getCachedProviderModels() == null) {
-                    try { api.getProviderModels(false); } catch (Exception e) { Log.w("CybrRemote", "getProviderModels precheck failed: " + e.getMessage()); }
-                }
                 final List<Models.ConversationItem> active = api.listConversations(false);
                 final List<Models.ConversationItem> arch = "archived".equals(listFilter)
                     ? api.listConversations(true) : archivedConversations;
@@ -5292,7 +5295,26 @@ public class MainActivity extends Activity implements SheetsController.Host {
                     updateHomeConnState();
                     updateFilterStrip();
                     renderHomeList();
-                    schedulePrewarmTopChats();
+                    if (!startupMetaLoaded) {
+                        startupMetaLoaded = true;
+                        if (resumed && activeSse == null) {
+                            startSseStream();
+                        }
+                        netExec.execute(() -> {
+                            if (!api.isLastAgyInstalled()) {
+                                try { api.checkHealth(); } catch (Exception e) { Log.w("CybrRemote", "Startup health check failed: " + e.getMessage()); }
+                            }
+                            if (api.getCachedProviderModels() == null) {
+                                try {
+                                    api.getProviderModels(false);
+                                    main.post(() -> { if (!destroyed) syncComposerLabels(); });
+                                } catch (Exception e) {
+                                    Log.w("CybrRemote", "Initial model preload failed: " + e.getMessage());
+                                }
+                            }
+                            loadProviderSettings(null);
+                        });
+                    }
                     if (listFetchQueued) {
                         listFetchQueued = false;
                         fetchConversations(false);
@@ -5307,6 +5329,9 @@ public class MainActivity extends Activity implements SheetsController.Host {
                     listError = e.getMessage() != null ? e.getMessage() : "Connection failed";
                     updateHomeConnState();
                     renderHomeList();
+                    if (resumed && activeSse == null) {
+                        startSseStream();
+                    }
                     if (listFetchQueued) {
                         listFetchQueued = false;
                         fetchConversations(false);
@@ -5317,28 +5342,7 @@ public class MainActivity extends Activity implements SheetsController.Host {
     }
 
     private void schedulePrewarmTopChats() {
-        if (destroyed || inChatScreen) return;
-        final List<String> toWarm = new ArrayList<>();
-        int scanned = 0;
-        for (Models.ConversationItem c : conversations) {
-            if (c.archived || c.id.isEmpty() || c.id.startsWith("_pending_")) continue;
-            if (++scanned > 3) break;
-            if (c.isRunning() || prewarmedConvKeys.contains(c.id)) continue;
-            prewarmedConvKeys.add(c.id);
-            toWarm.add(c.id);
-            if (toWarm.size() >= 2) break;
-        }
-        if (toWarm.isEmpty()) return;
-        prewarmExec.execute(() -> {
-            for (String id : toWarm) {
-                if (destroyed || inChatScreen) return;
-                try {
-                    api.getTranscript(id, -1);
-                } catch (Exception e) {
-                    Log.w("CybrRemote", "Prewarm transcript failed for " + id + ": " + e.getMessage());
-                }
-            }
-        });
+        // Transcripts load on-demand to avoid startup/home-scroll memory, CPU, and network contention.
     }
 
     private void fetchTranscript(final String convId, final boolean scrollOnInitial) {
@@ -5780,9 +5784,9 @@ public class MainActivity extends Activity implements SheetsController.Host {
     @Override public void onBackdropBlurProgress(float progress) {
         if (contentStage == null) return;
         float p = Math.max(0f, Math.min(1f, progress));
-        float maxR = "subtle".equals(glassMode) ? dp(6) : dp(12);
-        float targetPx = Math.round(p * maxR * 2f) / 2f;
-        if (Build.VERSION.SDK_INT >= 31 && Math.abs(targetPx - lastBlurPx) >= 0.4f) {
+        float maxR = "subtle".equals(glassMode) ? dp(6) : dp(10);
+        float targetPx = Math.round(p * maxR);
+        if (Build.VERSION.SDK_INT >= 31 && (Math.abs(targetPx - lastBlurPx) >= 1.0f || (targetPx <= 0.5f && lastBlurPx > 0.5f))) {
             lastBlurPx = targetPx;
             if (targetPx <= 0.5f) {
                 contentStage.setRenderEffect(null);
@@ -6794,6 +6798,33 @@ public class MainActivity extends Activity implements SheetsController.Host {
         }
     };
 
+    private boolean transcriptSseRefreshPending = false;
+    private long lastTranscriptSseRefreshMs = 0L;
+    private final Runnable transcriptSseRefreshRunnable = () -> {
+        transcriptSseRefreshPending = false;
+        if (!destroyed && resumed && inChatScreen && openConvId != null) {
+            lastTranscriptSseRefreshMs = System.currentTimeMillis();
+            fetchTranscript(openConvId, false);
+        }
+    };
+
+    private void scheduleTranscriptSseRefresh() {
+        if (destroyed || !resumed || !inChatScreen || openConvId == null) return;
+        long now = System.currentTimeMillis();
+        long elapsed = now - lastTranscriptSseRefreshMs;
+        if (elapsed >= 180L) {
+            main.removeCallbacks(transcriptSseRefreshRunnable);
+            transcriptSseRefreshPending = false;
+            lastTranscriptSseRefreshMs = now;
+            fetchTranscript(openConvId, false);
+            return;
+        }
+        if (!transcriptSseRefreshPending) {
+            transcriptSseRefreshPending = true;
+            main.postDelayed(transcriptSseRefreshRunnable, Math.max(80L, 180L - elapsed));
+        }
+    }
+
     private void scheduleHomeListSseRefresh(boolean immediate) {
         if (destroyed || !resumed || inChatScreen) return;
         long now = System.currentTimeMillis();
@@ -6823,6 +6854,7 @@ public class MainActivity extends Activity implements SheetsController.Host {
                 if (destroyed || !resumed) return;
                 main.post(() -> {
                     if (destroyed || !resumed) return;
+                    sseConnected = true;
                     if (!listError.isEmpty()) {
                         listError = "";
                         updateHomeConnState();
@@ -6836,6 +6868,9 @@ public class MainActivity extends Activity implements SheetsController.Host {
                         fetchConversationCommands(openConvId);
                     } else if ("turn_completed".equals(eventType)) {
                         if (inChatScreen && openConvId != null && (evConv.isEmpty() || evConv.equals(openConvId))) {
+                            main.removeCallbacks(transcriptSseRefreshRunnable);
+                            transcriptSseRefreshPending = false;
+                            lastTranscriptSseRefreshMs = System.currentTimeMillis();
                             fetchTranscript(openConvId, false);
                         }
                         if (!evConv.isEmpty() && (!inChatScreen || !evConv.equals(openConvId))) {
@@ -6846,6 +6881,9 @@ public class MainActivity extends Activity implements SheetsController.Host {
                         }
                     } else if ("permission_request".equals(eventType)) {
                         if (inChatScreen && openConvId != null && (evConv.isEmpty() || evConv.equals(openConvId))) {
+                            main.removeCallbacks(transcriptSseRefreshRunnable);
+                            transcriptSseRefreshPending = false;
+                            lastTranscriptSseRefreshMs = System.currentTimeMillis();
                             fetchTranscript(openConvId, false);
                         } else if (!inChatScreen) {
                             if (!evConv.isEmpty()) unreadFinishedIds.remove(evConv);
@@ -6853,7 +6891,7 @@ public class MainActivity extends Activity implements SheetsController.Host {
                         }
                     } else if ("transcript_dirty".equals(eventType)) {
                         if (inChatScreen && openConvId != null && (evConv.isEmpty() || evConv.equals(openConvId))) {
-                            fetchTranscript(openConvId, false);
+                            scheduleTranscriptSseRefresh();
                         } else if (!inChatScreen) {
                             scheduleHomeListSseRefresh(false);
                         }
@@ -6868,6 +6906,7 @@ public class MainActivity extends Activity implements SheetsController.Host {
             @Override
             public void onDisconnected(Exception error) {
                 if (destroyed || !resumed) return;
+                sseConnected = false;
                 main.removeCallbacks(sseReconnectRunnable);
                 main.postDelayed(sseReconnectRunnable, 4000L);
             }
@@ -6875,8 +6914,11 @@ public class MainActivity extends Activity implements SheetsController.Host {
     }
 
     private void stopSseStream() {
+        sseConnected = false;
         main.removeCallbacks(homeListSseRefreshRunnable);
         homeListSseRefreshPending = false;
+        main.removeCallbacks(transcriptSseRefreshRunnable);
+        transcriptSseRefreshPending = false;
         ApiClient.SseSubscription sub = activeSse;
         activeSse = null;
         if (sub != null) {

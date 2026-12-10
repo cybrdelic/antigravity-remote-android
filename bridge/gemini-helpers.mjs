@@ -202,7 +202,7 @@ export function isLsConnectionError(err) {
   );
 }
 
-function lruPut(map, key, value, maxEntries = 16) {
+function lruPut(map, key, value, maxEntries = 32) {
   if (map.has(key)) map.delete(key);
   map.set(key, value);
   if (map.size > maxEntries) {
@@ -296,7 +296,7 @@ export function readDesktopLogIncremental({
           }
         }
       }
-      if (cacheMap) lruPut(cacheMap, convId, entry, 16);
+      if (cacheMap) lruPut(cacheMap, convId, entry, 32);
     } else {
       const fullBuf = Buffer.allocUnsafe(st.size);
       const totalRead = fs.readSync(fd, fullBuf, 0, st.size, 0);
@@ -322,7 +322,7 @@ export function readDesktopLogIncremental({
           for (const [k, v] of temp.taskDoneMap.entries()) ephemeralTaskDone.push([k, v]);
         }
       }
-      if (cacheMap) lruPut(cacheMap, convId, entry, 16);
+      if (cacheMap) lruPut(cacheMap, convId, entry, 32);
     }
   } finally {
     fs.closeSync(fd);

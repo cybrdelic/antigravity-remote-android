@@ -96,6 +96,7 @@ final class GiBackdropView extends View {
 
     private float intensity = 1.0f;
     private float scrollY = 0f;
+    private float lastDrawnScrollY = Float.NaN;
     private float targetActive = 0f;
     private float activeBoost = 0f;
     private float touchX = 0f;
@@ -129,6 +130,11 @@ final class GiBackdropView extends View {
         }
     }
 
+    @Override
+    public boolean hasOverlappingRendering() {
+        return false;
+    }
+
     void applyTheme(Theme theme) {
         if (theme == null) return;
         this.bgColor = theme.BG;
@@ -147,10 +153,17 @@ final class GiBackdropView extends View {
 
     void setScrollParallax(float scrollY) {
         this.scrollY = scrollY;
+        if (Float.isNaN(lastDrawnScrollY) || Math.abs(scrollY - lastDrawnScrollY) >= 48f) {
+            if (!paused && isAttachedToWindow() && isShown()) invalidate();
+        }
     }
 
     void setAgentActive(boolean active) {
-        this.targetActive = active ? 1f : 0f;
+        float next = active ? 1f : 0f;
+        if (Math.abs(next - this.targetActive) > 0.01f) {
+            this.targetActive = next;
+            if (!paused && isAttachedToWindow() && isShown()) invalidate();
+        }
     }
 
     void setTouchPoint(float x, float y, boolean down) {
@@ -186,18 +199,8 @@ final class GiBackdropView extends View {
     }
 
     void drawStaticInto(Canvas canvas) {
-        int w = getWidth();
-        int h = getHeight();
-        if (w <= 0 || h <= 0) {
-            canvas.drawColor(bgColor);
-            return;
-        }
-        float effectiveIntensity = intensity * (pureBlack ? 0.45f : 1.0f);
-        if (effectiveIntensity <= 0.01f) {
-            canvas.drawColor(bgColor);
-            return;
-        }
-        renderLayer(canvas, w, h, SystemClock.uptimeMillis(), effectiveIntensity);
+        // Fast low-frequency tint backing for blurred surfaces (blur smears away fine noise anyway)
+        canvas.drawColor(bgColor);
     }
 
     @Override
@@ -209,12 +212,15 @@ final class GiBackdropView extends View {
         long now = SystemClock.uptimeMillis();
         float dt = lastDrawMs > 0 ? Math.min(0.05f, (now - lastDrawMs) / 1000f) : 0.016f;
         lastDrawMs = now;
+        lastDrawnScrollY = scrollY;
 
-        activeBoost += (targetActive - activeBoost) * Math.min(1f, dt * 3.5f);
+        activeBoost += (targetActive - activeBoost) * Math.min(1f, dt * 4.5f);
+        if (Math.abs(targetActive - activeBoost) <= 0.01f) activeBoost = targetActive;
         if (touchDown) {
             touchStrength = Math.min(1f, touchStrength + dt * 6f);
         } else {
-            touchStrength = Math.max(0f, touchStrength - dt * 2.8f);
+            touchStrength = Math.max(0f, touchStrength - dt * 3.5f);
+            if (touchStrength <= 0.01f) touchStrength = 0f;
         }
 
         float effectiveIntensity = intensity * (pureBlack ? 0.45f : 1.0f);
@@ -223,11 +229,18 @@ final class GiBackdropView extends View {
             return;
         }
 
-        renderLayer(canvas, w, h, now, effectiveIntensity);
+        // Render low-frequency ambient lighting at 0.25x resolution (~16x fewer fragment shader pixels)
+        final float giScale = 0.25f;
+        int sw = Math.max(2, Math.round(w * giScale));
+        int sh = Math.max(2, Math.round(h * giScale));
+        int save = canvas.save();
+        canvas.scale(w / (float) sw, h / (float) sh);
+        renderLayer(canvas, sw, sh, now, effectiveIntensity);
+        canvas.restoreToCount(save);
 
-        if (!paused && isShown()) {
-            // 15fps gentle ambient drift when static, 60fps during interactive touch glow
-            postDelayed(tickRunnable, touchStrength > 0.02f ? 16L : 66L);
+        boolean animating = touchDown || touchStrength > 0.01f || Math.abs(targetActive - activeBoost) > 0.01f;
+        if (!paused && isShown() && animating) {
+            postOnAnimation(tickRunnable);
         }
     }
 
@@ -238,7 +251,9 @@ final class GiBackdropView extends View {
                 runtimeShader.setFloatUniform("uResolution", (float) w, (float) h);
                 runtimeShader.setFloatUniform("uTime", tSec);
                 runtimeShader.setFloatUniform("uScroll", scrollY);
-                runtimeShader.setFloatUniform("uTouch", touchX > 0f ? touchX : w * 0.5f, touchY > 0f ? touchY : h * 0.5f);
+                float touchScale = w / Math.max(1f, (float) getWidth());
+                runtimeShader.setFloatUniform("uTouch", touchX > 0f ? touchX * touchScale : w * 0.5f,
+                    touchY > 0f ? touchY * touchScale : h * 0.5f);
                 runtimeShader.setFloatUniform("uTouchStrength", touchStrength);
                 runtimeShader.setFloatUniform("uActiveBoost", activeBoost);
                 runtimeShader.setFloatUniform("uIntensity", effectiveIntensity);

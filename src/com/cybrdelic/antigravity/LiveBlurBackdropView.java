@@ -4,7 +4,9 @@ import android.content.Context;
 import android.graphics.Canvas;
 import android.graphics.ColorMatrix;
 import android.graphics.ColorMatrixColorFilter;
+import android.graphics.RecordingCanvas;
 import android.graphics.RenderEffect;
+import android.graphics.RenderNode;
 import android.graphics.RuntimeShader;
 import android.graphics.Shader;
 import android.os.Build;
@@ -15,10 +17,11 @@ import android.widget.ScrollView;
 
 /**
  * Live hardware-accelerated backdrop blur surface placed behind floating Liquid Glass bars.
- * Captures the underlying GI backdrop and scrolling container on demand, boosts vibrancy,
- * runs GPU RenderEffect blur, and feathers the inner edge seamlessly with AGSL on API 33+.
+ * Captures the underlying backdrop into a cached downscaled RenderNode (API 31+) only when scroll
+ * or content geometry changes, avoiding redundant draw commands and running GPU blur at ~1/9th pixels.
  */
 final class LiveBlurBackdropView extends View {
+    private static final float BLUR_DOWNSCALE = 0.35f;
     private static final String AGSL_FEATHER =
         "uniform shader uContent;\n" +
         "uniform float2 uResolution;\n" +
@@ -43,16 +46,21 @@ final class LiveBlurBackdropView extends View {
     private float blurRadiusPx = 28f;
     private float appliedBlurPx = -1f;
     private boolean drawing = false;
+    private boolean nodeDirty = true;
 
     private final int[] selfLoc = new int[2];
     private final int[] srcLoc = new int[2];
     private final int[] vpLoc = new int[2];
     private RuntimeShader featherShader;
+    private RenderNode backdropNode;
     private int lastShaderW = -1;
     private int lastShaderH = -1;
+    private int cachedNodeW = -1;
+    private int cachedNodeH = -1;
     private int lastDrawnScrollY = Integer.MIN_VALUE;
     private int lastDrawnWinY = Integer.MIN_VALUE;
     private int lastDrawnContentH = Integer.MIN_VALUE;
+    private long lastRecordAtMs = 0L;
     private boolean preDrawAttached = false;
 
     static boolean hasBackdropMoved(View hostView, View scrollSource, int[] srcLoc,
@@ -65,7 +73,7 @@ final class LiveBlurBackdropView extends View {
         int sy = scrollSource.getScrollY();
         int wy = srcLoc[1];
         int ch = target.getHeight();
-        return sy != lastScrollY || wy != lastWinY || ch != lastContentH;
+        return Math.abs(sy - lastScrollY) >= 4 || Math.abs(wy - lastWinY) >= 4 || ch != lastContentH;
     }
 
     static void drawBackdropSlice(Canvas canvas, View hostView, int viewW, int viewH,
@@ -126,6 +134,7 @@ final class LiveBlurBackdropView extends View {
         public boolean onPreDraw() {
             if (!drawing && hasBackdropMoved(LiveBlurBackdropView.this, scrollSource, srcLoc,
                     lastDrawnScrollY, lastDrawnWinY, lastDrawnContentH)) {
+                nodeDirty = true;
                 invalidate();
             }
             return true;
@@ -135,6 +144,9 @@ final class LiveBlurBackdropView extends View {
     LiveBlurBackdropView(Context ctx) {
         super(ctx);
         setWillNotDraw(false);
+        if (Build.VERSION.SDK_INT >= 31) {
+            backdropNode = new RenderNode("cybr-live-blur");
+        }
         if (Build.VERSION.SDK_INT >= 33) {
             try {
                 featherShader = new RuntimeShader(AGSL_FEATHER);
@@ -144,12 +156,18 @@ final class LiveBlurBackdropView extends View {
         }
     }
 
+    @Override
+    public boolean hasOverlappingRendering() {
+        return false;
+    }
+
     void setSources(GiBackdropView gi, View scrollContent, boolean fadeBottomEdge) {
         this.giSource = gi;
         this.scrollSource = scrollContent;
         this.fadeBottomEdge = fadeBottomEdge;
         this.appliedBlurPx = -1f;
         this.lastShaderW = -1;
+        this.nodeDirty = true;
         updateRenderEffect(getWidth(), getHeight());
         invalidate();
     }
@@ -159,12 +177,21 @@ final class LiveBlurBackdropView extends View {
         if (Math.abs(clamped - blurRadiusPx) >= 0.4f) {
             blurRadiusPx = clamped;
             appliedBlurPx = -1f;
+            nodeDirty = true;
             updateRenderEffect(getWidth(), getHeight());
             invalidate();
         }
     }
 
     void requestRefresh() {
+        if (!drawing && getVisibility() == VISIBLE && isAttachedToWindow()) {
+            nodeDirty = true;
+            lastRecordAtMs = 0L;
+            invalidate();
+        }
+    }
+
+    void notifyScrollMoved() {
         if (!drawing && getVisibility() == VISIBLE && isAttachedToWindow()) {
             invalidate();
         }
@@ -199,42 +226,46 @@ final class LiveBlurBackdropView extends View {
     @Override
     protected void onSizeChanged(int w, int h, int oldw, int oldh) {
         super.onSizeChanged(w, h, oldw, oldh);
+        nodeDirty = true;
         updateRenderEffect(w, h);
     }
 
     private void updateRenderEffect(int w, int h) {
-        if (Build.VERSION.SDK_INT < 31) return;
+        if (Build.VERSION.SDK_INT < 31 || backdropNode == null) return;
+        int sw = Math.max(2, Math.round(w * BLUR_DOWNSCALE));
+        int sh = Math.max(2, Math.round(h * BLUR_DOWNSCALE));
         float q = Math.round(blurRadiusPx * 2f) / 2f;
-        boolean sizeChanged = (w != lastShaderW || h != lastShaderH);
+        boolean sizeChanged = (sw != lastShaderW || sh != lastShaderH);
         if (!sizeChanged && Math.abs(q - appliedBlurPx) < 0.4f) return;
 
         appliedBlurPx = q;
-        lastShaderW = w;
-        lastShaderH = h;
+        lastShaderW = sw;
+        lastShaderH = sh;
 
         if (q <= 0.5f) {
-            setRenderEffect(null);
+            backdropNode.setRenderEffect(null);
             return;
         }
 
         ColorMatrix cm = new ColorMatrix();
         cm.setSaturation(1.38f);
         RenderEffect satFx = RenderEffect.createColorFilterEffect(new ColorMatrixColorFilter(cm));
-        RenderEffect blurFx = RenderEffect.createBlurEffect(q, q, Shader.TileMode.CLAMP);
+        float scaledRadius = Math.max(1f, q * BLUR_DOWNSCALE);
+        RenderEffect blurFx = RenderEffect.createBlurEffect(scaledRadius, scaledRadius, Shader.TileMode.CLAMP);
         RenderEffect chain = RenderEffect.createChainEffect(blurFx, satFx);
 
-        if (Build.VERSION.SDK_INT >= 33 && featherShader != null && w > 0 && h > 0) {
+        if (Build.VERSION.SDK_INT >= 33 && featherShader != null && sw > 0 && sh > 0) {
             try {
-                featherShader.setFloatUniform("uResolution", (float) w, (float) h);
+                featherShader.setFloatUniform("uResolution", (float) sw, (float) sh);
                 featherShader.setFloatUniform("uFadeBottom", fadeBottomEdge ? 1f : 0f);
                 RenderEffect featherFx = RenderEffect.createRuntimeShaderEffect(featherShader, "uContent");
-                setRenderEffect(RenderEffect.createChainEffect(featherFx, chain));
+                backdropNode.setRenderEffect(RenderEffect.createChainEffect(featherFx, chain));
                 return;
             } catch (Throwable ignored) {
                 featherShader = null;
             }
         }
-        setRenderEffect(chain);
+        backdropNode.setRenderEffect(chain);
     }
 
     @Override
@@ -244,10 +275,52 @@ final class LiveBlurBackdropView extends View {
         int h = getHeight();
         if (w <= 0 || h <= 0) return;
 
+        if (Build.VERSION.SDK_INT >= 31 && backdropNode != null && canvas.isHardwareAccelerated()) {
+            int sw = Math.max(2, Math.round(w * BLUR_DOWNSCALE));
+            int sh = Math.max(2, Math.round(h * BLUR_DOWNSCALE));
+            long nowMs = android.os.SystemClock.uptimeMillis();
+            boolean moved = hasBackdropMoved(this, scrollSource, srcLoc, lastDrawnScrollY, lastDrawnWinY, lastDrawnContentH);
+            boolean throttleOk = nodeDirty || cachedNodeW != sw || cachedNodeH != sh
+                || !backdropNode.hasDisplayList() || (nowMs - lastRecordAtMs) >= 28L;
+            if ((nodeDirty || moved || cachedNodeW != sw || cachedNodeH != sh || !backdropNode.hasDisplayList()) && throttleOk) {
+                drawing = true;
+                try {
+                    updateRenderEffect(w, h);
+                    backdropNode.setPosition(0, 0, sw, sh);
+                    backdropNode.setClipToBounds(true);
+                    RecordingCanvas rc = backdropNode.beginRecording(sw, sh);
+                    try {
+                        if (giSource != null) giSource.drawStaticInto(rc);
+                        rc.scale(sw / (float) w, sh / (float) h);
+                        if (scrollSource != null) {
+                            getLocationInWindow(selfLoc);
+                            int[] stateOut = new int[3];
+                            drawBackdropSlice(rc, this, w, h, selfLoc, scrollSource, vpLoc, srcLoc, stateOut);
+                            lastDrawnScrollY = stateOut[0];
+                            lastDrawnWinY = stateOut[1];
+                            lastDrawnContentH = stateOut[2];
+                        }
+                    } finally {
+                        backdropNode.endRecording();
+                    }
+                    cachedNodeW = sw;
+                    cachedNodeH = sh;
+                    lastRecordAtMs = nowMs;
+                    nodeDirty = false;
+                } finally {
+                    drawing = false;
+                }
+            }
+            int save = canvas.save();
+            canvas.scale(w / (float) sw, h / (float) sh);
+            canvas.drawRenderNode(backdropNode);
+            canvas.restoreToCount(save);
+            return;
+        }
+
         drawing = true;
         try {
             getLocationInWindow(selfLoc);
-
             if (giSource != null && giSource.getWidth() > 0 && giSource.getHeight() > 0) {
                 giSource.getLocationInWindow(srcLoc);
                 int save = canvas.save();
@@ -255,7 +328,6 @@ final class LiveBlurBackdropView extends View {
                 giSource.drawStaticInto(canvas);
                 canvas.restoreToCount(save);
             }
-
             if (scrollSource != null) {
                 int[] stateOut = new int[3];
                 drawBackdropSlice(canvas, this, w, h, selfLoc, scrollSource, vpLoc, srcLoc, stateOut);

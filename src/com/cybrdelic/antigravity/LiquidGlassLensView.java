@@ -8,7 +8,9 @@ import android.graphics.ColorMatrixColorFilter;
 import android.graphics.Paint;
 import android.graphics.Path;
 import android.graphics.RectF;
+import android.graphics.RecordingCanvas;
 import android.graphics.RenderEffect;
+import android.graphics.RenderNode;
 import android.graphics.RuntimeShader;
 import android.graphics.Shader;
 import android.os.Build;
@@ -148,17 +150,23 @@ final class LiquidGlassLensView extends View {
     private boolean pressedState = false;
 
     private boolean drawing = false;
+    private boolean nodeDirty = true;
     private float appliedBlurPx = -1f;
     private int lastW = -1;
     private int lastH = -1;
+    private int cachedNodeW = -1;
+    private int cachedNodeH = -1;
+    private static final float BLUR_DOWNSCALE = 0.35f;
 
     private final int[] selfLoc = new int[2];
     private final int[] srcLoc = new int[2];
     private final int[] vpLoc = new int[2];
     private RuntimeShader lensShader;
+    private RenderNode blurBackdropNode;
     private int lastDrawnScrollY = Integer.MIN_VALUE;
     private int lastDrawnWinY = Integer.MIN_VALUE;
     private int lastDrawnContentH = Integer.MIN_VALUE;
+    private long lastRecordAtMs = 0L;
     private boolean preDrawAttached = false;
 
     private final ViewTreeObserver.OnPreDrawListener preDrawListener = new ViewTreeObserver.OnPreDrawListener() {
@@ -183,6 +191,9 @@ final class LiquidGlassLensView extends View {
         setWillNotDraw(false);
         this.fallbackStrokePaint.setStyle(Paint.Style.STROKE);
         this.fallbackStrokePaint.setStrokeWidth(Math.max(1f, 1.15f * density));
+        if (Build.VERSION.SDK_INT >= 31) {
+            this.blurBackdropNode = new RenderNode("cybr-lens-blur");
+        }
         if (Build.VERSION.SDK_INT >= 33) {
             try {
                 this.lensShader = new RuntimeShader(AGSL_LIQUID_LENS);
@@ -192,9 +203,15 @@ final class LiquidGlassLensView extends View {
         }
     }
 
+    @Override
+    public boolean hasOverlappingRendering() {
+        return false;
+    }
+
     void setSources(GiBackdropView gi, View backdropSource) {
         this.giSource = gi;
         this.backdropSource = backdropSource;
+        this.nodeDirty = true;
         invalidate();
     }
 
@@ -204,7 +221,7 @@ final class LiquidGlassLensView extends View {
         this.radiiPx = new float[]{
             tlDp * density, trDp * density, brDp * density, blDp * density
         };
-        this.blurPx = Math.max(0f, Math.min(140f, blurPx));
+        this.blurPx = Math.max(0f, Math.min(64f, blurPx));
         this.refractDp = refractDp;
         this.dispersionDp = dispersionDp;
         this.tintColor = tintColor;
@@ -212,15 +229,17 @@ final class LiquidGlassLensView extends View {
         this.lightMode = lightMode;
         this.appliedBlurPx = -1f;
         this.lastW = -1;
+        this.nodeDirty = true;
         updateRenderEffect(getWidth(), getHeight());
         invalidate();
     }
 
     void setBlurRadiusPx(float px) {
-        float c = Math.max(0f, Math.min(140f, px));
+        float c = Math.max(0f, Math.min(64f, px));
         if (Math.abs(c - blurPx) >= 0.4f) {
             blurPx = c;
             appliedBlurPx = -1f;
+            nodeDirty = true;
             updateRenderEffect(getWidth(), getHeight());
             invalidate();
         }
@@ -237,6 +256,14 @@ final class LiquidGlassLensView extends View {
     }
 
     void requestRefresh() {
+        if (!drawing && getVisibility() == VISIBLE && isAttachedToWindow()) {
+            nodeDirty = true;
+            lastRecordAtMs = 0L;
+            invalidate();
+        }
+    }
+
+    void notifyScrollMoved() {
         if (!drawing && getVisibility() == VISIBLE && isAttachedToWindow()) {
             invalidate();
         }
@@ -271,6 +298,7 @@ final class LiquidGlassLensView extends View {
     @Override
     protected void onSizeChanged(int w, int h, int oldw, int oldh) {
         super.onSizeChanged(w, h, oldw, oldh);
+        nodeDirty = true;
         updateRenderEffect(w, h);
     }
 
@@ -300,10 +328,15 @@ final class LiquidGlassLensView extends View {
         ColorMatrix cm = new ColorMatrix();
         cm.setSaturation(Color.alpha(tintColor) >= 205 ? 1.10f : 1.38f);
         RenderEffect satFx = RenderEffect.createColorFilterEffect(new ColorMatrixColorFilter(cm));
+        float scaledBlur = Math.max(0.5f, q * BLUR_DOWNSCALE);
         RenderEffect blurChain = q > 0.5f
             ? RenderEffect.createChainEffect(
-                RenderEffect.createBlurEffect(q, q, Shader.TileMode.CLAMP), satFx)
+                RenderEffect.createBlurEffect(scaledBlur, scaledBlur, Shader.TileMode.CLAMP), satFx)
             : satFx;
+
+        if (blurBackdropNode != null) {
+            blurBackdropNode.setRenderEffect(blurChain);
+        }
 
         if (Build.VERSION.SDK_INT >= 33 && lensShader != null) {
             try {
@@ -317,13 +350,17 @@ final class LiquidGlassLensView extends View {
                 lensShader.setFloatUniform("uPressed", pressedState ? 1f : 0f);
                 lensShader.setFloatUniform("uLightMode", lightMode ? 1f : 0f);
                 RenderEffect lensFx = RenderEffect.createRuntimeShaderEffect(lensShader, "uContent");
-                setRenderEffect(RenderEffect.createChainEffect(lensFx, blurChain));
+                setRenderEffect(lensFx);
                 return;
             } catch (Throwable ignored) {
                 lensShader = null;
             }
         }
-        setRenderEffect(blurChain);
+        if (blurBackdropNode != null) {
+            setRenderEffect(null);
+        } else {
+            setRenderEffect(blurChain);
+        }
     }
 
     @Override
@@ -334,15 +371,59 @@ final class LiquidGlassLensView extends View {
         if (w <= 0 || h <= 0) return;
 
         if (Build.VERSION.SDK_INT >= 33 && lensShader != null) {
+            if (blurBackdropNode != null && canvas.isHardwareAccelerated()) {
+                int sw = Math.max(2, Math.round(w * BLUR_DOWNSCALE));
+                int sh = Math.max(2, Math.round(h * BLUR_DOWNSCALE));
+                long nowMs = android.os.SystemClock.uptimeMillis();
+                boolean moved = LiveBlurBackdropView.hasBackdropMoved(
+                    this, backdropSource, srcLoc, lastDrawnScrollY, lastDrawnWinY, lastDrawnContentH);
+                boolean throttleOk = nodeDirty || cachedNodeW != sw || cachedNodeH != sh
+                    || !blurBackdropNode.hasDisplayList() || (nowMs - lastRecordAtMs) >= 28L;
+                if ((nodeDirty || moved || cachedNodeW != sw || cachedNodeH != sh || !blurBackdropNode.hasDisplayList()) && throttleOk) {
+                    drawing = true;
+                    try {
+                        updateRenderEffect(w, h);
+                        blurBackdropNode.setPosition(0, 0, sw, sh);
+                        blurBackdropNode.setClipToBounds(true);
+                        RecordingCanvas rc = blurBackdropNode.beginRecording(sw, sh);
+                        try {
+                            if (giSource != null) {
+                                giSource.drawStaticInto(rc);
+                            } else {
+                                rc.drawColor(lightMode ? 0xFFF5F5F7 : 0xFF0A0B0E);
+                            }
+                            rc.scale(sw / (float) w, sh / (float) h);
+                            if (backdropSource != null) {
+                                getLocationInWindow(selfLoc);
+                                int[] stateOut = new int[3];
+                                LiveBlurBackdropView.drawBackdropSlice(
+                                    rc, this, w, h, selfLoc, backdropSource, vpLoc, srcLoc, stateOut);
+                                lastDrawnScrollY = stateOut[0];
+                                lastDrawnWinY = stateOut[1];
+                                lastDrawnContentH = stateOut[2];
+                            }
+                        } finally {
+                            blurBackdropNode.endRecording();
+                        }
+                        cachedNodeW = sw;
+                        cachedNodeH = sh;
+                        lastRecordAtMs = nowMs;
+                        nodeDirty = false;
+                    } finally {
+                        drawing = false;
+                    }
+                }
+                int save = canvas.save();
+                canvas.scale(w / (float) sw, h / (float) sh);
+                canvas.drawRenderNode(blurBackdropNode);
+                canvas.restoreToCount(save);
+                return;
+            }
             drawing = true;
             try {
                 getLocationInWindow(selfLoc);
                 if (giSource != null && giSource.getWidth() > 0 && giSource.getHeight() > 0) {
-                    giSource.getLocationInWindow(srcLoc);
-                    int save = canvas.save();
-                    canvas.translate(srcLoc[0] - selfLoc[0], srcLoc[1] - selfLoc[1]);
                     giSource.drawStaticInto(canvas);
-                    canvas.restoreToCount(save);
                 } else {
                     canvas.drawColor(lightMode ? 0xFFF5F5F7 : 0xFF0A0B0E);
                 }

@@ -481,18 +481,18 @@ export function createProviderRegistry({
         const hit = idleGemHttpCache.get(gemCacheKey);
         if (hit && hit.runState !== "RUN_STATE_RUNNING" && !feedCoordinator.recentlyTouchedIds.has(id)
             && hit.qVer === qVer && hit.annSig === annSig && hit.statSig === logStatSig
-            && (Date.now() - hit.at < 3000 || req.headers["if-none-match"] === hit.etag)) {
+            && (Date.now() - hit.at < 12000 || req.headers["if-none-match"] === hit.etag)) {
           if (req.headers["if-none-match"] === hit.etag) return sendNotModified(res, hit.etag);
           return sendEncodedJson(res, 200, hit.encoded, req, { ETag: hit.etag });
         }
       }
 
       let lsOk = false;
-      const convData = await callConversationService("GetConversation", { conversationId: id }, AbortSignal.timeout(4500))
+      const cachedConv = desktopConvCache.get(id) || localGeminiHistory.find(id) || null;
+      const convData = await callConversationService("GetConversation", { conversationId: id }, AbortSignal.timeout(cachedConv ? 2200 : 4500))
         .then((resp) => { lsOk = true; return resp; })
         .catch(() => ({}));
       const rawLsConv = convData.conversation || (convData.id ? convData : null);
-      const cachedConv = desktopConvCache.get(id) || localGeminiHistory.find(id) || null;
       let conv = normalizeDesktopConversation(rawLsConv || cachedConv || {}, { id });
       if (lsOk && rawLsConv) lruSet(desktopConvCache, id, conv, 250);
 
@@ -563,7 +563,7 @@ export function createProviderRegistry({
         allowEtag: afterStep === -1 && !cursor,
         cacheKey: `gem:${limit || "all"}:${compact ? 1 : 0}`,
         compact,
-        onCache: (afterStep === -1 && !cursor && !payloadOut.isWorking && runState !== "RUN_STATE_RUNNING" && !parsed.subagents?.length)
+        onCache: (afterStep === -1 && !cursor && !payloadOut.isWorking && runState !== "RUN_STATE_RUNNING")
           ? (etag, encoded) => {
               lruSet(idleGemHttpCache, gemCacheKey, {
                 at: Date.now(), statSig: logStatSig, qVer, annSig, runState, etag, encoded,

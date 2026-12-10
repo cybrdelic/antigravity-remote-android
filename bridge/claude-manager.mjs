@@ -159,9 +159,23 @@ export class ClaudeManager {
     this.usageByRawId = new Map();
     this.sdkRateLimits = new Map();
     this.taskLogFilesByConvId = new Map();
+    this.jsonlPathByRawId = new Map();
+    this.transcriptCache = new Map();
+    this.listCache = new Map();
     this.lastRateObservedAt = 0;
     this.lastUserDefaults = { model: "", effort: "" };
     this.cachedSupportedCommands = [];
+  }
+
+  invalidateTranscript(rawId = "") {
+    if (!rawId) {
+      this.transcriptCache.clear();
+      return;
+    }
+    const prefix = `${rawId}:`;
+    for (const k of this.transcriptCache.keys()) {
+      if (k.startsWith(prefix)) this.transcriptCache.delete(k);
+    }
   }
 
   isConfigured() {
@@ -273,10 +287,18 @@ export class ClaudeManager {
     return this.rawByConvId.get(convId) || "";
   }
 
+  #getJsonlPath(rawId, cwd = "") {
+    const cached = this.jsonlPathByRawId.get(rawId);
+    if (cached && fs.existsSync(cached)) return cached;
+    const hintCwd = cwd || this.metaByRawId.get(rawId)?.cwd || this.liveByRawId.get(rawId)?.cwd || "";
+    const found = resolveClaudeSessionJsonlPath(rawId, hintCwd);
+    if (found) this.jsonlPathByRawId.set(rawId, found);
+    return found;
+  }
+
   #resolveCompleteMessages(rawId, sdkMessages = [], cwd = "") {
     const rawMsgs = Array.isArray(sdkMessages) ? sdkMessages : [];
-    const hintCwd = cwd || this.metaByRawId.get(rawId)?.cwd || this.liveByRawId.get(rawId)?.cwd || "";
-    const jsonlPath = resolveClaudeSessionJsonlPath(rawId, hintCwd);
+    const jsonlPath = this.#getJsonlPath(rawId, cwd);
     if (!jsonlPath) return rawMsgs;
     try {
       const text = fs.readFileSync(jsonlPath, "utf8");
@@ -284,6 +306,32 @@ export class ClaudeManager {
       if (chain.length > rawMsgs.length) return chain;
     } catch {}
     return rawMsgs;
+  }
+
+  async #loadTailEntriesForActivity(rawId, cwd = "") {
+    const jsonlPath = this.#getJsonlPath(rawId, cwd);
+    if (!jsonlPath) return null;
+    let fh = null;
+    try {
+      fh = await fsp.open(jsonlPath, "r");
+      const st = await fh.stat();
+      if (!st.isFile() || !st.size) return { mtimeMs: Math.round(st.mtimeMs || 0), entries: [] };
+      const maxRead = Math.min(st.size, 128 * 1024);
+      const start = Math.max(0, st.size - maxRead);
+      const buf = Buffer.allocUnsafe(maxRead);
+      const { bytesRead } = await fh.read(buf, 0, maxRead, start);
+      let chunk = buf.subarray(0, bytesRead).toString("utf8");
+      if (start > 0) {
+        const firstNl = chunk.indexOf("\n");
+        chunk = firstNl >= 0 ? chunk.slice(firstNl + 1) : "";
+      }
+      const chain = extractClaudeMainChainFromJsonl(chunk);
+      return { mtimeMs: Math.round(st.mtimeMs || 0), entries: chain };
+    } catch {
+      return null;
+    } finally {
+      try { await fh?.close(); } catch {}
+    }
   }
 
   async #loadSessionMessages(rawId, cwd = "", sdk = null) {
@@ -388,6 +436,8 @@ export class ClaudeManager {
 
   #emitProgressEvents(live, immediateList = false, throttleMs = 850) {
     if (!live) return;
+    this.invalidateTranscript(live.rawId);
+    this.listCache.clear();
     this.onEvent?.({ type: "transcript_dirty", convId: live.convId });
     const now = Date.now();
     if (immediateList || now - (live.lastListDirtyEmitMs || 0) >= throttleMs) {
@@ -542,6 +592,13 @@ export class ClaudeManager {
   }
 
   async listSessions({ limit = 50, offset = 0, archived = false } = {}) {
+    const cacheKey = `${Math.max(1, Math.min(Number(limit) || 50, 120))}:${Math.max(0, Number(offset) || 0)}:${Boolean(archived)}`;
+    const now = Date.now();
+    const listHit = this.listCache.get(cacheKey);
+    const hasRunningLive = Array.from(this.liveByRawId.values()).some((s) => s.running);
+    if (listHit && !hasRunningLive && (now - listHit.at) < 4000) {
+      return { rows: listHit.rows.map((r) => ({ ...r })), nextCursor: listHit.nextCursor || "" };
+    }
     const sdk = await this.loadSdk();
     this.lastUserDefaults = await readUserClaudeDefaults().catch(() => this.lastUserDefaults);
     const list = await sdk.listSessions({
@@ -550,7 +607,6 @@ export class ClaudeManager {
     });
     const rows = [];
     const recentToCheck = [];
-    const now = Date.now();
     for (const info of Array.isArray(list) ? list : []) {
       if (!info?.sessionId) continue;
       this.registerSessionMeta(info);
@@ -576,18 +632,43 @@ export class ClaudeManager {
       await Promise.allSettled(recentToCheck.slice(0, 20).map(async (info) => {
         try {
           const mtime = Number(info.lastModified || 0);
-          const msgs = await this.#loadSessionMessages(info.sessionId, info.cwd || "", sdk);
+          const tail = await this.#loadTailEntriesForActivity(info.sessionId, info.cwd || "");
+          const msgs = tail ? tail.entries : await this.#loadSessionMessages(info.sessionId, info.cwd || "", sdk);
           const ext = detectClaudeExternalActivity(Array.isArray(msgs) ? msgs.slice(-120) : [], mtime, now);
           this.externalStateByRawId.set(info.sessionId, { ...ext, diskMtime: mtime, checkedAt: now });
         } catch {}
       }));
     }
-    return { rows: rows.map((r) => this.serializeConversation(r.info, r.isArch)), nextCursor: "" };
+    const serialized = rows.map((r) => this.serializeConversation(r.info, r.isArch));
+    this.listCache.set(cacheKey, { at: Date.now(), rows: serialized, nextCursor: "" });
+    return { rows: serialized, nextCursor: "" };
   }
 
   async getTranscriptPayload(convId, { limit = 80, cursor = "" } = {}) {
     const rawId = await this.resolveRawId(convId);
     if (!rawId) throw Object.assign(new Error("Claude conversation not found"), { statusCode: 404 });
+
+    const pageLimit = Math.max(4, Math.min(Number(limit) || 80, 200));
+    const tCacheKey = `${rawId}:${pageLimit}:${cursor}`;
+    const liveExisting = this.liveByRawId.get(rawId);
+    const ann = this.annotations?.get(convId) || {};
+    const annSig = `${ann.title || ""}|${ann.model || ""}|${ann.effort || ""}|${ann.approvalMode || ""}|${ann.archived ? 1 : 0}`;
+    const jsonlPath = this.#getJsonlPath(rawId);
+    let statSig = "";
+    if (jsonlPath) {
+      try {
+        const st = fs.statSync(jsonlPath);
+        statSig = `${Math.round(st.mtimeMs)}:${st.size}`;
+      } catch {}
+    }
+    if (!liveExisting?.running && !(liveExisting?.pendingPermissions?.size > 0) && statSig) {
+      const hit = this.transcriptCache.get(tCacheKey);
+      if (hit && !hit.isWorking && hit.statSig === statSig && hit.annSig === annSig && (Date.now() - hit.at) < 30_000) {
+        this.transcriptCache.delete(tCacheKey);
+        this.transcriptCache.set(tCacheKey, hit);
+        return { ...hit.payload };
+      }
+    }
 
     const sdk = await this.loadSdk();
     const [info, allMessages, subagentIds] = await Promise.all([
@@ -618,7 +699,6 @@ export class ClaudeManager {
       cwd: sessInfo.cwd || live?.cwd || "",
     });
     const allRichItems = Array.isArray(fullRich.items) ? fullRich.items : [];
-    const pageLimit = Math.max(4, Math.min(Number(limit) || 80, 200));
     const endIdx = cursor && /^\d+$/.test(cursor) ? Math.min(allRichItems.length, Number(cursor)) : allRichItems.length;
     const startIdx = Math.max(0, endIdx - pageLimit);
     const nextCursor = startIdx > 0 ? String(startIdx) : "";
@@ -777,7 +857,7 @@ export class ClaudeManager {
     if (taskLogMap.size > 0) this.taskLogFilesByConvId.set(convId, taskLogMap);
     const backgroundTasks = rawBgTasks.map(({ outputFile: _of, ...rest }) => rest);
 
-    return {
+    const outPayload = {
       conversation: conv,
       items,
       latestFocus: live?.currentFocus || conv.telemetry.currentFocus,
@@ -819,6 +899,14 @@ export class ClaudeManager {
       nextCursor,
       hasMoreOlder: Boolean(nextCursor),
     };
+    if (!outPayload.isWorking && !(live?.pendingPermissions?.size > 0) && statSig) {
+      if (this.transcriptCache.size >= 24) {
+        const oldest = this.transcriptCache.keys().next().value;
+        this.transcriptCache.delete(oldest);
+      }
+      this.transcriptCache.set(tCacheKey, { at: Date.now(), statSig, annSig, isWorking: false, payload: outPayload });
+    }
+    return outPayload;
   }
 
   async createSession({ cwd, title, prompt, model, reasoningEffort, approvalMode, images } = {}) {
@@ -1473,6 +1561,8 @@ export class ClaudeManager {
       if (meta) meta.customTitle = clean;
     }
     this.annotations?.update(convId, { title: clean });
+    this.invalidateTranscript(rawId);
+    this.listCache.clear();
     return { ok: true };
   }
 
@@ -1509,6 +1599,8 @@ export class ClaudeManager {
       }
     }
     const saved = this.annotations?.update(convId, patch) || patch;
+    this.invalidateTranscript(rawId);
+    this.listCache.clear();
     return { ok: true, annotations: saved };
   }
 
@@ -1522,6 +1614,8 @@ export class ClaudeManager {
       await sdk.unarchiveSession(rawId).catch(() => {});
     }
     this.annotations?.update(convId, { archived: Boolean(archived) });
+    this.invalidateTranscript(rawId);
+    this.listCache.clear();
     return { ok: true };
   }
 
@@ -1537,6 +1631,8 @@ export class ClaudeManager {
     }
     const sdk = await this.loadSdk();
     await sdk.deleteSession(rawId);
+    this.invalidateTranscript(rawId);
+    this.listCache.clear();
     this.rawByConvId.delete(convId);
     this.metaByRawId.delete(rawId);
     this.usageByRawId.delete(rawId);
